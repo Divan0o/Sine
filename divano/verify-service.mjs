@@ -742,8 +742,16 @@ async function verifyStartup(hasCodex, hasAgy) {
       const currentJob = () => inbox().jobs.find((j) => j.id === continuation);
       await bot("workbench.link", { ...edge, remove: false });
       assert.deepEqual(currentJob().connections, [
-        { id: jobId, input: 1, shortId: historyRows[0].shortId },
+        { id: jobId, input: 1, shortId: historyRows[0].shortId, sourceStatus: "available" },
       ]);
+      const found = (await botResult("workbench.search", { query: currentJob().shortId })).matches;
+      const match = found.find((item) => item.id === continuation);
+      assert.equal(match?.status, "needs_approval");
+      assert(!("reply" in match) && !("token" in match) && !("ref" in match));
+      assert.deepEqual(
+        inbox().tickets.find((item) => item.id === queued.id),
+        queued,
+      );
       await bot("workbench.link", { ...edge, remove: true });
       assert.deepEqual(currentJob().connections, []);
       await bot("approvals.decide", { ticketId: queued.id, ref: queued.ref, decision: "reject" });

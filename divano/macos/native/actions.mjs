@@ -9,7 +9,7 @@ import {
 } from "./contacts.mjs";
 export { validateLabelText };
 import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
-import { checkRunlog, handleBot, openBots } from "./bots.mjs";
+import { checkRunlog, handleBot, openBots, refreshBots } from "./bots.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -428,6 +428,18 @@ async function quota(c, a) {
   await c.refreshConfig();
   if (a.enabled) await c.refreshModels(id, true);
 }
+async function refreshDesktop(c, includeRoom = false) {
+  // The inbox publishes its own controlled disconnect notice on failure.
+  const bots = refreshBots(c)?.catch(() => {});
+  try {
+    const room = includeRoom && c.store.room(c.selected);
+    if (room) await c.refreshRoom(room);
+    await c.refreshConfig();
+  } finally {
+    await bots;
+  }
+}
+
 export async function handle(c, a) {
   need(c.loaded && !c.closed);
   if (c.workbenchOnly) {
@@ -448,9 +460,11 @@ export async function handle(c, a) {
         c.online = a.online === true;
         return;
       case "wake":
-      case "refresh":
+      case "refresh": {
         c.lastSent = "";
-        return c.refreshConfig();
+        await refreshDesktop(c);
+        return;
+      }
       case "snapshot":
         c.lastSent = "";
         c.publish();
@@ -853,9 +867,7 @@ export async function handle(c, a) {
       }
       break;
     case "refresh": {
-      const r = c.store.room(c.selected);
-      if (r) await c.refreshRoom(r);
-      await c.refreshConfig();
+      await refreshDesktop(c, true);
       c.lastSent = "";
       break;
     }
@@ -898,11 +910,13 @@ export async function handle(c, a) {
         c.checking.clear();
       }
       return;
-    case "wake":
+    case "wake": {
       c.recover();
       c.maintain();
       c.later("resume", 200, () => c.queue.scan(true));
-      return c.refreshConfig();
+      await refreshDesktop(c);
+      return;
+    }
     default:
       throw localError("无法识别这项操作。");
   }
