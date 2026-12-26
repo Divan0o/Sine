@@ -368,3 +368,221 @@ NodeTest.test(
     }
   },
 );
+
+function seedModelTrial(db, f, old, opts) {
+  const run = (sql, ...values) => db.prepare(sql).run(...values);
+  const trialId = NodeCrypto.randomUUID(),
+    rootId = NodeCrypto.randomUUID(),
+    ticketId = NodeCrypto.randomUUID(),
+    session = NodeCrypto.randomUUID();
+  const makeJob = (id, parentId, depth, status, errorCode, scope) => {
+    const path = NodePath.join(old.vault, id);
+    NodeFS.mkdirSync(path, { mode: 0o700 });
+    const pin = privateDirectoryId(path);
+    const [device, inode] = pin.split("-");
+    const objective = hash("行为对照");
+    const checkpoint = JSON.stringify({
+      session_id: session,
+      provider_thread_id: null,
+      provider_id: "codex",
+      account_stamp: "A",
+      connection_stamp: "C",
+      model_id: old.model,
+      auth_generation: 1,
+      workspace_path: path,
+      device,
+      inode,
+      objective,
+      actions: [],
+    });
+    run(
+      `INSERT INTO job_runs(job_id,bot_id,parent_job_id,root_job_id,depth,thread_id,trigger_source,status,title,input_prompt,objective_digest,
+      workspace_mode,workspace_path,workspace_pin,checkpoint_json,scope_json,auth_generation,provider_id,model_id,connection_stamp,account_stamp,error_code,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,'desktop_chat',?,'行为对照','行为对照',?,'task_folder',?,?,?,?,1,'codex',?,'C','A',?,1,1)`,
+      id,
+      old.botId,
+      parentId,
+      rootId,
+      depth,
+      session,
+      status,
+      objective,
+      path,
+      pin,
+      checkpoint,
+      JSON.stringify(scope),
+      old.model,
+      errorCode,
+    );
+  };
+  makeJob(rootId, null, 0, opts.rootStatus, opts.rootStatus === "blocked" ? "binding" : null, {
+    harness: trialId,
+    role: "coordinator",
+    effective: "L0_READONLY",
+  });
+  const childIds = opts.childStatuses.map((status, i) => {
+    const childId = NodeCrypto.randomUUID();
+    makeJob(childId, rootId, 1, status, status === "blocked" ? "binding" : null, {
+      harness: trialId,
+      role: i === 0 ? "reference" : "general",
+      effective: "L0_READONLY",
+      round: 1,
+    });
+    return childId;
+  });
+  run(
+    `INSERT INTO harness_trials(trial_id,root_job_id,bot_id,mode,budget_k,status,ref_job_id,candidate_ids_json,created_at,updated_at,engine)
+     VALUES(?,?,?,'parallel',1,'queued',?,?,1,1,'model')`,
+    trialId,
+    rootId,
+    old.botId,
+    childIds[0],
+    JSON.stringify(childIds.slice(1)),
+  );
+  const payload = JSON.stringify({ trial: trialId });
+  run(
+    `INSERT INTO approval_tickets(ticket_id,job_id,bot_id,risk_level,action_kind,title,rationale,payload_json,payload_sha256,
+     preview_json,options_json,status,decision_token,decided_via,decided_at,auth_generation,expires_at,created_at)
+     VALUES(?,?,?,'L3','harness.authorize','授权对照','仅本次',?,?,'{}','[]',?,?,?,?,1,?,1)`,
+    ticketId,
+    rootId,
+    old.botId,
+    payload,
+    hash(payload),
+    opts.ticketStatus,
+    NodeCrypto.randomUUID(),
+    opts.ticketStatus === "revoked" ? "system_revoke" : null,
+    opts.ticketStatus === "revoked" ? 1 : null,
+    f.now + 60000,
+  );
+  let actionId = null;
+  if (opts.actionStatus) {
+    actionId = NodeCrypto.randomUUID();
+    const actionPayload = JSON.stringify({ phase: "analysis" });
+    run(
+      `INSERT INTO action_executions(action_id,job_id,ticket_id,bot_id,action_kind,target_summary,payload_json,
+       payload_sha256,external_idem_key,auth_generation,status,receipt_json,attempt_count,created_at,updated_at)
+       VALUES(?,?,NULL,?,'harness.model',?,?,?, ?,1,?,?,1,1,1)`,
+      actionId,
+      childIds[0],
+      old.botId,
+      old.model,
+      actionPayload,
+      hash(actionPayload),
+      NodeCrypto.randomUUID(),
+      opts.actionStatus,
+      opts.actionStatus === "confirmed_success" ? "{}" : null,
+    );
+  }
+  return { trialId, rootId, childIds, ticketId, actionId, actionStatus: opts.actionStatus ?? null };
+}
+
+for (const upgraded of [false, true])
+  NodeTest.test(
+    "v" + (upgraded ? 5 : 4) + " cancels only provably unsent orphan trials idempotently",
+    async (t) => {
+      const f = fixture(t);
+      const old = oldLibrary(f, 4, "codex");
+      if (upgraded) new BotEngine(old.home, f.provider, () => f.now).close();
+      const db = new NodeSqlite.DatabaseSync(old.file);
+      const orphan = seedModelTrial(db, f, old, {
+        rootStatus: upgraded ? "blocked" : "needs_approval",
+        childStatuses: ["queued", "queued"],
+        ticketStatus: upgraded ? "revoked" : "pending",
+      });
+      const protectedTrials = [
+        "executing",
+        "outcome_unknown",
+        "pending_exec",
+        "confirmed_success",
+      ].map((actionStatus) =>
+        seedModelTrial(db, f, old, {
+          rootStatus: upgraded ? "blocked" : "needs_approval",
+          childStatuses: [actionStatus === "confirmed_success" ? "completed" : "running"],
+          ticketStatus: upgraded ? "revoked" : "pending",
+          actionStatus,
+        }),
+      );
+      db.close();
+      let snapshot = null;
+      for (let i = 0; i < 2; i++) {
+        const e = new BotEngine(old.home, f.provider, () => f.now);
+        const { s } = e;
+        try {
+          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 5);
+          NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
+          const trial = s.get(
+            "SELECT status,updated_at FROM harness_trials WHERE trial_id=?",
+            orphan.trialId,
+          );
+          NodeAssert.equal(trial.status, "cancelled");
+          const root = jobFor(s, orphan.rootId);
+          NodeAssert.equal(root.status, "cancelled");
+          NodeAssert.equal(root.error_code, "binding");
+          const ticket = s.get(
+            "SELECT status,decided_via FROM approval_tickets WHERE ticket_id=?",
+            orphan.ticketId,
+          );
+          NodeAssert.equal(ticket.status, "revoked");
+          NodeAssert.equal(ticket.decided_via, "system_revoke");
+          const childUpdatedAt = [];
+          for (const childId of orphan.childIds) {
+            const child = jobFor(s, childId);
+            NodeAssert.equal(child.status, "cancelled");
+            childUpdatedAt.push(child.updated_at);
+          }
+          const cancelEvents = s.all(
+            "SELECT entity_type,entity_id,event_kind FROM daemon_events WHERE event_kind='cancelled' ORDER BY seq",
+          );
+          NodeAssert.deepEqual(
+            cancelEvents.map((row) => ({ ...row })),
+            [
+              { entity_type: "job", entity_id: orphan.rootId, event_kind: "cancelled" },
+              ...orphan.childIds.map((id) => ({
+                entity_type: "job",
+                entity_id: id,
+                event_kind: "cancelled",
+              })),
+              { entity_type: "harness_trial", entity_id: orphan.trialId, event_kind: "cancelled" },
+            ],
+          );
+          for (const item of protectedTrials) {
+            NodeAssert.equal(
+              s.get("SELECT status FROM harness_trials WHERE trial_id=?", item.trialId).status,
+              "queued",
+            );
+            NodeAssert.notEqual(jobFor(s, item.rootId).status, "cancelled");
+            NodeAssert.notEqual(jobFor(s, item.childIds[0]).status, "cancelled");
+            if (item.actionStatus !== "pending_exec")
+              NodeAssert.notEqual(
+                s.get("SELECT status FROM action_executions WHERE action_id=?", item.actionId)
+                  .status,
+                "cancelled",
+              );
+          }
+          e.recover();
+          await Promise.all(e.active.values());
+          for (const item of protectedTrials) {
+            NodeAssert.equal(
+              s.get("SELECT status FROM harness_trials WHERE trial_id=?", item.trialId).status,
+              "queued",
+            );
+          }
+          const eventCount = s.get("SELECT count(*) n FROM daemon_events").n;
+          const current = {
+            eventCount,
+            trialUpdatedAt: trial.updated_at,
+            rootUpdatedAt: root.updated_at,
+            childUpdatedAt,
+          };
+          if (snapshot) NodeAssert.deepEqual(current, snapshot);
+          else snapshot = current;
+          NodeAssert.equal(f.prepared, 0);
+          NodeAssert.equal(f.sent.length, 0);
+        } finally {
+          e.close();
+        }
+        f.now += 1000;
+      }
+    },
+  );
