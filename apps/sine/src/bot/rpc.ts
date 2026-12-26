@@ -59,14 +59,16 @@ export const layer = Layer.effect(
     );
     const provider = new TextProvider(config.baseDir, binary);
     const refresh = Effect.gen(function* () {
-      provider.providers = yield* registry.refresh(ProviderDriverKind.make("codex"));
-      const agy = yield* registry
-        .refresh(ProviderDriverKind.make("antigravity"))
-        .pipe(Effect.orElseSucceed(() => []));
-      provider.providers = [
-        ...provider.providers.filter((p) => p.driver !== "antigravity"),
-        ...agy.filter((p) => p.driver === "antigravity"),
-      ];
+      // Publish a single snapshot, even if one driver is offline. Never
+      // retain the previous account's models after a failed refresh.
+      const models = (driver: "codex" | "antigravity") =>
+        registry.refresh(ProviderDriverKind.make(driver)).pipe(
+          Effect.map((rows) => rows.filter((p) => p.driver === driver)),
+          Effect.orElseSucceed(() => []),
+        );
+      const codex = yield* models("codex");
+      const agy = yield* models("antigravity");
+      provider.providers = [...codex, ...agy];
     });
     const engine = yield* Effect.acquireRelease(
       Effect.sync(() => {
