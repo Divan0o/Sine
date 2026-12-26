@@ -4,7 +4,7 @@ import SwiftUI
 struct SinePanels: View {
   @ObservedObject var model: SineSession
   private let titles = [
-    "botInbox": "Needs You", "botJobs": "In Progress", "bots": "Bots",
+    "botInbox": "Needs You", "botJobs": "In Progress", "bots": "Bot 设置", "sourceRecord": "原始对话",
     "context": "上下文", "skills": "内置技能",
     "settings": "设置", "connections": "模型连接", "api": "添加第三方 API", "people": "我的助手",
     "assistant": "助手设置", "tasks": "任务进度", "goal": "持续目标", "repair": "接着做",
@@ -68,6 +68,7 @@ struct SinePanels: View {
     case "tasks": TaskPanel(model: model)
     case "goal": GoalEditor(model: model)
     case "repair": RepairEditor(model: model)
+    case "sourceRecord": ConversationStream(model: model).id(model.state.id).frame(height: 480)
     case "settings": settings
     case "skills": SkillSettings(model: model)
     case "connections": ConnectionList(model: model)
@@ -117,6 +118,7 @@ struct SinePanels: View {
   }
   private var settings: some View {
     VStack(alignment: .leading, spacing: 11) {
+      panelLink("folder.badge.gearshape", "Bot 目录、Gemini CLI 与远程审批", "bots")
       let drafts = model.state.items("oldDrafts")
       if !drafts.isEmpty {
         panelLink("square.and.pencil", "旧版未发送的草稿", "oldDrafts", String(drafts.count))

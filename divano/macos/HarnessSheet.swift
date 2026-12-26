@@ -6,48 +6,11 @@ struct HarnessSheet: View {
   @ObservedObject var bots: BotSlice
   let botId: String
   @Environment(\.dismiss) private var dismiss
-  @SineState private var engine: HarnessEngine
-  @SineState private var useJob = false
-  @SineState private var jobId = ""
-  @SineState private var draft = ""
-  @SineState private var material = ""
-  @SineState private var checksText = ""
-  @SineState private var mode = "parallel"
-  @SineState private var k = 1
-  @SineState private var adopt = "auto"
-  @SineState private var target = "EXPERIENCE.md"
-  @SineState private var routineId = ""
-  @SineState private var once = false
   @SineState private var selectedVariant = ""
-
-  init(model: SineSession, bots: BotSlice, botId: String, engine: HarnessEngine = .deterministic) {
-    self.model = model
-    self.bots = bots
-    self.botId = botId
-    _engine = SineState(initialValue: engine)
-  }
-
   private var bot: SineItem? { bots.bots.first { $0.id == botId } }
   private var botName: String {
     let n = bot?["name"].trimmed ?? ""
     return n.isEmpty ? "当前助手" : n
-  }
-  private var evoEnabled: Bool { (bot?.count("evo_enabled") ?? 0) > 0 }
-  private var eligibleJobs: [SineItem] {
-    bots.jobs.filter { $0.usableTrialSource(for: botId) }
-  }
-  private var sourceNotice: String? {
-    let history = bots.jobs.filter {
-      $0["botId"] == botId && $0["actionKind"] == "provider.send" && $0["status"] == "completed"
-    }
-    if history.contains(where: { $0["sourceStatus"] == "stale" }) {
-      return "权限、模型或账号已变更，已隐藏旧任务。"
-    }
-    return history.count > eligibleJobs.count ? "已隐藏无法核实或不适合对照的回复。" : nil
-  }
-  private var eligibleRoutines: [SineItem] { bots.routines.filter { $0["botId"] == botId } }
-  private var parsedChecks: [String] {
-    checksText.split(whereSeparator: \.isNewline).map { String($0).trimmed }.filter { !$0.isEmpty }
   }
   private var mergedTrials: [SineItem] {
     var seen = Set<String>()
@@ -61,31 +24,6 @@ struct HarnessSheet: View {
     guard let t = bots.trial, t["botId"] == botId else { return nil }
     return t
   }
-  private var botNotice: String? {
-    guard let b = bot else { return "未找到所选助手" }
-    if b["status"] != "active" { return "请先恢复轨道，再开始对照。" }
-    let minimum = engine.workers(k)
-    return b.count("fanout") < minimum ? "本次需要 \(minimum) 路预算，请先在机架调整 UNISON。" : nil
-  }
-  private var inputNotice: String? {
-    let text = useJob ? eligibleJobs.first { $0.id == jobId }?["reply"] ?? "" : draft
-    if text.utf16.count > 4096 || material.utf16.count > 4096 {
-      return "目标、草稿、任务回复和材料各限 4096 个字符。"
-    }
-    if parsedChecks.count > 16 || parsedChecks.contains(where: { $0.utf16.count > 128 }) {
-      return "关键词最多 16 条，每条限 128 个字符。"
-    }
-    if Set(parsedChecks).count != parsedChecks.count { return "请去掉重复的关键词。" }
-    return nil
-  }
-  private var canStart: Bool {
-    let inputOK = useJob ? eligibleJobs.contains { $0.id == jobId } : !draft.trimmed.isEmpty
-    let targetOK = target != "prompt_template" || eligibleRoutines.contains { $0.id == routineId }
-    return inputNotice == nil && model.online && !bots.busy && botNotice == nil
-      && (evoEnabled || once)
-      && inputOK && targetOK
-  }
-
   var body: some View {
     VStack(spacing: 0) {
       headerBar
@@ -98,138 +36,19 @@ struct HarnessSheet: View {
       }
       Divider()
       HStack(spacing: 0) {
-        startColumn.frame(width: 352)
-        Divider()
         reportColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }.frame(width: 836, height: 604).background(StudioInk.desk).tint(StudioInk.accent)
-      .onChange(of: eligibleJobs.map(\.id)) { _, ids in
-        if !jobId.isEmpty && !ids.contains(jobId) { jobId = "" }
-      }
   }
 
   private var headerBar: some View {
     HStack(spacing: 10) {
-      Text("EVO · HARNESS²").font(StudioInk.label).foregroundStyle(StudioInk.accent)
+      Text("回答对照记录").font(StudioInk.label).foregroundStyle(StudioInk.accent)
       Text(verbatim: botName).font(.headline).lineLimit(1)
       Spacer()
       if !model.online { Text("离线").font(.caption).foregroundStyle(StudioInk.alert) }
       Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
     }.padding(.horizontal, 16).padding(.vertical, 10).background(StudioInk.panel)
-  }
-
-  private var startColumn: some View {
-    VStack(spacing: 0) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 9) {
-          Picker("对照引擎", selection: $engine) {
-            ForEach(HarnessEngine.allCases, id: \.self) { option in
-              Text(verbatim: option.name).tag(option)
-            }
-          }.pickerStyle(.segmented).labelsHidden()
-          Text(
-            engine == .model
-              ? "先在 Needs You 核对并批准输入。模型只读回答，禁用工具、搜索与外网。"
-              : "本机只读核对清单。通用版去重，领域版按关键词从材料原句补漏。"
-          ).font(.caption).foregroundStyle(StudioInk.sub).fixedSize(
-            horizontal: false, vertical: true)
-          if let notice = botNotice { Text(notice).font(.caption).foregroundStyle(StudioInk.alert) }
-          if bot?["tier"] == "L0_READONLY" {
-            Text("当前为只读档位，仅生成对照报告。").font(.caption).foregroundStyle(StudioInk.amber)
-          }
-          inputSection
-          editorBox("补充材料（可选）", $material, height: 48)
-          editorBox(engine == .model ? "核查项（每行一条，留空不评材料补漏）" : "要核对的关键词（每行一条）", $checksText, height: 44)
-          configSection
-        }.padding(14)
-      }
-      Divider()
-      VStack(alignment: .leading, spacing: 6) {
-        if let notice = inputNotice { Text(notice).font(.caption).foregroundStyle(StudioInk.alert) }
-        Label(
-          engine.cost(k, readOnly: bot?["tier"] == "L0_READONLY"),
-          systemImage: engine == .model ? "lock.shield" : "desktopcomputer"
-        )
-        .font(.caption.weight(engine == .model ? .semibold : .regular))
-        .foregroundStyle(engine == .model ? StudioInk.accent : StudioInk.sub)
-        HStack {
-          if evoEnabled {
-            Text("已启用 · 手动启动").font(.caption).foregroundStyle(StudioInk.accent)
-          } else {
-            Toggle("仅本次启用", isOn: $once).toggleStyle(.checkbox).font(.caption)
-          }
-          Spacer()
-          Button(engine.start) { startTrial() }.buttonStyle(QuietButton(prominent: true))
-            .disabled(!canStart)
-        }
-      }.padding(12).background(StudioInk.panel)
-    }
-  }
-
-  private var inputSection: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Picker("输入来源", selection: $useJob) {
-        Text(engine == .model ? "输入目标" : "输入草稿").tag(false)
-        Text("已完成任务").tag(true)
-      }.pickerStyle(.segmented).labelsHidden()
-      if useJob {
-        if let notice = sourceNotice {
-          Text(notice).font(.caption).foregroundStyle(StudioInk.amber)
-        }
-        if eligibleJobs.isEmpty {
-          Text("暂无可用已完成任务").font(.caption).foregroundStyle(StudioInk.sub)
-        } else {
-          Picker("任务", selection: $jobId) {
-            Text("请选择任务").tag("")
-            ForEach(eligibleJobs) { Text(verbatim: jobLabel($0)).tag($0.id) }
-          }.font(.caption)
-        }
-      } else {
-        editorBox(engine == .model ? "任务目标" : "任务草稿", $draft, height: 68)
-      }
-    }
-  }
-
-  private var configSection: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      HStack(spacing: 8) {
-        Picker("模式", selection: $mode) {
-          Text("并行").tag("parallel")
-          Text("串行").tag("sequential")
-        }
-        Picker("轮数", selection: $k) {
-          Text("1").tag(1)
-          Text("2").tag(2)
-        }.help(engine == .model ? "第二轮仅沿用上一轮有证据的改进。" : "第二轮让通用版再补漏，领域版再去重。")
-      }
-      if engine == .deterministic {
-        Picker("优先采用", selection: $adopt) {
-          Text("实测择优").tag("auto")
-          Text("基线").tag("reference")
-          Text("通用").tag("general")
-          Text("领域").tag("domain")
-          Text("组合").tag("combined")
-        }
-      }
-      if bot?["tier"] != "L0_READONLY" {
-        Picker("提案类型", selection: $target) {
-          Text("经验 (EXPERIENCE.md)").tag("EXPERIENCE.md")
-          Text("记忆 (MEMORY.md)").tag("MEMORY.md")
-          Text("技能草案").tag("skills/*.md")
-          Text("例程提示词").tag("prompt_template")
-        }
-        if target == "prompt_template" {
-          if eligibleRoutines.isEmpty {
-            Text("暂无同助手例程可选").font(.caption).foregroundStyle(StudioInk.alert)
-          } else {
-            Picker("例程", selection: $routineId) {
-              Text("请选择例程").tag("")
-              ForEach(eligibleRoutines) { Text(verbatim: routineLabel($0)).tag($0.id) }
-            }
-          }
-        }
-      }
-    }.font(.caption)
   }
 
   private var reportColumn: some View {
@@ -285,7 +104,8 @@ struct HarnessSheet: View {
     Button("前往 Needs You") {
       guard canReview(t), model.online, !bots.busy else { return }
       bots.comparing = false
-      bots.openClip(model, t["rootJobId"])
+      bots.target = t["rootJobId"]
+      model.showBotReader("botInbox")
     }.controlSize(.small).disabled(!model.online || bots.busy)
   }
   private func trialRow(_ t: SineItem) -> some View {
@@ -379,33 +199,6 @@ struct HarnessSheet: View {
     }
   }
 
-  private func editorBox(_ title: String, _ text: Binding<String>, height: CGFloat) -> some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text(title).font(.caption).foregroundStyle(StudioInk.sub)
-      TextEditor(text: text).font(.caption).scrollContentBackground(.hidden).padding(4).frame(
-        height: height
-      )
-      .background(StudioInk.panel, in: RoundedRectangle(cornerRadius: 6))
-    }
-  }
-
-  private func startTrial() {
-    guard canStart, let b = bot else { return }
-    var fields = engine.input(draft, jobId: useJob ? jobId : nil, adopt: adopt)
-    fields.merge([
-      "botId": botId, "generation": b.count("generation"),
-      "once": evoEnabled ? false : once, "mode": mode, "k": k, "target": target,
-    ]) { _, value in value }
-    let mat = material.trimmed
-    if !mat.isEmpty { fields["material"] = material }
-    let checks = parsedChecks
-    if !checks.isEmpty { fields["checks"] = checks }
-    if target == "prompt_template" { fields["routineId"] = routineId }
-    selectedVariant = ""
-    bots.send(model, "harness.startTrial", fields)
-    once = false
-  }
-
   private func trialStamp(_ t: SineItem) -> Date {
     t.number("updatedAt") > 0
       ? t.date("updatedAt") : (t.number("createdAt") > 0 ? t.date("createdAt") : .distantPast)
@@ -413,13 +206,6 @@ struct HarnessSheet: View {
   private func trialTime(_ t: SineItem) -> String {
     let d = trialStamp(t)
     return d == .distantPast ? "—" : d.formatted(date: .abbreviated, time: .shortened)
-  }
-  private func jobLabel(_ j: SineItem) -> String {
-    String(j["reply"].split(whereSeparator: \.isNewline).joined(separator: " ").trimmed.prefix(34))
-  }
-  private func routineLabel(_ r: SineItem) -> String {
-    let n = r["name"].trimmed
-    return n.isEmpty ? r.id : n
   }
   private func statusMeta(_ s: String) -> (String, Color) {
     [

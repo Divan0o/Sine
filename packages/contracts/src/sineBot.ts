@@ -7,7 +7,7 @@ const settings = {
   name: Schema.String,
   slug: Schema.String,
   model: Schema.String,
-  provider: Schema.Literal("codex"),
+  provider: Schema.Literals(["codex", "gemini", "antigravity"]),
   files: Schema.Boolean,
   sandbox: Schema.optional(Schema.Boolean),
   controlled: Schema.optional(Schema.Boolean),
@@ -84,6 +84,14 @@ const botView = Schema.Struct({
   fanout: Schema.Int,
 });
 const jobView = Schema.Struct({
+  partial: Schema.optional(Schema.String),
+  shortId: Schema.String,
+  provider: Schema.String,
+  previousId: optionalText,
+  message: optionalText,
+  connections: Schema.Array(
+    Schema.Struct({ id: Schema.String, shortId: Schema.String, input: Schema.Int }),
+  ),
   prompt: Schema.String,
   botId: Schema.String,
   threadId: Schema.String,
@@ -116,6 +124,7 @@ const jobView = Schema.Struct({
   receipt: optionalText,
 });
 const ticketView = Schema.Struct({
+  provider: Schema.String,
   id: Schema.String,
   jobId: Schema.String,
   token: Schema.String,
@@ -222,6 +231,63 @@ export const SineBotRpcGroup = RpcGroup.make(
   Rpc.make("remote.createPairSession", management),
   Rpc.make("remote.listDevices", management),
   Rpc.make("remote.revokeDevice", management),
+  Rpc.make("workbench.create", {
+    payload: Schema.Struct({ initial: Schema.Boolean }),
+    success: result,
+  }),
+  Rpc.make("workbench.reorder", {
+    payload: Schema.Struct({ ids: Schema.Array(Schema.String) }),
+    success: result,
+  }),
+  Rpc.make("workbench.link", {
+    payload: Schema.Struct({
+      upstream: Schema.String,
+      downstream: Schema.String,
+      remove: Schema.Boolean,
+    }),
+    success: result,
+  }),
+  Rpc.make("workbench.send", {
+    payload: Schema.Struct({
+      ...owner,
+      previous: Schema.String,
+      prompt: Schema.String,
+      key: Schema.String,
+    }),
+    success: result,
+  }),
+  Rpc.make("workbench.history", {
+    payload: Schema.Struct({ jobId: Schema.String }),
+    success: Schema.NullOr(
+      Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          shortId: Schema.String,
+          message: Schema.String,
+          reply: optionalText,
+          model: Schema.String,
+          provider: Schema.String,
+        }),
+      ),
+    ),
+  }),
+  Rpc.make("workbench.preferences", {
+    payload: Schema.Struct({ root: Schema.String, binary: Schema.String, auth: Schema.String }),
+    success: result,
+  }),
+  Rpc.make("workbench.info", {
+    payload: Schema.Struct({ botId: Schema.String }),
+    success: Schema.NullOr(
+      Schema.Struct({
+        root: Schema.String,
+        binary: Schema.String,
+        auth: Schema.String,
+        folder: Schema.String,
+        ready: Schema.Boolean,
+        version: Schema.String,
+      }),
+    ),
+  }),
   Rpc.make("bots.list", {
     payload: Schema.Struct({}),
     success: Schema.NullOr(Schema.Array(botView)),

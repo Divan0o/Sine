@@ -1,11 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
-<title id="title">sine</title>
-<defs>
-  <linearGradient id="graphite" x1="0" y1="0" x2="0" y2="1">
-    <stop stop-color="#282e2a"/>
-    <stop offset="1" stop-color="#131715"/>
-  </linearGradient>
-</defs>
-<path fill="url(#graphite)" d="M512 80C284 80 204 89 147 147C89 204 80 284 80 512s9 308 67 365c57 58 137 67 365 67s308-9 365-67c58-57 67-137 67-365s-9-308-67-365c-57-58-137-67-365-67Z"/>
-<path d="M182 512.00 C209.50 466.44 237.00 421.17 264.50 388.97 C292.00 356.75 319.50 338.00 347.00 338.00 C374.50 338.00 402.00 356.75 429.50 388.97 C457.00 421.17 484.50 466.44 512.00 512.00 C539.50 557.56 567.00 602.83 594.50 635.03 C622.00 667.25 649.50 686.00 677.00 686.00 C704.50 686.00 732.00 667.25 759.50 635.03 C787.00 602.83 814.50 557.56 842.00 512.00" fill="none" stroke="#bbf576" stroke-width="36" stroke-linecap="round"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="8" y="8" width="84" height="84" rx="19" fill="#000"/><path d="M19 52 L28 52 L33 46 L39 58 L47 22 L56 78 L64 46 L69 52 L81 52" fill="none" stroke="#fff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/></svg>

@@ -129,13 +129,6 @@ struct CardDraft: Equatable {
 @MainActor final class SineSession: ObservableObject {
   unowned let app: Workbench
   let botSlice = BotSlice()
-  @Published var studioOpen = false
-  func switchStudio(_ open: Bool) {
-    let reading = !open && ["botInbox", "botJobs"].contains(panel?.id ?? "")
-    guard !isAuthorizingOrConfirming, panel == nil || reading, !app.pendingTerminate else { return }
-    if open { cancelSkills() }
-    withAnimation(.easeOut(duration: 0.16)) { studioOpen = open }
-  }
   let tailSlice = TailSlice()
   let directorySlice = DirectorySlice()
   let streamSlice = StreamSlice()

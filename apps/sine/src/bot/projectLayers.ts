@@ -13,11 +13,14 @@ function run<A, E>(signal: AbortSignal, task: Effect.Effect<A, E>) {
 
 const before = (id: string) => CheckpointRef.make("refs/sine/checkpoints/" + id + "/before");
 const after = (id: string) => CheckpointRef.make("refs/sine/checkpoints/" + id + "/after");
-export const projectLayers = Effect.fn("BotProjects")(function* (isolationRoot: string) {
+export const projectLayers = Effect.fn("BotProjects")(function* (
+  isolationRoot: string,
+  ownsVault?: (parent: string) => boolean,
+) {
   const git = yield* GitWorkflowService;
   const checkpoints = yield* CheckpointStore;
   const folders = yield* TaskFolders;
-  const isolated = yield* isolatedTaskFolders(isolationRoot);
+  const isolated = yield* isolatedTaskFolders(isolationRoot, ownsVault);
   if (!isolated) return null;
   const projects: Projects = makeProjects(git, checkpoints, folders);
   projects.claim = isolated.claim;

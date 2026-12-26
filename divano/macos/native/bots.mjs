@@ -50,6 +50,11 @@ function existingRoom(c, job) {
 const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
 const jobKeys = [
+  "shortId",
+  "provider",
+  "previousId",
+  "message",
+  "partial",
   "id",
   "prompt",
   "botId",
@@ -78,6 +83,7 @@ const jobKeys = [
   "receipt",
 ];
 const ticketKeys = [
+  "provider",
   "id",
   "jobId",
   "title",
@@ -256,6 +262,10 @@ const blockedReasons = new Map([
 ]);
 function displayJob(item) {
   const job = pick(item, jobKeys);
+  if (Array.isArray(item.connections))
+    job.connections = item.connections
+      .filter((x) => isUUID(x.id) && /^#T-\d+$/u.test(x.shortId))
+      .map((x) => pick(x, ["id", "shortId", "input"]));
   if (["available", "stale", "unverified"].includes(item.sourceStatus))
     job.sourceStatus = item.sourceStatus;
   if (job.trialId && job.reply) job.reply = readable(job.reply, limits.output);
@@ -415,6 +425,35 @@ class Inbox {
   async act(a) {
     let payload;
     switch (a.method) {
+      case "workbench.create":
+        payload = { initial: a.initial };
+        break;
+      case "workbench.link":
+        payload = pick(a, ["upstream", "downstream", "remove"]);
+        break;
+      case "workbench.reorder":
+        payload = { ids: a.ids };
+        break;
+      case "workbench.send":
+        payload = pick(a, ["botId", "prompt", "key", "previous", "generation"]);
+        break;
+      case "workbench.preferences":
+        payload = pick(a, ["root", "binary", "auth"]);
+        break;
+      case "workbench.info": {
+        const info = await this.c.rpc.request(a.method, { botId: a.botId });
+        need(info, messages.unavailable);
+        return { info: pick(info, ["root", "binary", "auth", "folder", "ready", "version"]) };
+      }
+      case "workbench.history": {
+        const rows = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        need(Array.isArray(rows), messages[0]);
+        return {
+          history: rows.map((row) =>
+            pick(row, ["id", "shortId", "message", "reply", "model", "provider"]),
+          ),
+        };
+      }
       case "bots.create":
       case "bots.update":
         payload = {
@@ -696,6 +735,8 @@ export async function handleBot(c, a) {
   // Historical reads do not mutate or refresh the live approval projection.
   if (
     ![
+      "workbench.info",
+      "workbench.history",
       "jobs.get",
       "jobs.list",
       "skills.extractFromJob",
@@ -711,7 +752,15 @@ export async function handleBot(c, a) {
   }
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.draft || id?.detail || id?.page || id?.trial || id?.trialHistory ? id : { id }),
+    ...(id?.info ||
+    id?.history ||
+    id?.draft ||
+    id?.detail ||
+    id?.page ||
+    id?.trial ||
+    id?.trialHistory
+      ? id
+      : { id }),
     issue,
   });
 }

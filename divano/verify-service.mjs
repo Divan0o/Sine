@@ -560,6 +560,20 @@ async function verifyStartup(hasCodex, hasAgy) {
         model: "gpt-test",
         files: true,
       });
+      // Exercise the desktop bridge and the schema-encoded local workbench APIs.
+      assert.equal(await bot("workbench.create", { initial: true }), botId);
+      const localInfo = (await botResult("workbench.info", { botId })).info;
+      assert.equal(localInfo.auth, "login");
+      assert.equal(NodePath.dirname(localInfo.folder), join(home, "sine-daemon"));
+      assert.deepEqual(Object.keys(localInfo).sort(), [
+        "auth",
+        "binary",
+        "folder",
+        "ready",
+        "root",
+        "version",
+      ]);
+      await bot("workbench.reorder", { ids: [botId] });
       const jobId = await bot("jobs.dispatch", {
         botId,
         prompt: "离线收件箱测试",
@@ -568,6 +582,10 @@ async function verifyStartup(hasCodex, hasAgy) {
       await until(() => inbox()?.tickets?.length === 1, "bot approval");
       const ticket = inbox().tickets[0];
       assert.equal(ticket.jobId, jobId);
+      assert.equal(ticket.provider, "codex");
+      const history = (await botResult("workbench.history", { jobId })).history;
+      assert.equal(history.at(-1).id, jobId);
+      assert.match(history.at(-1).shortId, /^#T-[0-9]+$/u);
       assert(!("token" in ticket));
       const pending = await rpc.request("approvals.listPending");
       assert.equal(pending.data[0].id, ticket.id);
@@ -617,6 +635,33 @@ async function verifyStartup(hasCodex, hasAgy) {
       await until(() => inbox()?.jobs?.[0]?.status === "completed", "bot receipt");
       assert.equal(inbox().jobs[0].reply, "离线任务已完成");
       console.log("PASS local bot approval, pinned offline provider and receipt via packaged RPC");
+      const continuation = await bot("workbench.send", {
+        botId,
+        generation: 1,
+        previous: jobId,
+        key: crypto.randomUUID(),
+        prompt: "继续核对",
+      });
+      const historyRows = (await botResult("workbench.history", { jobId: continuation })).history;
+      assert.deepEqual(
+        historyRows.map((row) => row.id),
+        [jobId, continuation],
+      );
+      const queued = inbox().tickets.find((t) => t.jobId === continuation);
+      assert(queued && queued.prompt.includes("离线任务已完成") && !("token" in queued));
+      const edge = { upstream: jobId, downstream: continuation };
+      const currentJob = () => inbox().jobs.find((j) => j.id === continuation);
+      await bot("workbench.link", { ...edge, remove: false });
+      assert.deepEqual(currentJob().connections, [
+        { id: jobId, input: 1, shortId: historyRows[0].shortId },
+      ]);
+      await bot("workbench.link", { ...edge, remove: true });
+      assert.deepEqual(currentJob().connections, []);
+      await bot("approvals.decide", { ticketId: queued.id, ref: queued.ref, decision: "reject" });
+      assert(!inbox().tickets.some((t) => t.id === queued.id));
+      console.log(
+        "PASS workbench local settings, inline history, consent, short IDs and link deltas",
+      );
       const head = await rpc.request("jobs.getTrackSnapshot");
       const draft = await rpc.request("skills.extractFromJob", { jobId });
       const skillId = await bot("skills.save", draft);

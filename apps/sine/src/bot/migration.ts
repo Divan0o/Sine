@@ -216,3 +216,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_model_turn
   ON action_executions(job_id,json_extract(payload_json,'$.phase')) WHERE action_kind='harness.model';
 PRAGMA user_version=3;
 `;
+
+// Preserve UUIDs, including historical trials. Rowids alone can change during VACUUM.
+export const migrationV4 = `
+CREATE TABLE IF NOT EXISTS workbench_settings (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), bots_root TEXT NOT NULL DEFAULT '',
+ gemini_path TEXT NOT NULL DEFAULT '', auth_mode TEXT NOT NULL DEFAULT 'login'
+ CHECK(auth_mode IN ('login','environment','keychain'))
+);
+INSERT OR IGNORE INTO workbench_settings(singleton) VALUES(1);
+CREATE TABLE IF NOT EXISTS bot_folders (
+ bot_id TEXT PRIMARY KEY REFERENCES bots(bot_id) ON DELETE CASCADE, parent TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_numbers (
+ number INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL UNIQUE REFERENCES job_runs(job_id) ON DELETE CASCADE,
+ previous_id TEXT REFERENCES job_runs(job_id), message TEXT
+);
+INSERT OR IGNORE INTO task_numbers(job_id) SELECT job_id FROM job_runs ORDER BY rowid;
+CREATE TRIGGER IF NOT EXISTS assign_task_number AFTER INSERT ON job_runs
+BEGIN INSERT INTO task_numbers(job_id) VALUES(NEW.job_id); END;
+CREATE TABLE IF NOT EXISTS task_links (
+ upstream TEXT NOT NULL REFERENCES job_runs(job_id) ON DELETE CASCADE,
+ downstream TEXT NOT NULL REFERENCES job_runs(job_id) ON DELETE CASCADE,
+ CHECK(upstream<>downstream), PRIMARY KEY(upstream,downstream)
+);
+CREATE INDEX IF NOT EXISTS links_to ON task_links(downstream);
+PRAGMA user_version=4;
+`;

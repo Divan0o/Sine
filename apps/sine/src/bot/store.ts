@@ -1,7 +1,7 @@
 import { NodeSqlite, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { assertSafeStoreFile, badFolder, directory, invalid, need } from "./guards.ts";
 import { privateDirectoryId } from "./files.ts";
-import { migrationV1, migrationV2, migrationV3 } from "./migration.ts";
+import { migrationV1, migrationV2, migrationV3, migrationV4 } from "./migration.ts";
 
 export class BotStore {
   onEnd?: (id: string, status: string, now: number) => void;
@@ -44,7 +44,7 @@ export class BotStore {
           ).run(epoch, epoch, clock());
         }
         need(
-          version === 0 || version === 1 || version === 2 || version === 3,
+          version === 0 || version === 1 || version === 2 || version === 3 || version === 4,
           "任务库版本不兼容，已停止写入。",
         );
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
@@ -67,6 +67,7 @@ export class BotStore {
           WHEN OLD.vault_dir_rel != NEW.vault_dir_rel BEGIN SELECT RAISE(ABORT,'vault'); END;`);
         if (version < 2) db.exec(migrationV2);
         if (version < 3) db.exec(migrationV3);
+        if (version < 4) db.exec(migrationV4);
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;
@@ -93,21 +94,39 @@ export class BotStore {
       throw error;
     }
   }
-  createVault(id: string, slug: string) {
+  settings() {
+    return this.get<{ bots_root: string; gemini_path: string; auth_mode: string }>(
+      "SELECT * FROM workbench_settings WHERE singleton=1",
+    )!;
+  }
+  ownsVault(path: string) {
+    const b = this.get<{ bot_id: string; vault_dir_rel: string; vault_identity: string | null }>(
+      "SELECT bot_id,vault_dir_rel,vault_identity FROM bots WHERE vault_dir_rel=?",
+      NodePath.basename(path),
+    );
+    return !!b?.vault_identity && this.vault(b) === path;
+  }
+  createVault(id: string, slug: string, parent = this.root) {
     need(this.db.isTransaction && !this.get("SELECT 1 FROM bots WHERE slug=?", slug), invalid);
     // An existing directory (including an orphan left by a legacy rename) is
     // never evidence that the new bot owns it, even under the same system UID.
     const reserved =
       this.get("SELECT 1 FROM bots WHERE vault_dir_rel=? COLLATE NOCASE", slug) ||
-      NodeFS.lstatSync(NodePath.join(this.root, slug), { throwIfNoEntry: false });
+      NodeFS.lstatSync(NodePath.join(parent, slug), { throwIfNoEntry: false });
     const name = reserved ? id : slug;
-    const root = NodePath.join(this.root, name);
+    const root = NodePath.join(parent, name);
     NodeFS.mkdirSync(root, { mode: 0o700 });
     return { name, identity: privateDirectoryId(root) };
   }
   vault(b: { bot_id: string; vault_dir_rel: string; vault_identity: string | null }) {
     need(/^[a-z0-9][a-z0-9_-]*$/u.test(b.vault_dir_rel), badFolder);
-    const root = NodePath.join(this.root, b.vault_dir_rel);
+    const parent = this.get<{ parent: string }>(
+      "SELECT parent FROM bot_folders WHERE bot_id=?",
+      b.bot_id,
+    )?.parent;
+    if (parent)
+      need(!!b.vault_identity && NodeFS.realpathSync.native(parent) === parent, badFolder);
+    const root = NodePath.join(parent ?? this.root, b.vault_dir_rel);
     if (!b.vault_identity) {
       const adopt = () => {
         // Existing v1 stores did not pin the directory. Refuse mixed legacy histories.

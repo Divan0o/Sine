@@ -4707,15 +4707,12 @@ import SwiftUI
     let bots = model.botSlice
     let row: DeskObject = ["id":"attention","state":"waiting","role":"assistant"]
     model.state = SineItem(["id":"here","ready":true,"rows":[row]])
-    model.switchStudio(true)
     model.show("botInbox")
-    precondition(model.studioOpen)
     model.openOriginal("here",attention:true)
-    precondition(!model.studioOpen && model.panel == nil && model.focusReply == "attention")
-    model.switchStudio(true)
+    precondition(model.panel?.id == "sourceRecord" && model.focusReply == "attention")
     model.show("botInbox")
     host.botNotifications.route("live")
-    precondition(!model.studioOpen && model.panel?.id == "botInbox" && bots.target == "live")
+    precondition(model.panel?.id == "botInbox" && bots.target == "live")
     model.receive("botResult",["requestId":bots.pending])
     let current: DeskObject = ["id":"live","status":"needs_verification","actionKind":"worktree.merge",
       "actionId":"action","execution":"outcome_unknown","attempt":2,"updatedAt":30]
@@ -4745,10 +4742,9 @@ import SwiftUI
     model.receive("botResult",["requestId":pending,"detail":["job":oldPage,"roomId":"other"]])
     precondition(bots.page == nil && bots.detail == nil)
     model.closePanel()
-    model.switchStudio(true)
     model.show("botInbox")
     model.openOriginal("other",attention:true)
-    precondition(!model.studioOpen && model.panel == nil && posted.last?["op"] == "select" && posted.last?["id"] == "other")
+    precondition(model.panel?.id == "sourceRecord" && posted.last?["op"] == "select" && posted.last?["id"] == "other")
     print("PASS same-room, cross-room and notification routing, paged history, stale detail and action-attempt guards")
   }
 
@@ -4791,6 +4787,7 @@ import SwiftUI
         let stamp = time - Double(n*60+i*1800)*1000
         let task: DeskObject = ["id":"j"+key+"-"+String(i),"botId":"b"+key,"name":names[n],
           "status":past ? (i == 2 && n == 2 ? "cancelled" : "completed") : states[n],
+          "shortId":String(format:"#T-%03d",n*3+i+1),"provider":"codex",
           "model":"offline","prompt":past ? (i == 1 ? "核对上次记录" : "准备任务清单") : prompts[n],
           "createdAt":stamp,"updatedAt":stamp,"routineId":n == 0 ? "r" : "",
           "reply": !past && states[n] == "completed" ? "整理完成，供你核对。" : "",
@@ -4799,7 +4796,7 @@ import SwiftUI
       }
     }
     let ticket: DeskObject = ["id":"approval","jobId":"j1-0","name":names[1],"title":"将改动合并到原分支？",
-      "ref":"local-reference","expires":Date().addingTimeInterval(180).timeIntervalSince1970*1000]
+      "kind":"worktree.merge","prompt":"+ 添加输入为空时的单元测试。","ref":"local-reference","expires":Date().addingTimeInterval(180).timeIntervalSince1970*1000]
     let rule: DeskObject = ["id":"r","botId":"b0","trigger_type":"cron","name":"晨间检查",
       "expression":"0 9 * * 1-5","timezone":"Asia/Shanghai","enabled":true,"next":time+86400000]
     let edge: DeskObject = ["id":"h","fromBot":"b0","fromJob":"j0-0","toBot":"b1",
@@ -4868,18 +4865,15 @@ import SwiftUI
     model.receive("botInbox",studioFixture())
     let off = bots.bots[0]
     precondition(off.count("evo_enabled") == 0)
-    let enable = EvoControl(off,enabled:true)
-    precondition(enable.message.contains("3–4 倍") && enable.message.contains("单独审批"))
-    precondition(Set(enable.fields.keys) == Set(["botId","generation","enabled"]))
-    bots.send(model,"bots.setEvoEnabled",enable.fields)
-    precondition(posted.count == 1 && posted[0]["method"] == "bots.setEvoEnabled" && posted[0].flag("enabled"))
-    precondition(posted[0].count("generation") == 7 && bots.bots[0].count("evo_enabled") == 0)
-    model.receive("botResult",["requestId":bots.pending, "id":"b0"])
+    let order = bots.bots.map(\.id)
+    let moved = BotDrop.ordered(order,from:"b0",to:"b1")!
+    precondition(moved[0] == "b1" && moved[1] == "b0" && BotDrop.ordered(order,from:"b0",to:"b0") == nil)
+    bots.send(model,"workbench.reorder",["ids":moved])
+    precondition(posted.count == 1 && posted[0].strings("ids") == moved)
+    model.receive("botResult",["requestId":bots.pending])
     var data = harnessFixture()
     model.receive("botInbox",data)
-    model.switchStudio(true)
     precondition(bots.bots[0].count("evo_enabled") == 1 && bots.trials.first?.id == "trial")
-    precondition(EvoControl(bots.bots[0],enabled:false).message.contains("撤回"))
     let groups = BotStudio.clipGroups(bots.jobs.filter { $0["botId"] == "b0" })
     precondition(groups.count == 4 && groups.first?.id == "coordinator")
     let children = groups[0].children
@@ -4908,10 +4902,16 @@ import SwiftUI
     }
     window.setVisibility(true)
     ScopeView.frames = 0
-    render(BotStudio(model:model,bots:bots),width:1340,height:900)
+    bots.selectedBot = "b2"
+    bots.target = "j2-0"
+    render(SineHome(model:model),width:1340,height:900,proof:"workbench")
+    window.appearance = NSAppearance(named:.aqua)
+    render(SineHome(model:model),width:900,height:640,proof:"workbench-compact")
+    window.appearance = nil
+    bots.choose("b0")
     precondition(bots.tracks(solo:"").count == 6 && ScopeView.frames == 0 && posted.count == 1)
     render(BotApprovalCard(model:model,bots:bots,ticket:live),width:540,height:440)
-    print("PASS EVO opt-in receipt, cost, ordered Ref/general/domain clips, six idle tracks = 0 frames")
+    print("PASS workbench entry, drag reorder, ordered Ref/general/domain clips, six idle tracks = 0 frames")
     bots.comparing = true
     let form: DeskObject = ["botId":"b0","generation":7,"once":true,"draft":"- 检查\n- 检查"]
     bots.send(model,"harness.startTrial",form)
@@ -4994,7 +4994,7 @@ import SwiftUI
     model.receive("botInbox",fixture)
     precondition(bots.trials[0]["authorizationStatus"] == "pending")
     precondition(BotApprovalCard.preview(bots.tickets[0])?.title == title)
-    render(HarnessSheet(model:model,bots:bots,botId:"b0",engine:.model),width:836,height:604,proof:"harness-consent")
+    render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:836,height:604,proof:"harness-consent")
     render(BotApprovalCard(model:model,bots:bots,ticket:bots.tickets[0]),width:550,height:460)
     let baseLine = "核对发布清单"
     let full = baseLine + "\n记录回退步骤"
@@ -5023,7 +5023,7 @@ import SwiftUI
     model.receive("botResult",["requestId":bots.pending, "trial":trial])
     precondition(bots.trial?.items("rounds").last?.items("variants").count == 4)
     precondition(bots.trials[0].trialPublication == "经验提案 · 待审批")
-    render(HarnessSheet(model:model,bots:bots,botId:"b0",engine:.model),width:836,height:604,proof:"harness-model")
+    render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:836,height:604,proof:"harness-model")
     var retained = trial
     retained["selectedRound"] = 1
     retained["lesson"] = nil
@@ -5068,12 +5068,11 @@ import SwiftUI
     bots.comparing = false
     bots.clearTrials()
     bots.openClip(model,"general")
-    precondition(model.panel?.id == "botJobs" && posted.last?["jobId"] == "general")
+    precondition(model.panel == nil && posted.last?["jobId"] == "general")
     model.receive("botResult",["requestId":bots.pending])
     model.closePanel()
-    model.switchStudio(true)
     bots.openClip(model,"coordinator")
-    precondition(model.panel?.id == "botInbox" && bots.target == "coordinator")
+    precondition(model.panel == nil && bots.target == "coordinator")
     bots.decide(model,live,"approve")
     precondition(posted.last?["method"] == "approvals.decide" && posted.last?["ref"] == live["ref"])
     precondition(posted.allSatisfy { $0.raw["token"] == nil && $0.raw["decision_token"] == nil })
@@ -5100,8 +5099,7 @@ import SwiftUI
     var data = studioFixture()
     let bots = model.botSlice
     model.receive("botInbox",data)
-    model.switchStudio(true)
-    precondition(model.studioOpen && bots.tracks(solo:"").count == 6)
+    precondition(bots.tracks(solo:"").count == 6)
     precondition(bots.tracks(solo:"b2").map(\.id) == ["b2"] && posted.isEmpty)
     precondition(bots.handoffs.first?["toJob"] == "j1-0")
     precondition(bots.needsAttention("j1-0") && bots.needsAttention("j3-0"))
@@ -5168,7 +5166,7 @@ import SwiftUI
       draw()
     }
     precondition(ScopeView.frames == 0)
-    print("PASS six-track studio, rack selection, hidden running and idle waveform frames = 0")
+    print("PASS workbench, Bot selection, hidden running and idle waveform frames = 0")
     precondition(BotGate.allCases.map(\.title) == ["L0 只读","L1a 隔离文件","L1b 沙箱执行","L2 受控写入"])
     let elevated = RackChange(bot,gate:.sandbox)
     precondition(elevated.summary.contains("L1a 隔离文件 → L1b 沙箱执行"))
@@ -5188,11 +5186,10 @@ import SwiftUI
     model.receive("botInbox",studioFixture())
     draw()
     bots.openClip(model,"j1-0")
-    precondition(!model.studioOpen && model.panel?.id == "botInbox" && bots.target == "j1-0")
+    precondition(model.panel == nil && bots.target == "j1-0")
     model.closePanel()
-    model.switchStudio(true)
     bots.openClip(model,"j2-0")
-    precondition(model.panel?.id == "botJobs" && bots.target == "j2-0" && posted.count == 4)
+    precondition(model.panel == nil && bots.target == "j2-0" && posted.count == 4)
     precondition(posted.last?["method"] == "jobs.get" && posted.last?["jobId"] == "j2-0")
     let mergePreview: DeskObject = ["kind":"worktree.merge", "status":"confirmed_success",
       "attempt":2,"receipt":"local","preview":"+ 附加行"]
@@ -5206,7 +5203,7 @@ import SwiftUI
     precondition(bots.detail == nil && bots.page == nil)
     window.setVisibility(false)
     window.contentView = nil
-    print("PASS Solo, mute, ARM policy, gate comparison, locked L3, shared Needs You and artifact routing")
+    print("PASS Bot filter, pause, trigger policy, gate comparison, locked L3, shared Needs You and artifact routing")
   }
   static func main() throws {
     let app = NSApplication.shared
@@ -5562,7 +5559,9 @@ import SwiftUI
       backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     host.window = window
-    let view = NSHostingView(rootView: SineHome(model: client))
+    // Optional diagnostics keep exercising the standalone editor and source
+    // transcript, without adding a second navigation mode to the shipping app.
+    let view = NSHostingView(rootView: EditorFixture(model:client))
     view.sizingOptions = []
     window.contentView = view
     func draw(_ file: String, _ width: Int = 1160, _ height: Int = 770, dark: Bool = false) throws {
@@ -5897,5 +5896,23 @@ import SwiftUI
       )
     }
     window.close()
+  }
+}
+
+private struct EditorFixture: View {
+  @ObservedObject var model: SineSession
+  var body: some View {
+    HStack(spacing:0) {
+      SineSidebar(model:model).frame(width:245)
+      VStack {
+        ConversationStream(model:model).id(model.state.id)
+          .overlay(alignment:.bottom) {
+            if let menu = model.skillMenu, model.canBrowseSkills {
+              SkillPalette(model:model,menu:menu,available:300)
+            }
+          }
+        Composer(model:model,compact:false)
+      }.padding().background(Ink.page)
+    }
   }
 }

@@ -71,6 +71,17 @@ export class BotEngine extends Executions {
     return this.cli.grant(id);
   }
   readonly routines = new Routines(this);
+  readonly liveText = new Map<string, { text: string; at: number }>();
+  stream(id: string, value: string) {
+    const now = this.clock();
+    if (this.closing || now - (this.liveText.get(id)?.at ?? 0) < 120) return;
+    this.s.tx(() => {
+      const j = jobFor(this.s, id);
+      if (j.status !== "running" || isTrialJob(j)) return;
+      this.liveText.set(id, { text: text(value, 32768, true), at: now });
+      this.s.event("job", id, "partial", now);
+    });
+  }
   private writers = new VaultWriters();
   exchangeMemory = nativeExchange();
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
@@ -129,7 +140,12 @@ export class BotEngine extends Executions {
     this.routines.sync();
     return botId;
   }
-  configure(input: Settings, id?: string, generation?: number) {
+  configure(
+    input: Settings,
+    id?: string,
+    generation?: number,
+    quick?: { parent: string; look: object },
+  ) {
     const s = this.s;
     const name = text(input.name, 60);
     const slug = text(input.slug, 48);
@@ -140,7 +156,22 @@ export class BotEngine extends Executions {
         /^[a-zA-Z0-9][\w.-]*$/u.test(model),
       invalid,
     );
-    const binding = this.provider.binding(input.provider, model);
+    const current = id ? botFor(s, id) : undefined;
+    const binding =
+      this.provider.binding(input.provider, model) ??
+      (quick
+        ? {
+            provider_id: "gemini",
+            model_id: model,
+            connection_stamp: "unavailable",
+            account_stamp: "unavailable",
+          }
+        : current &&
+            current.account_stamp === "unavailable" &&
+            current.provider_id === input.provider &&
+            current.model_id === model
+          ? current
+          : undefined);
     need(
       binding &&
         binding.provider_id === input.provider &&
@@ -207,7 +238,7 @@ export class BotEngine extends Executions {
           id,
         );
       } else {
-        const allocated = s.createVault(botId, slug);
+        const allocated = s.createVault(botId, slug, quick?.parent);
         s.run(
           `INSERT INTO bots(bot_id,slug,display_name,status,vault_dir_rel,vault_identity,provider_id,model_id,connection_stamp,account_stamp,autonomy_tier,capability_json,budget_json,created_at,updated_at)
          VALUES(?,?,?,'active',?,?,?,?,?,?,?,?,'{"turns":1}',?,?)`,
@@ -232,6 +263,10 @@ export class BotEngine extends Executions {
         limit,
         botId,
       );
+      if (quick) {
+        s.run("INSERT INTO bot_folders VALUES(?,?)", botId, quick.parent);
+        s.run("UPDATE bots SET ui_synth_json=? WHERE bot_id=?", JSON.stringify(quick.look), botId);
+      }
       s.event("bot", botId, id ? "updated" : "created", now);
     });
     this.routines.sync();
@@ -371,6 +406,7 @@ export class BotEngine extends Executions {
     );
   }
   override release(id: string) {
+    this.liveText.delete(id);
     this.gitTasks.get(id)?.abort();
     this.sandbox.stop(id);
     super.release(id);
@@ -655,7 +691,7 @@ export class BotEngine extends Executions {
     return {
       routines: this.routines.list(),
       skills: skills(s).map(({ id, botId, title }) => ({ id, botId, title })),
-      ...recent(s),
+      ...recent(s, this.liveText),
       bots: botViews(s),
       tickets: pending(s, this.clock()),
     };

@@ -62,10 +62,10 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
   >(
     `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,
        t.payload_sha256 binding,
-       (json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL) localOnly,
+       (json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL OR json_type(j.scope_json,'$.conversation') IS NOT NULL) localOnly,
        EXISTS(SELECT 1 FROM approval_tickets old WHERE old.job_id=t.job_id AND old.status='conflict') conflict,
        CASE WHEN t.action_kind='experience.append' THEN json_extract(j.scope_json,'$.offer.addition') END addition,
-       t.risk_level risk, b.status='active' active, coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.title name
+       t.risk_level risk, b.status='active' active, coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.provider_id provider,j.title name
      FROM approval_tickets t JOIN job_runs j ON j.job_id=t.job_id JOIN bots b ON b.bot_id=t.bot_id
      WHERE t.status='pending' AND t.expires_at>? AND t.auth_generation=b.auth_generation
        AND j.status='needs_approval' AND j.bot_id=t.bot_id AND j.auth_generation=t.auth_generation
@@ -78,7 +78,10 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
 
 const receipt = `CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop'
     THEN CASE WHEN json_extract(a.receipt_json,'$.id')='manual' THEN 'manual' ELSE 'local' END ELSE 'provider' END`;
-const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode workspaceMode,
+const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.provider_id provider,printf('#T-%03d',n.number) shortId,n.previous_id previousId,n.message message,
+  (SELECT json_group_array(json_object('id',other.job_id,'shortId',printf('#T-%03d',other.number),'input',l.downstream=j.job_id))
+    FROM task_links l JOIN task_numbers other ON other.job_id=CASE WHEN l.downstream=j.job_id THEN l.upstream ELSE l.downstream END
+    WHERE l.upstream=j.job_id OR l.downstream=j.job_id) connections,j.workspace_mode workspaceMode,
    COALESCE(json_extract(j.scope_json,'$.effective'),(SELECT autonomy_tier FROM bots WHERE bot_id=j.bot_id)) effective,
    j.thread_id threadId, EXISTS(SELECT 1 FROM runlog_entries l WHERE l.job_id=j.job_id) skip_seven_day_archive,
    j.created_at createdAt,j.updated_at updatedAt,j.routine_id routineId,
@@ -94,7 +97,7 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.workspace_mode wo
    a.action_id actionId,a.action_kind actionKind,a.attempt_count attempt,a.status execution,${receipt} receipt,
    CASE WHEN a.action_kind='provider.send' AND a.status='confirmed_success' AND json_extract(a.receipt_json,'$.via') IS NULL
      THEN json_extract(a.receipt_json,'$.id') END providerThreadId
-   FROM job_runs j LEFT JOIN action_executions a ON a.rowid=(
+   FROM job_runs j JOIN task_numbers n ON j.job_id=n.job_id LEFT JOIN action_executions a ON a.rowid=(
      SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
 
 function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
@@ -109,6 +112,7 @@ function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
     }
     return {
       ...j,
+      connections: JSON.parse(String(j.connections)),
       sourceStatus,
       providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
     };
@@ -126,7 +130,7 @@ function logged(items: readonly JobView[]) {
 
 // Expand primary keys first. No scan of old terminal rows or ledger entries per frame.
 // Pending decisions and unknown outcomes are never truncated.
-export function recent(s: BotStore) {
+export function recent(s: BotStore, live?: ReadonlyMap<string, { text: string }>) {
   const items = jobs(
     s,
     `WHERE j.rowid IN (
@@ -142,7 +146,9 @@ export function recent(s: BotStore) {
     ) ORDER BY j.updated_at DESC,j.rowid DESC`,
   );
   return {
-    jobs: items,
+    jobs: items.map((j) =>
+      j.status === "running" && live?.has(j.id) ? { ...j, partial: live.get(j.id)!.text } : j,
+    ),
     trials: trialViews(
       s,
       "WHERE t.trial_id IN (SELECT value FROM json_each(?)) ORDER BY t.rowid DESC",

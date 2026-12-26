@@ -59,51 +59,41 @@ struct QuotaReading {
 }
 
 @MainActor enum LocalIcons {
-  // Rasterize each sidebar icon once. AppKit snapshots can bypass SwiftUI color filters.
-  private static func monochrome(_ source: NSImage) -> NSImage? {
-    let size = 96
-    var rect = CGRect(x: 0, y: 0, width: size, height: size)
-    guard let pixels = source.cgImage(forProposedRect: &rect, context: nil, hints: nil),
-      let gray = CGContext(
-        data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-    else { return nil }
-    gray.interpolationQuality = .high
-    gray.draw(pixels, in: CGRect(x: 0, y: 0, width: size, height: size))
-    guard let image = gray.makeImage() else { return nil }
-    return NSImage(cgImage: image, size: source.size)
-  }
-
   static let codex: NSImage? = {
     for path in [
       "/Applications/Codex.app",
       "/Applications/ChatGPT.app/Contents/Resources/icon-codex-light.png",
     ] {
       if path.hasSuffix(".app") && FileManager.default.fileExists(atPath: path) {
-        return monochrome(NSWorkspace.shared.icon(forFile: path))
+        return NSWorkspace.shared.icon(forFile: path)
       }
-      if let image = NSImage(contentsOfFile: path) { return monochrome(image) }
+      if let image = NSImage(contentsOfFile: path) { return image }
     }
     return nil
   }()
   static let agy: NSImage? = {
     let path = "/Applications/Antigravity.app"
     guard FileManager.default.fileExists(atPath: path) else { return nil }
-    return monochrome(NSWorkspace.shared.icon(forFile: path))
+    return NSWorkspace.shared.icon(forFile: path)
+  }()
+  static let gemini: NSImage? = {
+    for path in ["/Applications/Gemini.app", NSHomeDirectory() + "/Applications/Gemini.app"] {
+      if FileManager.default.fileExists(atPath: path) { return NSWorkspace.shared.icon(forFile: path) }
+    }
+    return nil
   }()
   static let brand: NSImage? = {
     let asset = "apps/web/dist/desk.svg"
     if let image = NSImage(contentsOf: DeskPaths.resources.appendingPathComponent(asset)) {
-      return monochrome(image)
+      return image
     }
     #if SINE_CHECKS
       // Standalone QA binaries resolve the exact SVG copied by stage.mjs.
       let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
       return NSImage(contentsOf: root.appendingPathComponent("apps/web/public/desk.svg"))
-        .flatMap(monochrome)
     #else
-      return monochrome(NSApp.applicationIconImage)
+      return NSApp.applicationIconImage
     #endif
   }()
 }
