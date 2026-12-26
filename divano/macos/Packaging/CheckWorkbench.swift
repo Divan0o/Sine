@@ -680,6 +680,89 @@ private final class CheckWorkbench: NSObject {
     add("paintObservations", Double(difference.count))
     report("paint")
   }
+  // Diagnostic only. Both targets belong to this isolated synthetic-data QA process.
+  func compareFocus() {
+    let aux = NSWindow(
+      contentRect: NSRect(
+        x: window.frame.minX + 35, y: window.frame.minY + 20, width: 120, height: 70),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    aux.title = "QA"
+    aux.isRestorable = false
+    aux.isReleasedWhenClosed = false
+    defer { aux.orderOut(nil) }
+    for phase in ["main", "aux", "restored"] {
+      let owner = phase == "aux" ? aux : window
+      owner.makeKeyAndOrderFront(nil)
+      pump(until: Date().addingTimeInterval(0.15))
+      var mainBefore = 0
+      var auxBefore = 0
+      var mainAfter = 0
+      var appActive = 0
+      var visible = 0
+      var moved = 0
+      var resized = 0
+      var hits = 0
+      var xSamples = [CGFloat]()
+      var widthSamples = [CGFloat]()
+      var hitType = ""
+      for step in 0..<n {
+        if !owner.isKeyWindow {
+          owner.makeKeyAndOrderFront(nil)
+          pump(until: Date().addingTimeInterval(0.02))
+        }
+        guard let host = window.contentView, let split = root.pane({ $0.id == "splitter" }) else {
+          print(phase, "missing splitter")
+          failures += 1
+          return
+        }
+        let from = split.center
+        let hostPoint = host.superview?.convert(from, from: nil) ?? from
+        if let hit = host.hitTest(hostPoint) {
+          hits += 1
+          if hitType.isEmpty { hitType = String(describing: type(of: hit)) }
+        }
+        let initial = bots.layout.width(host.bounds.width)
+        let dx: CGFloat = step.isMultiple(of: 2) ? -20 : 20
+        let to = NSPoint(x: from.x + dx, y: from.y)
+        if window.isKeyWindow { mainBefore += 1 }
+        if aux.isKeyWindow { auxBefore += 1 }
+        if NSApp.isActive { appActive += 1 }
+        if window.occlusionState.contains(.visible) { visible += 1 }
+        split.event(.leftMouseDown, at: from)
+        split.event(.leftMouseDragged, at: to)
+        split.event(.leftMouseUp, at: to)
+        layout()
+        guard nextDisplay(), let after = root.pane({ $0.id == "splitter" }) else {
+          print(phase, "missing display")
+          failures += 1
+          return
+        }
+        if window.isKeyWindow { mainAfter += 1 }
+        let current = bots.layout.width(host.bounds.width)
+        if abs(after.center.x - from.x - dx) < 1.0 { moved += 1 }
+        if abs(current - initial + dx) < 1.0 { resized += 1 }
+        if step == 0 {
+          xSamples.append(from.x)
+          widthSamples.append(initial)
+        }
+        if step < 2 {
+          xSamples.append(after.center.x)
+          widthSamples.append(current)
+        }
+      }
+      print(
+        phase, "n", n, "mainBefore", mainBefore, "auxBefore", auxBefore, "mainAfter", mainAfter,
+        "active", appActive, "visible", visible)
+      print(
+        phase, "hit", hitType, hits, "moved", moved, "resized", resized, "x", xSamples, "width",
+        widthSamples)
+      if mainBefore + auxBefore != n || (phase == "aux" ? auxBefore : mainBefore) != n || moved != n
+        || resized != n
+      {
+        failures += 1
+      }
+    }
+  }
   func benchmark() {
     // Window-linked timestamps report display cadence, not GPU work duration.
     // A heartbeat gap measures main-run-loop unavailability, including modal tracking.
@@ -704,6 +787,10 @@ private final class CheckWorkbench: NSObject {
     add("screenMaxHz", Double(window.screen?.maximumFramesPerSecond ?? 0))
     if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
     report("display")
+    if args.contains("--focus") {
+      compareFocus()
+      return
+    }
     var ran = false
     for scenario in [
       "firstTask", "task", "bot", "slow", "stream", "settings", "scroll", "zoom", "drag", "preview",

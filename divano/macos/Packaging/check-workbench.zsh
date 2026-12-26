@@ -4,6 +4,7 @@
 #   cardBin=$(swift build --package-path divano/macos/Cards --scratch-path "$scratch/cards" -c release --show-bin-path)
 #   zsh divano/macos/Packaging/check-workbench.zsh divano/macos "$cardBin" "$scratch/bench"
 #   for size in 24 500 5000; do "$scratch/bench/run" "$size" > "$scratch/$size.jsonl"; done
+#   "$scratch/bench/run" 24 --recent --focus   # switch between two in-process windows
 #   "$scratch/bench/run" 500 --idle
 #   "$scratch/bench/run" 500 --cold  # 100 launches, first click per launch
 # To compare the old UI, supply the original divano/macos as argument one and use

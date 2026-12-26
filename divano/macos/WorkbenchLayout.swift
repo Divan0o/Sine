@@ -141,6 +141,52 @@ final class WorkbenchLayout: ObservableObject {
   }
 }
 
+// Only this non-destructive handle accepts the click that activates the window.
+// Keep approval and send buttons on the normal first-click policy.
+private struct SplitHandle: NSViewRepresentable {
+  let layout: WorkbenchLayout
+  let available: CGFloat
+  let direction: CGFloat
+  @Binding var dragging: Bool
+
+  func makeNSView(context: Context) -> Handle { Handle(frame: .zero) }
+  func updateNSView(_ view: Handle, context: Context) { view.owner = self }
+
+  final class Handle: NSView {
+    var owner: SplitHandle?
+    private var start: (x: CGFloat, width: CGFloat)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+      guard let owner, event.buttonNumber == 0 else { return }
+      if event.clickCount == 2 {
+        start = nil
+        owner.layout.resetWidth()
+      } else {
+        start = (event.locationInWindow.x, owner.layout.width(owner.available))
+      }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+      guard let owner, let start else { return }
+      let delta = event.locationInWindow.x - start.x
+      if !owner.dragging {
+        guard abs(delta) >= 2 else { return }
+        owner.dragging = true
+      }
+      owner.layout.resize(start.width + owner.direction * delta, available: owner.available)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+      defer { start = nil }
+      guard let owner, start != nil, owner.dragging else { return }
+      mouseDragged(with: event)
+      owner.dragging = false
+      owner.layout.commitWidth()
+    }
+  }
+}
+
 struct WorkbenchSplit: View {
   @ObservedObject var layout: WorkbenchLayout
   let available: CGFloat
@@ -150,8 +196,6 @@ struct WorkbenchSplit: View {
   @SineState private var hovering = false
   @SineState private var dragging = false
   @SineState private var cursorPushed = false
-  @SineState private var anchorX: CGFloat?
-  @SineState private var anchorWidth: CGFloat?
 
   private static let hitWidth: CGFloat = 12
   private static let step: CGFloat = 16
@@ -159,32 +203,6 @@ struct WorkbenchSplit: View {
 
   private var direction: CGFloat {
     layoutDirection == .rightToLeft ? 1 : -1
-  }
-
-  private var dragGesture: some Gesture {
-    DragGesture(minimumDistance: 2, coordinateSpace: .global)
-      .onChanged { value in
-        if !dragging {
-          dragging = true
-          anchorX = value.startLocation.x
-          anchorWidth = layout.width(available)
-          setCursor(active: true)
-        }
-        guard let startX = anchorX, let startWidth = anchorWidth else { return }
-        let delta = (value.location.x - startX) * direction
-        layout.resize(startWidth + delta, available: available)
-      }
-      .onEnded { value in
-        if let startX = anchorX, let startWidth = anchorWidth {
-          let delta = (value.location.x - startX) * direction
-          layout.resize(startWidth + delta, available: available)
-        }
-        dragging = false
-        anchorX = nil
-        anchorWidth = nil
-        layout.commitWidth()
-        setCursor(active: hovering)
-      }
   }
 
   var body: some View {
@@ -200,7 +218,8 @@ struct WorkbenchSplit: View {
                 .fill(Ink.green.opacity(0.85))
                 .frame(width: 2)
             }
-            Color.clear
+            SplitHandle(
+              layout: layout, available: available, direction: direction, dragging: $dragging)
           }
           .frame(width: Self.hitWidth)
           .frame(maxHeight: .infinity)
@@ -209,10 +228,7 @@ struct WorkbenchSplit: View {
             hovering = inside
             setCursor(active: inside || dragging)
           }
-          .onTapGesture(count: 2) {
-            layout.resetWidth()
-          }
-          .gesture(dragGesture)
+          .onChange(of: dragging) { _, active in setCursor(active: active || hovering) }
         }
         .focusable()
         .focused($focused)
@@ -264,8 +280,6 @@ struct WorkbenchSplit: View {
   private func finishActiveDragIfNeeded() {
     guard dragging else { return }
     dragging = false
-    anchorX = nil
-    anchorWidth = nil
     layout.commitWidth()
   }
 }
@@ -273,9 +287,9 @@ struct WorkbenchSplit: View {
 enum TaskMoveDrop {
   static func reordered(_ ids: [String], from: String, before target: String?) -> [String]? {
     guard !from.isEmpty,
-          !ids.contains(""),
-          Set(ids).count == ids.count,
-          let sourceIndex = ids.firstIndex(of: from)
+      !ids.contains(""),
+      Set(ids).count == ids.count,
+      let sourceIndex = ids.firstIndex(of: from)
     else { return nil }
 
     var next = ids
@@ -283,8 +297,8 @@ enum TaskMoveDrop {
 
     if let target {
       guard !target.isEmpty,
-            target != from,
-            let targetIndex = next.firstIndex(of: target)
+        target != from,
+        let targetIndex = next.firstIndex(of: target)
       else { return nil }
       next.insert(item, at: targetIndex)
     } else {
