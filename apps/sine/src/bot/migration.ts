@@ -1,3 +1,5 @@
+import type { BotStore } from "./store.ts";
+import { orderMigration } from "./taskOrder.ts";
 export const migrationV1 = `
 CREATE TABLE IF NOT EXISTS bots (
   bot_id               TEXT PRIMARY KEY,
@@ -243,3 +245,46 @@ CREATE TABLE IF NOT EXISTS task_links (
 CREATE INDEX IF NOT EXISTS links_to ON task_links(downstream);
 PRAGMA user_version=4;
 `;
+
+// v4 had no trustworthy effort snapshot. Preserve historical evidence exactly,
+// including NULL for the old effort. Do not guess from today's Bot settings.
+export function migrateV5(s: BotStore, now: number) {
+  if (!s.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='thinking_level'"))
+    s.db.exec(
+      "ALTER TABLE job_runs ADD COLUMN thinking_level TEXT CHECK(thinking_level IN ('low','medium','high','xhigh','default'))",
+    );
+  if (!s.get("SELECT 1 FROM pragma_table_info('task_numbers') WHERE name='body_only'"))
+    s.db.exec(
+      "ALTER TABLE task_numbers ADD COLUMN body_only INTEGER NOT NULL DEFAULT 0 CHECK(body_only IN (0,1))",
+    );
+  if (!s.get("SELECT 1 FROM pragma_table_info('task_numbers') WHERE name='requested_effort'"))
+    s.db.exec("ALTER TABLE task_numbers ADD COLUMN requested_effort TEXT");
+  s.db.exec(orderMigration);
+  s.db.exec(`CREATE TABLE IF NOT EXISTS bot_creations (
+    request_key TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(bot_id),fingerprint TEXT NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS immutable_model BEFORE UPDATE OF provider_id,model_id ON bots
+    WHEN NEW.provider_id <> OLD.provider_id OR NEW.model_id <> OLD.model_id
+    BEGIN SELECT RAISE(ABORT,'identity'); END;`);
+  const retired = "provider_id NOT IN ('codex','antigravity')";
+  const unverified =
+    "thinking_level IS NULL AND (status='queued' OR EXISTS(SELECT 1 FROM approval_tickets a WHERE a.job_id=job_runs.job_id AND a.action_kind IN ('provider.send','harness.authorize')))";
+  s.run(`UPDATE bots SET auto_trigger_enabled=0,evo_enabled=0 WHERE ${retired}`);
+  s.run(
+    `UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id IN (SELECT bot_id FROM bots WHERE ${retired})`,
+  );
+  s.run(
+    `UPDATE job_runs SET status='blocked',error_code='binding',updated_at=? WHERE status IN ('queued','needs_approval','running')
+    AND (${retired} OR (${unverified})) AND NOT EXISTS(SELECT 1 FROM action_executions a WHERE a.job_id=job_runs.job_id AND a.status IN ('executing','outcome_unknown','confirmed_success','confirmed_failed'))`,
+    now,
+  );
+  s.run(
+    "UPDATE approval_tickets SET status='revoked',decided_at=?,decided_via='system_revoke' WHERE status='pending' AND job_id IN (SELECT job_id FROM job_runs WHERE status='blocked' AND error_code='binding')",
+    now,
+  );
+  s.run(
+    "UPDATE action_executions SET status='cancelled',updated_at=? WHERE status='pending_exec' AND job_id IN (SELECT job_id FROM job_runs WHERE status='blocked' AND error_code='binding')",
+    now,
+  );
+  s.db.exec("PRAGMA user_version=5");
+}

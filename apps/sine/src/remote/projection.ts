@@ -90,7 +90,10 @@ function review(t: Ticket, access: Access) {
         true,
         t.kind === "worktree.merge",
       );
-      const model = risk === "L3" ? mobileText(t.model, 100) : null;
+      const model =
+        risk === "L3"
+          ? mobileText(t.model + (t.thinking_level ? " · 思考 " + t.thinking_level : ""), 128)
+          : null;
       const conflict = !!t.conflict;
       const view = {
         ...base,
@@ -123,7 +126,10 @@ export function inbox(e: BotEngine, access: Access, check: () => void) {
     check();
     const now = e.clock();
     const bots = botViews(e.s)
-      .filter((b) => b.status === "active" && recordId(b.id))
+      .filter(
+        (b) =>
+          b.status === "active" && ["codex", "antigravity"].includes(b.provider) && recordId(b.id),
+      )
       .map((b) => ({ id: b.id, name: label(b.name) }));
     const tickets = pendingReviews(e.s, now).map((t) => review(t, access));
     const jobs = recent(e.s).jobs.map((j) => {

@@ -25,7 +25,7 @@ export function botViews(s: BotStore, id?: string) {
   if (id !== undefined) botFor(s, id);
   return s
     .all<Omit<BotView, "ui_synth_json"> & { ui_synth_json: string }>(
-      `SELECT bot_id id,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
+      `SELECT bot_id id,(SELECT revision FROM task_order_revisions r WHERE r.bot_id=bots.bot_id) orderRevision,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
       auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,evo_enabled,coalesce(json_extract(budget_json,'$.fanout'),4) fanout
      FROM bots WHERE (? IS NULL OR bot_id=?) ORDER BY created_at,rowid`,
       id ?? null,
@@ -61,7 +61,7 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
     }
   >(
     `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,
-       t.payload_sha256 binding,
+       t.payload_sha256 binding,j.thinking_level,
        (json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL OR json_type(j.scope_json,'$.conversation') IS NOT NULL) localOnly,
        EXISTS(SELECT 1 FROM approval_tickets old WHERE old.job_id=t.job_id AND old.status='conflict') conflict,
        CASE WHEN t.action_kind='experience.append' THEN json_extract(j.scope_json,'$.offer.addition') END addition,
@@ -78,7 +78,7 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
 
 const receipt = `CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop'
     THEN CASE WHEN json_extract(a.receipt_json,'$.id')='manual' THEN 'manual' ELSE 'local' END ELSE 'provider' END`;
-const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.provider_id provider,printf('#T-%03d',n.number) shortId,n.previous_id previousId,n.message message,
+const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.thinking_level,j.depth,j.provider_id provider,printf('#T-%03d',n.number) shortId,n.previous_id previousId,n.message message,
   (SELECT json_group_array(json_object('id',other.job_id,'shortId',printf('#T-%03d',other.number),'input',l.downstream=j.job_id))
     FROM task_links l JOIN task_numbers other ON other.job_id=CASE WHEN l.downstream=j.job_id THEN l.upstream ELSE l.downstream END
     WHERE l.upstream=j.job_id OR l.downstream=j.job_id) connections,j.workspace_mode workspaceMode,
@@ -100,7 +100,7 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.depth,j.provider_id provi
    FROM job_runs j JOIN task_numbers n ON j.job_id=n.job_id LEFT JOIN action_executions a ON a.rowid=(
      SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
 
-function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
+export function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
   return s.all<JobView>(jobSelect + " " + query, ...args).map((j) => {
     let sourceStatus = j.sourceStatus;
     if (sourceStatus === "available") {

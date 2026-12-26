@@ -6,6 +6,7 @@ import { sameExperience } from "./experience.ts";
 import { hash, need, stale } from "./guards.ts";
 import { harnessText } from "./harnessInput.ts";
 import { assertAction, claimAction, claimModel, localReceipt, settle } from "./ledger.ts";
+import { beforeDelivery } from "./executions.ts";
 import { finalRound } from "./modelProtocol.ts";
 import { modelState, type ModelTurn } from "./modelProof.ts";
 import type { BotEngine } from "./orchestrator.ts";
@@ -181,8 +182,8 @@ async function send(e: BotEngine, rootId: string, turn: ModelTurn) {
     live(e, j.job_id);
     started = true;
     receipt = await Promise.race([worker.send(action), stopped.promise]);
-  } catch {
-    /* No trusted response proves delivery after send. */
+  } catch (error) {
+    if (error === beforeDelivery) started = false;
   } finally {
     e.release(j.job_id);
   }

@@ -65,6 +65,7 @@ function authorization(s: BotStore, root: Job, ticketId: string) {
     preview: hash(preview),
     session: root.thread_id,
     model: root.model_id,
+    ...(root.thinking_level ? { thinking_level: root.thinking_level } : {}),
     objective: root.objective_digest,
   });
   const last = plan.workers.at(-1)!;
@@ -211,13 +212,14 @@ function inspectChain(s: BotStore, root: Job, submission?: Submission, progress?
   const result = replay(plan, (turn) => {
     const { jobId, phase, round, prompt } = turn;
     const child = jobs.get(jobId);
-    need(child, stale);
+    need(child && child.thinking_level === root.thinking_level, stale);
     const key = jobId + ":" + phase;
     const action = actions.get(key);
     actions.delete(key);
     const input = hash(prompt);
     const payload = JSON.stringify({
       grant: grant.action_id,
+      ...(child.thinking_level ? { thinking_level: child.thinking_level } : {}),
       phase,
       round,
       input,

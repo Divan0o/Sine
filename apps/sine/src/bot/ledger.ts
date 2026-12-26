@@ -148,6 +148,8 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
     ),
     stale,
   );
+  if (kind === "provider.send" || kind === "harness.authorize")
+    need(j.thinking_level && JSON.parse(a.payload_json).thinking_level === j.thinking_level, stale);
   if (kind === "harness.authorize") {
     need(validAuthorization(s, j, a.ticket_id), stale);
     return;

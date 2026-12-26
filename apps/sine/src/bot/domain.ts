@@ -69,6 +69,7 @@ export type Worker = {
 };
 export type Provider = {
   binding: (provider: string, model: string) => Binding | undefined;
+  efforts?: (provider: string, model: string) => readonly string[];
   prepare: (job: Job) => Worker;
   lookup?: (action: Action) => Promise<Receipt | undefined>;
 };
@@ -89,11 +90,13 @@ export const botFor = (s: BotStore, id: string) => {
   need(b, invalid);
   return b;
 };
+export const editableBot = (s: BotStore, id: string) => {
+  const b = botFor(s, id);
+  need(["codex", "antigravity"].includes(b.provider_id), invalid);
+  return b;
+};
 export const jobFor = (s: BotStore, id: string) => {
-  const j = s.get<Job>(
-    "SELECT j.*,b.thinking_level FROM job_runs j JOIN bots b USING(bot_id) WHERE j.job_id=?",
-    id,
-  );
+  const j = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", id);
   need(j, invalid);
   return j;
 };
@@ -192,5 +195,13 @@ export function authorized(s: BotStore, j: Job, provider: Provider) {
     )
       return false;
   }
+  if (!["codex", "antigravity"].includes(j.provider_id)) return false;
+  if (
+    j.thinking_level &&
+    j.thinking_level !== "default" &&
+    provider.efforts &&
+    !provider.efforts(j.provider_id, j.model_id).includes(j.thinking_level)
+  )
+    return false;
   return pinnedOwner(s, j) && sameBinding(j, provider.binding(j.provider_id, j.model_id));
 }

@@ -24,6 +24,7 @@ import {
   actionsFor,
   authorized,
   botFor,
+  editableBot,
   jobFor,
   isTrialJob,
   pinnedOwner,
@@ -58,7 +59,13 @@ export type Settings = {
   thinking_level?: string | undefined;
   controlled?: boolean | undefined;
 };
-export type Dispatch = { botId: string; prompt: string; key: string; depth?: number };
+export type Dispatch = {
+  thinking_level?: string | undefined;
+  botId: string;
+  prompt: string;
+  key: string;
+  depth?: number;
+};
 const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
 export class BotEngine extends Executions {
   private readonly gitTasks = new Map<string, AbortController>();
@@ -72,15 +79,21 @@ export class BotEngine extends Executions {
   }
   readonly routines = new Routines(this);
   readonly liveText = new Map<string, { text: string; at: number }>();
+  readonly previews = new Set<(jobId: string, value: string) => void>();
   stream(id: string, value: string) {
     const now = this.clock();
     if (this.closing || now - (this.liveText.get(id)?.at ?? 0) < 120) return;
-    this.s.tx(() => {
-      const j = jobFor(this.s, id);
-      if (j.status !== "running" || isTrialJob(j)) return;
-      this.liveText.set(id, { text: text(value, 32768, true), at: now });
-      this.s.event("job", id, "partial", now);
-    });
+    const j = jobFor(this.s, id);
+    if (j.status !== "running" || isTrialJob(j)) return;
+    // Previews are advisory. A rejected fragment cannot abort an in-flight delivery.
+    let partial: string;
+    try {
+      partial = text(value, 32768, true);
+    } catch {
+      return;
+    }
+    this.liveText.set(id, { text: partial, at: now });
+    for (const notify of this.previews) notify(id, partial);
   }
   private writers = new VaultWriters();
   exchangeMemory = nativeExchange();
@@ -124,7 +137,7 @@ export class BotEngine extends Executions {
     const { botId, generation, status } = input;
     need(["active", "paused", "archived"].includes(status), invalid);
     this.s.tx(() => {
-      const previous = botFor(this.s, botId);
+      const previous = editableBot(this.s, botId);
       need(previous.auth_generation === generation, stale);
       if (previous.status === status) return;
       const now = this.clock();
@@ -140,11 +153,46 @@ export class BotEngine extends Executions {
     this.routines.sync();
     return botId;
   }
+  reconnectBot(id: string, generation: number) {
+    const b = editableBot(this.s, id);
+    const binding = this.provider.binding(b.provider_id, b.model_id);
+    need(
+      binding &&
+        binding.model_id === b.model_id &&
+        binding.provider_id === b.provider_id &&
+        sameBinding(binding, binding),
+      unavailable,
+    );
+    this.s.tx(() => {
+      need(botFor(this.s, id).auth_generation === generation, stale);
+      if (sameBinding(b, binding)) return;
+      const now = this.clock();
+      this.stopBot(id, now);
+      this.s.run(
+        "UPDATE bots SET connection_stamp=?, account_stamp=?,auth_generation=auth_generation+1, auto_trigger_enabled=0,evo_enabled=0,auto_trigger_meta=?,updated_at=? WHERE bot_id=?",
+        binding.connection_stamp,
+        binding.account_stamp,
+        JSON.stringify({
+          operator: "system_revoke",
+          scope: id,
+          effective_at: now,
+          queued_job_policy: "cancel_queued",
+        }),
+        now,
+        id,
+      );
+      this.s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
+      this.routines.clearWaiting(id);
+      this.s.event("bot", id, "reconnected", now);
+    });
+    this.routines.sync();
+    return id;
+  }
   configure(
     input: Settings,
     id?: string,
     generation?: number,
-    quick?: { parent: string; look: object },
+    quick?: { parent: string; look: object; key: string; fingerprint: string },
   ) {
     const s = this.s;
     const name = text(input.name, 60);
@@ -157,26 +205,21 @@ export class BotEngine extends Executions {
       invalid,
     );
     const current = id ? botFor(s, id) : undefined;
-    const binding =
-      this.provider.binding(input.provider, model) ??
-      (quick
-        ? {
-            provider_id: "gemini",
-            model_id: model,
-            connection_stamp: "unavailable",
-            account_stamp: "unavailable",
-          }
-        : current &&
-            current.account_stamp === "unavailable" &&
-            current.provider_id === input.provider &&
-            current.model_id === model
-          ? current
-          : undefined);
+    need(["codex", "antigravity"].includes(input.provider), invalid);
+    if (current) {
+      need(
+        input.provider === current.provider_id &&
+          model === current.model_id &&
+          (input.thinking_level === undefined || input.thinking_level === current.thinking_level),
+        invalid,
+      );
+    }
+    const binding = this.provider.binding(input.provider, model);
     need(
       binding &&
         binding.provider_id === input.provider &&
         binding.model_id === model &&
-        sameBinding(binding, binding),
+        sameBinding(current ?? binding, binding),
       unavailable,
     );
     const limit =
@@ -205,7 +248,6 @@ export class BotEngine extends Executions {
         const revoke =
           b.slug !== slug ||
           b.autonomy_tier !== tier ||
-          b.thinking_level !== thinking ||
           (JSON.parse(b.budget_json).fanout ?? 4) !== limit ||
           !sameBinding(b, binding);
         if (revoke) {
@@ -264,6 +306,7 @@ export class BotEngine extends Executions {
         botId,
       );
       if (quick) {
+        s.run("INSERT INTO bot_creations VALUES(?,?,?)", quick.key, botId, quick.fingerprint);
         s.run("INSERT INTO bot_folders VALUES(?,?)", botId, quick.parent);
         s.run("UPDATE bots SET ui_synth_json=? WHERE bot_id=?", JSON.stringify(quick.look), botId);
       }
@@ -314,17 +357,32 @@ export class BotEngine extends Executions {
 
     const old = s.get<Job>("SELECT * FROM job_runs WHERE idempotency_key=?", input.key);
     if (old) {
-      need(!isTrialJob(old) && old.bot_id === input.botId && old.input_prompt === prompt, invalid);
+      need(
+        !isTrialJob(old) &&
+          old.bot_id === input.botId &&
+          old.input_prompt === prompt &&
+          (input.thinking_level === undefined || old.thinking_level === input.thinking_level),
+        invalid,
+      );
       return old.job_id;
     }
     const b = botFor(s, input.botId);
-    need(b.status === "active", invalid);
+    need(b.status === "active" && ["codex", "antigravity"].includes(b.provider_id), invalid);
+    const choices = this.provider.efforts?.(b.provider_id, b.model_id);
+    const effort =
+      input.thinking_level ??
+      (choices && !choices.includes(b.thinking_level) ? "default" : b.thinking_level);
+    need(
+      ["low", "medium", "high", "xhigh", "default"].includes(effort) &&
+        (effort === "default" || !choices || choices.includes(effort)),
+      invalid,
+    );
     const now = this.clock(),
       id = NodeCrypto.randomUUID();
     const { target: path, pin } = claimFolder(this, s.vault(b), id);
     s.run(
-      `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,workspace_pin,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at)
-       VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO job_runs(job_id,bot_id,routine_id,root_job_id,depth,thread_id,trigger_source,idempotency_key,status,title,input_prompt,objective_digest,workspace_mode,workspace_path,workspace_pin,auth_generation,provider_id,model_id,connection_stamp,account_stamp,created_at,updated_at,thinking_level)
+       VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,'task_folder',?,?,?,?,?,?,?,?,?,?)`,
       id,
       b.bot_id,
       routineId,
@@ -345,6 +403,7 @@ export class BotEngine extends Executions {
       b.account_stamp,
       now,
       now,
+      effort,
     );
     s.event("job", id, "queued", now);
     return id;
@@ -359,7 +418,8 @@ export class BotEngine extends Executions {
         transition(s, j, "blocked", now, "binding");
         return;
       }
-      attachExperience(s, j);
+      if (!s.get("SELECT 1 FROM task_numbers WHERE job_id=? AND body_only=1", id))
+        attachExperience(s, j);
       transition(s, j, "running", now);
       const running = jobFor(s, id);
       requestApproval(s, running, now);

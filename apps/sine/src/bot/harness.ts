@@ -1,3 +1,4 @@
+import { editableBot } from "./domain.ts";
 import { trialLimits, probeRoles } from "../../../../packages/contracts/src/sineHarness.ts";
 import { evidenceProtocol } from "./evidencePolicy.ts";
 import { requestApproval } from "./approvals.ts";
@@ -230,7 +231,7 @@ async function runTrial(e: BotEngine, ctx: RunCtx) {
 export function setEvoEnabled(e: BotEngine, raw: unknown): string {
   const p = decodeEvo(raw);
   return e.s.tx(() => {
-    const b = botFor(e.s, p.botId);
+    const b = editableBot(e.s, p.botId);
     need(b.auth_generation === p.generation, stale);
     need(p.enabled ? b.status === "active" : b.status === "active" || b.status === "paused", stale);
     const now = e.clock();
