@@ -42,7 +42,7 @@ linkCards=(-I "$cardBin" -I "$cardBin/Modules" -L "$cardBin" -lSineCards)
 for license in a2ui/LICENSE swift-json-schema/LICENSE swift-collections/LICENSE.txt; do
   cp "$working/cards/checkouts/$license" "$app/Contents/Resources/${license%%/*}-LICENSE"
 done
-swift "$native/Packaging/Icon.swift" "$native/Packaging/sine-v3.png" "$working/Desk.iconset"
+swift "$native/Packaging/Icon.swift" "$working/Desk.iconset"
 iconutil --convert icns "$working/Desk.iconset" -o "$app/Contents/Resources/Desk.icns"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
   -framework AppKit "${linkCards[@]}" "$native"/*.swift -o "$app/Contents/MacOS/DivanoDesk"

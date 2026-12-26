@@ -229,7 +229,7 @@ private struct PrivateForm: View {
           HStack {
             Button("取消并清空") { session.cancel() }
             Spacer()
-            Button("确认填入") { session.deliver() }.buttonStyle(.borderedProminent)
+            Button("确认填入") { session.deliver() }.buttonStyle(QuietButton(prominent: true))
           }
           .disabled(session.busy)
         } else {
@@ -307,7 +307,7 @@ private struct PrivateForm: View {
       HStack {
         Button("清空输入") { session.cancel() }.disabled(session.text.isEmpty)
         Spacer()
-        Button("去选择输入框") { session.chooseField() }.buttonStyle(.borderedProminent).disabled(
+        Button("去选择输入框") { session.chooseField() }.buttonStyle(QuietButton(prominent: true)).disabled(
           !session.valid || session.target == nil)
       }
     }.disabled(session.busy)

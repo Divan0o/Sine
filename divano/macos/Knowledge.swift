@@ -415,7 +415,7 @@ private struct KnowledgeReader: View {
           Text(range.length > 4000 ? "最多选取 4000 字" : "选中文字和出处，加入本机草稿。")
             .font(.subheadline).foregroundStyle(.secondary)
           Spacer()
-          Button("引用选段") { quote(note) }.buttonStyle(.borderedProminent)
+          Button("引用选段") { quote(note) }.buttonStyle(QuietButton(prominent: true))
             .disabled(adding || reading || note.citation(range) == nil)
         }.padding(.horizontal, 18).padding(.vertical, 8)
         Divider()
@@ -468,7 +468,7 @@ private struct KnowledgeReader: View {
             Text("请查看 Mac 上的权限提示，或手动选择笔记文件夹。\n取消选择会保留原来的知识库。")
               .font(.body).multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(
                 5)
-            Button("选择笔记文件夹…", action: selectFolder).buttonStyle(.borderedProminent)
+            Button("选择笔记文件夹…", action: selectFolder).buttonStyle(QuietButton(prominent: true))
               .controlSize(.large)
           } else {
             ProgressView().controlSize(.small)
@@ -499,7 +499,7 @@ private struct KnowledgeReader: View {
                 request = LibraryRequest()
               }
             }
-            Button("选择笔记文件夹…", action: selectFolder).buttonStyle(.borderedProminent)
+            Button("选择笔记文件夹…", action: selectFolder).buttonStyle(QuietButton(prominent: true))
           }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
