@@ -23,6 +23,16 @@ import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
+import {
+  quickCreate,
+  editLink,
+  reorder,
+  historyOf,
+  sendTurn,
+  setPreferences,
+} from "./workbench.ts";
+import { botFor } from "./domain.ts";
+import { geminiHealth } from "./gemini.ts";
 import { TextProvider } from "./provider.ts";
 import { knownIssues, need, safeIssue, stale } from "./guards.ts";
 
@@ -49,6 +59,13 @@ export const layer = Layer.effect(
     const provider = new TextProvider(config.baseDir, binary);
     const refresh = Effect.gen(function* () {
       provider.providers = yield* registry.refresh(ProviderDriverKind.make("codex"));
+      const agy = yield* registry
+        .refresh(ProviderDriverKind.make("antigravity"))
+        .pipe(Effect.orElseSucceed(() => []));
+      provider.providers = [
+        ...provider.providers.filter((p) => p.driver !== "antigravity"),
+        ...agy.filter((p) => p.driver === "antigravity"),
+      ];
     });
     const engine = yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -61,7 +78,11 @@ export const layer = Layer.effect(
       (e) => Effect.sync(() => e?.close()),
     );
     if (!engine) return null;
-    const projects = yield* projectLayers(engine.s.root).pipe(Effect.orElseSucceed(() => null));
+    provider.preferences = () => engine.s.settings();
+    provider.progress = (id, body) => engine.stream(id, body);
+    const projects = yield* projectLayers(engine.s.root, (parent) =>
+      engine.s.ownsVault(parent),
+    ).pipe(Effect.orElseSucceed(() => null));
     const cliTool = yield* Config.String("SINE_BOT_CLI").pipe(
       Config.withDefault(""),
       Effect.orElseSucceed(() => ""),
@@ -155,6 +176,48 @@ export function botHandlers(
       "remote.createPairSession": manage("createPairSession"),
       "remote.listDevices": manage("listDevices"),
       "remote.revokeDevice": manage("revokeDevice"),
+      "workbench.create": (p) =>
+        run((e) => {
+          need(localTransport, stale);
+          return quickCreate(e, p.initial);
+        }, false),
+      "workbench.reorder": (p) =>
+        run((e) => {
+          need(localTransport, stale);
+          reorder(e, p.ids);
+        }, false),
+      "workbench.link": (p) =>
+        run((e) => {
+          need(localTransport, stale);
+          editLink(e, p.upstream, p.downstream, p.remove);
+        }, false),
+      "workbench.send": (p) =>
+        run((e) => {
+          need(localTransport, stale);
+          return sendTurn(e, p);
+        }),
+      "workbench.history": (p) =>
+        read((e) => {
+          need(localTransport, stale);
+          return historyOf(e, p.jobId);
+        }),
+      "workbench.preferences": (p) =>
+        run((e) => {
+          need(localTransport && session.scopes.includes(AuthAccessWriteScope), stale);
+          setPreferences(e, p);
+        }, false),
+      "workbench.info": (p) =>
+        read((e) => {
+          need(localTransport && session.scopes.includes(AuthAccessWriteScope), stale);
+          const pref = e.s.settings();
+          return {
+            root: pref.bots_root,
+            binary: pref.gemini_path,
+            auth: pref.auth_mode,
+            folder: p.botId ? e.s.vault(botFor(e.s, p.botId)) : "",
+            ...geminiHealth(pref),
+          };
+        }),
       "bots.list": () => read((e) => botViews(e.s)),
       "bots.get": ({ botId }) => read((e) => botViews(e.s, botId)[0] ?? null),
       "bots.syncMarkdownFiles": (p) =>

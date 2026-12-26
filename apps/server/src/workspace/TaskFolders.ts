@@ -2089,12 +2089,16 @@ const make = Effect.gen(function* () {
 // Non-project jobs have neither a project ID nor a layout command. The
 // caller registers ownership in the same transaction as the job. No project
 // row, link or checkout is created in the interactive workspace database.
-export const isolatedTaskFolders = Effect.fn("TaskFolders.isolated")(function* (root: string) {
+export const isolatedTaskFolders = Effect.fn("TaskFolders.isolated")(function* (
+  root: string,
+  ownsVault?: (parent: string) => boolean,
+) {
   const folders = yield* TaskFolders;
   const path = yield* Path.Path;
   if (yield* folders.find(root)) return null;
   const contained = (target: string) =>
-    path.dirname(path.dirname(target)) === root && path.resolve(target) === target;
+    path.resolve(target) === target &&
+    (path.dirname(path.dirname(target)) === root || ownsVault?.(path.dirname(target)) === true);
   return {
     claim: (parent: string, id: string, create: (target: string) => string) => {
       const target = path.join(parent, id);
