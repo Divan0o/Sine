@@ -27,58 +27,35 @@ struct BotEditor: View {
   }
 }
 
-private struct WorkbenchPreferences: View {
+struct WorkbenchPreferences: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
   @SineState private var root = ""
-  @SineState private var binary = ""
-  @SineState private var auth = "login"
   @SineState private var ready = false
-  private func choose(directory: Bool) {
+  private func choose() {
     let picker = NSOpenPanel()
-    picker.canChooseFiles = !directory
-    picker.canChooseDirectories = directory
+    picker.canChooseFiles = false
+    picker.canChooseDirectories = true
     picker.allowsMultipleSelection = false
     guard picker.runModal() == .OK, let url = picker.url else { return }
-    if directory { root = url.resolvingSymlinksInPath().path } else { binary = url.path }
+    root = url.resolvingSymlinksInPath().path
   }
   var body: some View {
     VStack(alignment:.leading,spacing:10) {
       Text("新 Bot 的专属目录").font(.headline)
       HStack {
         TextField("~/Documents/Sine/bots",text:$root).sineField()
-        Button("选取…") { choose(directory:true) }
+        Button("选取…") { choose() }
       }
       Text("自定义目录须仅当前用户可访问。留空使用默认位置，现有 Bot 不会迁移。").foregroundStyle(Ink.sub)
-      Divider()
-      Text("Gemini CLI").font(.headline)
-      HStack {
-        TextField("自动查找官方 gemini 可执行文件",text:$binary).sineField()
-        Button("选取…") { choose(directory:false) }
-      }
-      Picker("认证",selection:$auth) {
-        Text("官方 Google 登录").tag("login")
-        Text("系统钥匙串").tag("keychain")
-        Text("启动环境变量").tag("environment")
-      }
-      Text(auth == "login" ? "请先在终端使用官方 Gemini CLI 登录。" :
-        auth == "keychain" ? "在钥匙串访问中使用服务 com.divano.sine.gemini，账户 GEMINI_API_KEY。" :
-        "仅从启动环境读取 GEMINI_API_KEY，不在应用内输入。").foregroundStyle(Ink.sub)
-      Text("仅支持已核验的官方 npm 版 0.74.1。修改后请在对话框确认模型绑定。").font(.callout)
-      HStack {
-        Text(ready ? (bots.info.flag("ready") ? "已就绪 · " + bots.info["version"] : "未就绪，请检查路径和认证") : "正在检查本机配置")
-        Spacer()
-        Button("保存并检查") { bots.send(model,"workbench.preferences",["root":root,"binary":binary,"auth":auth]) }
-          .buttonStyle(QuietButton(prominent:true)).disabled(!ready || bots.busy)
-      }
+      Button("保存目录") { bots.send(model,"workbench.preferences",["root":root]) }
+        .buttonStyle(QuietButton(prominent:true)).disabled(!ready || bots.busy)
     }.onAppear {
       bots.info = SineItem()
       bots.send(model,"workbench.info",["botId":""])
     }.onReceive(bots.$info) { item in
       guard item.id.isEmpty && !item.empty else { return }
       root = item["root"]
-      binary = item["binary"]
-      auth = item["auth"]
       ready = true
     }
   }
@@ -89,14 +66,33 @@ private struct BotSettings: View {
   @ObservedObject var bots: BotSlice
   let current: SineItem
   @SineState private var name = ""
-  @SineState private var thinking = "medium"
+  @SineState private var waveform = "sine"
+  @SineState private var color = ""
+  @SineState private var reconnect = false
   @SineState private var gate = BotGate.read
   @SineState private var fanout = 4
   @SineState private var confirm = false
   @SineState private var archive = false
   var body: some View {
     VStack(alignment:.leading,spacing:12) {
-      TextField("Bot 名称",text:$name).sineField()
+      HStack {
+        TextField("Bot 名称",text:$name).sineField()
+        Button("更名") { bots.send(model,"workbench.rename",["botId":current.id,"name":name.trimmed]) }
+          .disabled(name.trimmed.isEmpty || name.trimmed == current["name"] || bots.busy)
+      }
+      HStack {
+        Text(verbatim:current["provider"] + " · " + current["model"]).textSelection(.enabled)
+        Spacer()
+        Button("重新核验账号…") { reconnect = true }
+          .confirmationDialog("仅核验原厂商和模型。账号变更将撤销旧授权和在途审批。",isPresented:$reconnect,titleVisibility:.visible) {
+            Button("确认核验") { bots.send(model,"workbench.reconnect",current.ownerFields) }
+          }
+      }
+      BotAppearanceChoice(waveform:$waveform, color:$color)
+      Button("保存外观") {
+        bots.send(model,"bots.updateUiSynth",["botId":current.id,"waveform":waveform,"color":color])
+      }.disabled(bots.busy)
+
       if bots.info.id == current.id && !bots.info["folder"].isEmpty {
         HStack {
           Text(verbatim:bots.info["folder"]).textSelection(.enabled).font(.callout)
@@ -110,12 +106,6 @@ private struct BotSettings: View {
       Text(gate.detail).foregroundStyle(Ink.sub)
       LockedDelivery()
       Stepper("并发数 · 每个根任务最多委派 \(fanout) 次",value:$fanout,in:1...8)
-      Picker("思考深度",selection:$thinking) {
-        Text("低").tag("low")
-        Text("中").tag("medium")
-        Text("高").tag("high")
-        Text("极高").tag("xhigh")
-      }
       HStack {
         Button("返回") { bots.editor = nil }
         Spacer()
@@ -123,8 +113,7 @@ private struct BotSettings: View {
           .disabled(name.trimmed.isEmpty || bots.busy)
           .confirmationDialog("确认本次授权",isPresented:$confirm,titleVisibility:.visible) {
             Button("确认保存") {
-              var fields = current.trackSettings(gate:gate,thinking:thinking,fanout:fanout)
-              fields["name"] = name.trimmed
+              let fields = current.trackSettings(gate:gate,thinking:current["thinking_level"],fanout:fanout)
               bots.send(model,"bots.update",fields)
             }
           } message: {
@@ -149,13 +138,14 @@ private struct BotSettings: View {
       name = current["name"]
       gate = current.trackGate
       fanout = max(1,current.count("fanout"))
-      thinking = current["thinking_level"].or("medium")
+      waveform = current.synth["waveform"].or("sine")
+      color = current.synth["color"].or(StudioInk.swatches.first?.id ?? "")
       bots.send(model,"workbench.info",["botId":current.id])
     }
   }
 }
 
-private struct ResidentControl: View {
+struct ResidentControl: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
   @SineState private var confirm = false

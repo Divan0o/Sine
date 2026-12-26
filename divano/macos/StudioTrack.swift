@@ -47,108 +47,214 @@ struct ScopeView: View {
   }
 }
 
-private struct ApprovalHatch: Shape {
-  func path(in rect: CGRect) -> Path {
-    var path = Path()
-    for x in stride(from: -rect.height, to: rect.width, by: 9) {
-      path.move(to: CGPoint(x: x, y: rect.maxY))
-      path.addLine(to: CGPoint(x: x + rect.height, y: 0))
-    }
-    return path
+struct StudioTrack: View, Equatable {
+  private let trackVersion: UInt64
+  private let soloID: String
+  private let query: String
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.bots === rhs.bots && lhs.model === rhs.model && lhs.trackVersion == rhs.trackVersion
+      && lhs.bot.id == rhs.bot.id && lhs.chosen == rhs.chosen && lhs.selectedTask == rhs.selectedTask
+      && lhs.animate == rhs.animate && lhs.soloID == rhs.soloID && lhs.query == rhs.query
+      && lhs.canReorderBots == rhs.canReorderBots && lhs.canReorderTasks == rhs.canReorderTasks
+      && lhs.isFiltering == rhs.isFiltering && lhs.botOrderIds == rhs.botOrderIds
   }
-}
-
-struct StudioTrack: View {
   let model: SineSession
   let bots: BotSlice
   let bot: SineItem
   let jobs: [SineItem]
   let chosen: Bool
+  let selectedTask: String
   @Binding var solo: String
   let animate: Bool
+  let canReorderBots: Bool
+  let canReorderTasks: Bool
+  let isFiltering: Bool
+  let botOrderIds: [String]
+  @Binding var draggingBot: String?
+
   @SineState private var editing = false
+  @SineState private var rowVisible = false
+  @SineState private var endTargeted = false
+
+  init(
+    model: SineSession,
+    bots: BotSlice,
+    bot: SineItem,
+    jobs: [SineItem],
+    chosen: Bool,
+    solo: Binding<String>,
+    animate: Bool,
+    query: String,
+    canReorderBots: Bool = false,
+    canReorderTasks: Bool = false,
+    isFiltering: Bool = false,
+    botOrderIds: [String] = [],
+    draggingBot: Binding<String?> = .constant(nil)
+  ) {
+    self.model = model
+    self.bots = bots
+    self.bot = bot
+    self.jobs = jobs
+    self.chosen = chosen
+    self.selectedTask = chosen ? bots.target : ""
+    _solo = solo
+    self.animate = animate
+    self.trackVersion = bots.trackVersion
+    self.soloID = solo.wrappedValue
+    self.query = query
+    self.canReorderBots = canReorderBots
+    self.canReorderTasks = canReorderTasks
+    self.isFiltering = isFiltering
+    self.botOrderIds = botOrderIds
+    _draggingBot = draggingBot
+  }
+
   private var paused: Bool { bot["status"] == "paused" }
   private var tint: Color { bot.trackColor }
+  private var laneAnimate: Bool { animate && rowVisible }
+
+  private var providerLabel: String {
+    switch bot["provider"] {
+    case "gemini": return "来源已停用 · 仅查看"
+    case "codex": return "Codex"
+    case "antigravity": return "Antigravity"
+    default: return "来源已停用 · 仅查看"
+    }
+  }
+
   private func configure() {
     bots.editor = bot
     model.show("bots")
   }
-  var body: some View {
-    VStack(alignment:.leading,spacing:8) {
-      HStack(spacing:9) {
-        Button { editing.toggle() } label: {
-          ScopeView(waveform:bot.synth["waveform"],tint:tint,animate:animate).frame(width:34,height:18).padding(5)
-            .background(tint.opacity(0.12),in:RoundedRectangle(cornerRadius:6))
-        }.buttonStyle(.plain).help("波形与标识颜色").popover(isPresented:$editing) {
-          BotAppearance(model:model,bots:bots,bot:bot)
-        }
-        Circle().fill(tint).frame(width:7,height:7)
-        Text(verbatim:bot["name"]).font(.system(size:14,weight:.semibold)).lineLimit(1)
-        if paused { Text("已暂停").font(.caption).foregroundStyle(Ink.sub) }
-        Spacer(minLength:0)
-        Menu {
-          Button("Bot 设置…") { configure() }
-          Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") { solo = solo == bot.id ? "" : bot.id }
-          Button(paused ? "恢复" : "暂停") { bots.setTrack(model,bot,paused ? "active":"paused") }
-        } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:32)
-      }.contentShape(Rectangle())
-        .onTapGesture(count:2) { configure() }
-        .onTapGesture { bots.choose(bot.id) }
-      if !jobs.isEmpty {
-        ScrollView(.horizontal, showsIndicators: false) {
-          LazyHStack(spacing: 6) {
-            ForEach(BotStudio.clipGroups(jobs)) { clip in
-              let job = clip.job
-              if clip.children.isEmpty {
-                StudioClip(job: job, bot: bot, pending: bots.needsAttention(job.id), animate: animate) {
-                  bots.openClip(model, job.id)
-                }
-              } else {
-                TrialClips(model: model, bots: bots, bot: bot, root: job, children: clip.children)
-              }
-            }
-          }
-        }.frame(height:64)
-      }
-    }.padding(11).background(Ink.page,in:RoundedRectangle(cornerRadius:10))
-      .overlay(RoundedRectangle(cornerRadius:10).stroke(chosen ? tint : Ink.border,lineWidth:chosen ? 1.5 : 1))
-      .disabled(!model.online || bots.busy)
-  }
-}
 
-private struct StudioClip: View {
-  let job: SineItem
-  let bot: SineItem
-  let pending: Bool
-  let animate: Bool
-  let action: () -> Void
-  private var approval: Bool { pending && job["status"] == "needs_approval" }
-  private var running: Bool { job["status"] == "running" }
-  private var tint: Color { bot.trackColor }
-  private var status: String {
-    if approval { return "待审批" }
-    return [
-      "running": "执行中", "completed": "已完成", "cancelled": "已取消", "failed": "失败",
-      "blocked": "受阻", "expired": "已过期", "needs_verification": "待核对", "queued": "排队中",
-    ][job["status"]] ?? "等待同步"
-  }
   var body: some View {
-    Button(action: action) {
-      VStack(alignment: .leading, spacing: 7) {
+    let groups = BotStudio.clipGroups(jobs)
+    let lane = bots.browser.lanes[bot.id]
+
+    HStack(spacing: 0) {
+      botHeadDragDrop(botHead)
+      Rectangle()
+        .fill(chosen ? tint.opacity(0.45) : Ink.hairline)
+        .frame(width: 1, height: 60)
+      TaskLane(model:model, bots:bots, bot:bot, groups:groups, selected:selectedTask,
+        clipWidth:bots.layout.clipWidth, canReorder:canReorderTasks && ["codex","antigravity"].contains(bot["provider"]), filtering:isFiltering,
+        more:(lane?.afterId.isEmpty == false && lane?.loading == false),tint:tint)
+        .frame(maxWidth:.infinity).frame(height:60)
+    }
+    .frame(height: 60)
+    .background(chosen ? tint.opacity(0.06) : Ink.page, in: RoundedRectangle(cornerRadius: 8))
+    .clipShape(RoundedRectangle(cornerRadius: 8))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8)
+        .stroke(chosen ? tint : Ink.border, lineWidth: chosen ? 1.75 : 1)
+    )
+    .onAppear {
+      rowVisible = true
+      if !isFiltering && bots.browser.lanes[bot.id]?.loaded != true && bot.raw["orderRevision"] != nil {
+        bots.loadTrack(model, bot.id, more: false)
+      }
+    }
+    .onDisappear {
+      rowVisible = false
+    }
+  }
+
+  private var botHead: some View {
+    HStack(spacing: 8) {
+      Button {
+        editing.toggle()
+      } label: {
+        ScopeView(waveform: bot.synth["waveform"], tint: tint, animate: laneAnimate)
+          .frame(width: 34, height: 18)
+          .padding(4)
+          .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+      }
+      .buttonStyle(.plain)
+      .disabled(!["codex","antigravity"].contains(bot["provider"]))
+      .help("波形与标识颜色")
+      .popover(isPresented: $editing) {
+        BotAppearance(model: model, bots: bots, bot: bot)
+      }
+
+      VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 5) {
-          Circle().fill(tint).frame(width: 7, height: 7)
-          Text(status).font(.system(size: 11, weight: .semibold))
-          Spacer()
-          Text(verbatim:job["shortId"]).font(StudioInk.label)
-        }.foregroundStyle(tint)
-        let links = job.items("connections").map { ($0.count("input") == 1 ? "← " : "→ ") + $0["shortId"] }
-        Text(verbatim:links.isEmpty ? job["message"].or(job["prompt"]) : links.joined(separator:" ")).lineLimit(1)
-      }.padding(.horizontal, 10).frame(width: 161, height: 56)
-        .background {
-          tint.opacity(0.115)
-          if approval { ApprovalHatch().stroke(tint.opacity(0.13), lineWidth: 3) }
-        }.clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(tint.opacity(approval ? 0.7 : 0.35)))
-    }.buttonStyle(.plain).help("打开完整任务和审批记录")
+          Circle().fill(tint).frame(width: 6, height: 6)
+          Text(verbatim: bot["name"])
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Ink.text)
+            .lineLimit(1)
+        }
+        HStack(spacing: 4) {
+          Text(verbatim: providerLabel)
+            .lineLimit(1)
+          if paused {
+            Text("· 已暂停").lineLimit(1)
+          }
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(Ink.sub)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+      Menu {
+        Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
+          solo = solo == bot.id ? "" : bot.id
+        }
+        if ["codex","antigravity"].contains(bot["provider"]) {
+        Button(paused ? "恢复" : "暂停") {
+          bots.setTrack(model, bot, paused ? "active" : "paused")
+        }
+        Button("Bot 设置…") { configure() }
+        }
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.system(size: 12, weight: .medium))
+          .frame(width: 22, height: 22)
+      }
+      .menuStyle(.borderlessButton)
+      .frame(width: 22)
+    }
+    .padding(.horizontal, 8)
+    .frame(width: 172, height: 60)
+    .contentShape(Rectangle())
+    .onTapGesture {
+      if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type),
+        event.clickCount == 2, ["codex","antigravity"].contains(bot["provider"]) {
+        configure()
+        return
+      }
+      bots.choose(bot.id)
+      if !bots.target.isEmpty && bots.history.isEmpty { bots.openClip(model, bots.target) }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(bot["name"])
+    .accessibilityIdentifier("bot-\(bot.id)")
+    .accessibilityValue(chosen ? "已选中" : "")
+    .accessibilityAddTraits(chosen ? .isSelected : [])
+  }
+
+  @ViewBuilder
+  private func botHeadDragDrop<V: View>(_ view: V) -> some View {
+    if canReorderBots {
+      view
+        .onDrag {
+          draggingBot = bot.id
+          let item = NSItemProvider()
+          item.registerDataRepresentation(forTypeIdentifier: BotDrop.type, visibility: .ownProcess) {
+            done in
+            done(Data(bot.id.utf8), nil)
+            return nil
+          }
+          return item
+        }
+        .onDrop(
+          of: [BotDrop.type],
+          delegate: BotDrop(target: bot.id, ids: botOrderIds, dragging: $draggingBot) { ids in
+            bots.send(model, "workbench.reorder", ["ids": ids])
+          }
+        )
+    } else {
+      view
+    }
   }
 }

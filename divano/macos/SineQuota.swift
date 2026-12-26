@@ -76,12 +76,6 @@ struct QuotaReading {
     guard FileManager.default.fileExists(atPath: path) else { return nil }
     return NSWorkspace.shared.icon(forFile: path)
   }()
-  static let gemini: NSImage? = {
-    for path in ["/Applications/Gemini.app", NSHomeDirectory() + "/Applications/Gemini.app"] {
-      if FileManager.default.fileExists(atPath: path) { return NSWorkspace.shared.icon(forFile: path) }
-    }
-    return nil
-  }()
   static let brand: NSImage? = {
     let asset = "apps/web/dist/desk.svg"
     if let image = NSImage(contentsOf: DeskPaths.resources.appendingPathComponent(asset)) {

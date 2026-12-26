@@ -213,7 +213,7 @@ struct BotApprovalCard: View {
         Text(verbatim:ticket["title"]).font(.headline).lineLimit(1)
         ScrollView {
           VStack(alignment:.leading,spacing:5) {
-            Text(verbatim:ticket["provider"] + "  " + ticket["model"] + "  " + ticket["rationale"]).foregroundStyle(Ink.sub)
+            Text(verbatim:ticket["provider"] + "  " + ticket["model"] + (ticket["thinking_level"].isEmpty ? "" : " · 思考 " + ticket["thinking_level"]) + "  " + ticket["rationale"]).foregroundStyle(Ink.sub)
             Text(verbatim:ticket["prompt"]).textSelection(.enabled)
           }.frame(maxWidth:.infinity,alignment:.leading)
         }

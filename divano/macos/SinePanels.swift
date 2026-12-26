@@ -118,7 +118,7 @@ struct SinePanels: View {
   }
   private var settings: some View {
     VStack(alignment: .leading, spacing: 11) {
-      panelLink("folder.badge.gearshape", "Bot 目录、Gemini CLI 与远程审批", "bots")
+      panelLink("folder.badge.gearshape", "Bot 目录与远程审批", "bots")
       let drafts = model.state.items("oldDrafts")
       if !drafts.isEmpty {
         panelLink("square.and.pencil", "旧版未发送的草稿", "oldDrafts", String(drafts.count))

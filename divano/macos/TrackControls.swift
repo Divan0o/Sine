@@ -78,27 +78,28 @@ extension SineItem {
 
 extension BotSlice {
   func tracks(solo: String) -> [SineItem] {
-    let available = bots.filter { $0["status"] != "archived" }
+    let available = visibleBots.filter { $0["status"] != "archived" }
     if let only = available.first(where: { $0.id == solo }) { return [only] }
     return available
   }
   func openClip(_ model: SineSession, _ id: String) {
-    guard !id.isEmpty, model.online, !busy, !model.isAuthorizingOrConfirming else { return }
+    guard !id.isEmpty else { return }
+    if target == id && history.last?.id == id { layout.collapsed = false; return }
+    let job = cachedJob(id)
+    if let job { choose(job["botId"]) }
     clearReader()
+    layout.collapsed = false
     target = id
-    guard let job = jobs.first(where: { $0.id == id }) else {
-      send(model,"jobs.get",["jobId":id])
-      return
-    }
-    selectedBot = job["botId"]
-    if ["completed", "failed", "needs_verification"].contains(job["status"]) {
-      readJob(model,job)
-    } else if !job["previousId"].isEmpty {
-      send(model,"workbench.history",["jobId":id])
+    if restoreHistory() { return }
+    guard let job else { send(model,"jobs.get",["jobId":id]); return }
+    if job["status"] == "completed" || !job["previousId"].isEmpty {
+      send(model, "workbench.history", ["jobId":id])
+    } else if ["failed","needs_verification"].contains(job["status"]) {
+      readJob(model, job)
     }
   }
   func needsAttention(_ id: String) -> Bool {
-    tickets.contains { $0["jobId"] == id } || waiting.contains { $0.id == id }
+    attentionIDs.contains(id)
   }
   func setTrack(_ model: SineSession, _ bot: SineItem, _ status: String) {
     var fields = bot.ownerFields
