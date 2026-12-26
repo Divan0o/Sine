@@ -91,6 +91,15 @@ struct BotAppearanceChoice: View {
   }
 }
 
+enum BotChoice {
+  static let providers = ["codex", "antigravity"]
+  static let maxNameLength = 60
+  static func validName(_ value: String) -> Bool {
+    let name = value.trimmed
+    return !name.isEmpty && name.utf16.count <= maxNameLength
+  }
+}
+
 struct BotCreation: View {
   @ObservedObject var model: SineSession
   @ObservedObject var bots: BotSlice
@@ -105,8 +114,6 @@ struct BotCreation: View {
   @SineState private var requestKey = ""
   @SineState private var didStartCreating = false
 
-  private static let maxNameLength = 60
-  private static let supportedProviders = ["codex", "antigravity"]
 
   private struct CreatePayload: Equatable {
     let name: String
@@ -117,17 +124,17 @@ struct BotCreation: View {
   }
 
   private var trimmedName: String { name.trimmed }
-  private var nameTooLong: Bool { trimmedName.count > Self.maxNameLength }
+  private var nameTooLong: Bool { trimmedName.utf16.count > BotChoice.maxNameLength }
   private var normalizedColor: String { color.uppercased() }
   private var tint: Color { BotAppearanceChoice.tone(for: normalizedColor) }
   private var isWorking: Bool { bots.busy }
 
   private var connectedProviders: [String] {
-    Self.supportedProviders.filter { !availableModels(for: $0).isEmpty }
+    BotChoice.providers.filter { !availableModels(for: $0).isEmpty }
   }
 
   private func availableModels(for member: String) -> [String] {
-    guard Self.supportedProviders.contains(member) else { return [] }
+    guard BotChoice.providers.contains(member) else { return [] }
     var seen = Set<String>()
     var result: [String] = []
     for item in model.models where item["member"] == member {
@@ -329,7 +336,7 @@ struct BotCreation: View {
       HStack {
         Text("名称").font(.callout.weight(.medium)).foregroundStyle(Ink.sub)
         Spacer()
-        Text("\(trimmedName.count)/\(Self.maxNameLength)")
+        Text("\(trimmedName.utf16.count)/\(BotChoice.maxNameLength)")
           .font(.caption.monospacedDigit())
           .foregroundStyle(nameTooLong ? Ink.warning : Ink.sub)
       }
@@ -337,7 +344,7 @@ struct BotCreation: View {
         .sineField()
         .disabled(isWorking)
       if nameTooLong {
-        Text("名称不能超过 60 个字符。")
+        Text("名称超出长度限制。表情等符号可能占多个位置。")
           .font(.caption)
           .foregroundStyle(Ink.warning)
       }

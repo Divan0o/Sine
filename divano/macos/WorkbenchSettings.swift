@@ -708,7 +708,6 @@ private struct SkillsKnowledgeSection: View {
 private struct SecuritySettingsSection: View {
   @ObservedObject var model: SineSession
   @ObservedObject var bots: BotSlice
-  @SineState private var confirmResident = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
@@ -730,39 +729,13 @@ private struct SecuritySettingsSection: View {
             .foregroundStyle(bots.residentRepair ? Ink.warning : Ink.sub)
           }
           Spacer()
-          Button(bots.resident ? "停用常驻服务…" : bots.residentRepair ? "修复登录项…" : "启用常驻服务…") {
-            confirmResident = true
-          }
-          .buttonStyle(QuietButton(hot: true))
-          .disabled(!model.online || bots.busy)
-        }
-        if bots.residentRepair {
-          Text(
-            bots.resident
-              ? "登录项指向旧位置。请先停用，再用当前位置启用。"
-              : "登录项未加载。当前服务随应用退出，可重新启用或移除旧记录。"
-          )
-          .font(.system(size: 13))
-          .foregroundStyle(Ink.warning)
-          .fixedSize(horizontal: false, vertical: true)
+          ResidentControl(model:model, bots:bots)
+            .buttonStyle(QuietButton(hot: true))
+            .disabled(!model.online || bots.busy)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .card()
-      .confirmationDialog(
-        "服务会重启，请先保存工作并等待任务结束。",
-        isPresented: $confirmResident,
-        titleVisibility: .visible
-      ) {
-        Button(bots.resident ? "卸载登录项，随应用退出" : "添加登录项，退出应用后继续运行") {
-          bots.send(model, "daemon.setResident", ["enabled": !bots.resident])
-        }
-        if bots.residentRepair && !bots.resident {
-          Button("移除未加载的登录项", role: .destructive) {
-            bots.send(model, "daemon.setResident", ["enabled": false])
-          }
-        }
-      }
 
       VStack(alignment: .leading, spacing: 12) {
         SettingsSectionHeader("电脑操作与安全表单")
@@ -801,39 +774,7 @@ private struct SecuritySettingsSection: View {
           "项目长期授权（\(grants.count)）",
           detail: "长期授权仅用于 Sine 的内置安装检查。服务商与 macOS 授权仍在原处管理。"
         )
-        if grants.isEmpty {
-          Text("还没有长期授权。")
-            .foregroundStyle(Ink.sub)
-        } else {
-          ForEach(grants) { g in
-            HStack(alignment: .top, spacing: 10) {
-              VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: (Ink.letters[g["target"]] ?? g["target"]) + " 安装检查")
-                  .font(.system(size: 14, weight: .semibold))
-                Text(
-                  verbatim: [g["assistant"], Ink.letters[g["member"]] ?? "", g["project"]]
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " · ")
-                )
-                .font(.system(size: 13))
-                Text(verbatim: g["path"])
-                  .font(.system(size: 12, design: .monospaced))
-                  .foregroundStyle(Ink.sub)
-                  .textSelection(.enabled)
-              }
-              Spacer()
-              Button("撤销") {
-                model.send("revoke", ["grant": g.id])
-              }
-              .buttonStyle(QuietButton(hot: true))
-              .disabled(!model.online)
-            }
-            .padding(.vertical, 4)
-            if g.id != grants.last?.id {
-              Divider()
-            }
-          }
-        }
+        ProjectGrantList(model:model)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .card()
@@ -1096,7 +1037,7 @@ private struct DiagnosticsSettingsSection: View {
   }
 }
 
-@MainActor private func copyText(_ value: String) {
+@MainActor func copyText(_ value: String) {
   NSPasteboard.general.clearContents()
   NSPasteboard.general.setString(value, forType: .string)
 }
@@ -1117,5 +1058,46 @@ private struct DiagnosticsSettingsSection: View {
     return true
   } catch {
     return false
+  }
+}
+
+
+struct ProjectGrantList: View {
+  @ObservedObject var model: SineSession
+  var body: some View {
+    let grants = model.state.items("grants")
+    if grants.isEmpty {
+      Text("还没有长期授权。")
+        .foregroundStyle(Ink.sub)
+    } else {
+      ForEach(grants) { g in
+        HStack(alignment: .top, spacing: 10) {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: (Ink.letters[g["target"]] ?? g["target"]) + " 安装检查")
+              .font(.system(size: 14, weight: .semibold))
+            Text(
+              verbatim: [g["assistant"], Ink.letters[g["member"]] ?? "", g["project"]]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            )
+            .font(.system(size: 13))
+            Text(verbatim: g["path"])
+              .font(.system(size: 12, design: .monospaced))
+              .foregroundStyle(Ink.sub)
+              .textSelection(.enabled)
+          }
+          Spacer()
+          Button("撤销") {
+            model.send("revoke", ["grant": g.id])
+          }
+          .buttonStyle(QuietButton(hot: true))
+          .disabled(!model.online)
+        }
+        .padding(.vertical, 4)
+        if g.id != grants.last?.id {
+          Divider()
+        }
+      }
+    }
   }
 }

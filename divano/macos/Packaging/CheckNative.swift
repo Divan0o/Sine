@@ -5311,6 +5311,18 @@ import SwiftUI
     model.receive("botInbox", studioFixture())
     let a = bots.bots[0], b = bots.bots[1]
     bots.newTask(a.id)
+    let exact = String(repeating:"🌊",count:30)
+    precondition(BotChoice.validName(exact) && !BotChoice.validName(exact + "x"))
+    let source = SineItem(["botId":a.id,"status":"completed","actionKind":"provider.send",
+      "sourceStatus":"available","reply":"完成"])
+    var owner = a.raw
+    owner["fanout"] = 4
+    precondition(source.canImprove(with:SineItem(owner)))
+    for field in ["paused", "archived", "active"] {
+      owner["status"] = field
+      if field == "active" { owner["provider"] = "gemini" }
+      precondition(!source.canImprove(with:SineItem(owner)))
+    }
     let first = bots.draftKey(a.id, "")
     precondition(!first.isEmpty && first != a.id + "/")
     let text = "第一段\n第二段 👩🏽‍💻"
@@ -5369,6 +5381,23 @@ import SwiftUI
     model.receive("botInbox", studioFixture())
     model.receive("botResult", ["requestId":sent["requestId"], "id":"accepted-A"])
     precondition(posted.count == before && bots.drafts[next] == "离线补充" && bots.drafts[first] == "A 的新版本")
+    bots.choose(a.id)
+    bots.newTask(a.id)
+    let activeKey = bots.draftKey(a.id, "")
+    bots.drafts[activeKey] = text
+    bots.sendTurn(model,bot:a,previous:"",text:text,draftKey:activeKey)
+    let pendingA = posted.last!
+    precondition(pendingA["thinking_level"] == "default" && bots.draftBusy(activeKey))
+    bots.choose(b.id)
+    bots.sendTurn(model,bot:b,previous:"",text:"离线补充",draftKey:next)
+    let pendingB = posted.last!
+    precondition(pendingA["requestId"] != pendingB["requestId"] && bots.draftBusy(next))
+    bots.drafts[activeKey] = "另一个版本"
+    bots.drafts[activeKey] = text
+    model.receive("botResult", ["requestId":pendingB["requestId"], "id":"accepted-B"])
+    precondition(!bots.draftBusy(next) && bots.draftBusy(activeKey) && bots.target == "accepted-B")
+    model.receive("botResult", ["requestId":pendingA["requestId"], "id":"late-A"])
+    precondition(!bots.busy && bots.drafts[activeKey] == text && bots.target == "accepted-B")
     print("PASS separate new drafts, rapid submit, late acknowledgements, frozen effort, retry keys and offline editing")
   }
 
@@ -5535,6 +5564,18 @@ import SwiftUI
     precondition(!unsafe.issue.isEmpty && unsafe.texts.isEmpty)
     let unchanged = try Data(contentsOf:saved)
     precondition(unchanged == original)
+    unsafe.texts[other] = "重试保留"
+    precondition(!unsafe.flush() && unsafe.hasUnsaved)
+    try files.removeItem(at:path)
+    precondition(unsafe.flush() && !unsafe.hasUnsaved && unsafe.issue.isEmpty)
+    precondition(!clean.flush() && clean.hasUnsaved)
+    let fields = Data("intent".utf8)
+    let key = unsafe.submissionKey(other, fields:fields)
+    let resumed = WorkbenchDrafts(directory:directory)
+    precondition(resumed.texts[other] == "重试保留" && key != nil && resumed.submissionKey(other,fields:fields) == key)
+    resumed.texts[other] = "新版本"
+    resumed.texts[other] = "重试保留"
+    precondition(resumed.submissionKey(other, fields:fields) != key)
     print("PASS private draft storage, interrupted edit protection, effort recovery and redirected file refusal")
   }
 
@@ -5566,6 +5607,14 @@ import SwiftUI
     page(first, 0..<32, 7, "id-32")
     precondition(bots.lane("b0").count == 32 && bots.lane("b0")[1]["status"] == "running")
     bots.loadTrack(model,"b0",more:true)
+    let failed = posted.last!
+    model.receive("botResult",["requestId":failed["requestId"],"issue":"暂时不可用"])
+    let count = posted.count
+    for _ in 0..<3 { model.receive("botInbox",["bots":[bot],"jobs":initial + [rows[35]]]) }
+    precondition(bots.browser.lanes["b0"]?.pageFailed == true && posted.count == count)
+    precondition(bots.browser.lanes["b0"]?.offPage == 2 && bots.browser.lanes["b0"]?.canMove == false)
+    precondition(bots.lane("b0").map(\.id) == rows.prefix(32).map { $0["id"] as! String })
+    bots.loadTrack(model,"b0",more:true)
     let second = posted.last!
     precondition(second["afterId"] == "id-32" && second.count("revision") == 7)
     page(second, 32..<64, 7, "id-64")
@@ -5575,6 +5624,7 @@ import SwiftUI
     page(last, 64..<65, 7, "")
     let expected = rows.map { $0["id"] as! String }
     precondition(bots.lane("b0").map(\.id) == expected)
+    precondition(bots.browser.lanes["b0"]?.offPage == 0 && bots.browser.lanes["b0"]?.canMove == true)
     model.receive("botInbox",["bots":[bot],"jobs":[rows[0],rows[64],rows[1],rows[9]]])
     precondition(bots.lane("b0").map(\.id) == expected && bots.lane("b0")[1]["status"] == "completed")
     bots.searchTracks(model,"#T-1")
@@ -5601,6 +5651,17 @@ import SwiftUI
     model.receive("botResult",["requestId":reload["requestId"],"track":reordered])
     page(second, 32..<64, 7, "id-64")
     precondition(bots.lane("b0").map(\.id) == ["id-65"] + expected.prefix(31))
+    bots.selectedBot = "b0"; bots.target = "id-45"
+    bots.detail = SineItem(["job":rows[44]])
+    bot["orderRevision"] = 9
+    model.receive("botInbox",["bots":[bot],"jobs":initial])
+    let prefix = posted.last!
+    precondition(prefix.count("revision") == 9 && prefix["anchorId"].isEmpty && prefix["afterId"].isEmpty)
+    page(prefix, 0..<32, 9, "id-32")
+    let reveal = posted.last!
+    precondition(reveal["afterId"] == "id-32")
+    page(reveal, 32..<64, 9, "id-64")
+    precondition(bots.target == "id-45" && bots.lane("b0").map(\.id) == Array(expected.prefix(64)))
     print("PASS 65-item paging, stable completion order, stale search, anchor move and revision reload")
   }
 
@@ -5767,6 +5828,12 @@ import SwiftUI
     data["bots"] = tracks
     model.receive("botInbox",data)
     let bot = bots.bots[0], groups = BotStudio.clipGroups(bots.lane("b0"))
+    bots.moveTask(model,"b0",groups[0].id,groups[2].id)
+    precondition(posted.isEmpty) // ordering is unsafe until the first authoritative page
+    bots.loadTrack(model,"b0")
+    let load = posted.removeLast()
+    let page: DeskObject = ["revision":9,"jobs":groups.map { $0.job.raw },"afterId":""]
+    model.receive("botResult",["requestId":load["requestId"],"track":page])
     precondition(groups.count == 3)
     let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:720,height:60),
       styleMask:[.borderless],backing:.buffered,defer:false)
@@ -5798,7 +5865,44 @@ import SwiftUI
     regular.performActionForItem(at:1)
     precondition(posted.count == 1 && posted[0]["method"] == "workbench.move" && posted[0].count("revision") == 9)
     precondition(posted[0]["jobId"] == groups[0].id && posted[0]["beforeId"] == groups[2].id)
-    print("PASS native equal widths, filtered lane menu guard and real move action with adjacent anchor")
+    model.receive("botResult",["requestId":posted[0]["requestId"]])
+    let reload = posted.last!
+    precondition(reload["method"] == "workbench.track")
+    model.receive("botResult",["requestId":reload["requestId"],"track":page])
+    var root = groups[1].job.raw
+    root["trialId"] = "trial"; root["variant"] = "coordinator"
+    let children = ["domain","reference","general"].map { role -> SineItem in
+      var child = root
+      child["id"] = role; child["variant"] = role; child["trialRound"] = 1
+      return SineItem(child)
+    }
+    let mixed = BotStudio.clipGroups([groups[0].job, SineItem(root)] + children + [groups[2].job])
+    precondition(mixed[1].children.map(\.id) == ["reference","general","domain"])
+    let trialLane = TaskLane(model:model,bots:bots,bot:bot,groups:mixed,selected:"general",
+      clipWidth:130,canReorder:true,filtering:false,more:false,tint:.blue)
+    let view = NSHostingView(rootView:trialLane.frame(width:720,height:60))
+    window.contentView = view
+    window.layoutIfNeeded()
+    view.layoutSubtreeIfNeeded()
+    func findGroup(_ view:NSView) -> NSView? {
+      if view.accessibilityIdentifier() == "task-" + groups[1].id { return view }
+      for child in view.subviews { if let found = findGroup(child) { return found } }
+      return nil
+    }
+    let group = findGroup(view)!
+    precondition(window.makeFirstResponder(group))
+    let right = NSEvent.mouseEvent(with:.rightMouseDown,location:.zero,modifierFlags:[],timestamp:0,
+      windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+    let menuForGroup = group.menu(for:right)!
+    precondition(menuForGroup.items.allSatisfy(\.isEnabled))
+    menuForGroup.performActionForItem(at:0)
+    precondition(posted.last?["jobId"] == groups[1].id && posted.last?["beforeId"] == groups[0].id)
+    let key = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,
+      windowNumber:window.windowNumber,context:nil,characters:"",charactersIgnoringModifiers:"",
+      isARepeat:false,keyCode:124)!
+    group.keyDown(with:key)
+    precondition(bots.target == groups[2].id)
+    print("PASS native equal widths, filtered lane menu guard, adjacent anchor and whole trial group menu and keyboard")
   }
 
   static func checkStudio() {

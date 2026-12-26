@@ -1,5 +1,6 @@
 import Combine
 import CoreFoundation
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -7,12 +8,14 @@ import Foundation
   @Published var texts: [String: String] = [:] {
     didSet {
       guard !loading, texts != oldValue else { return }
+      invalidateSubmissions(oldValue, texts)
       markDirty()
     }
   }
   @Published var efforts: [String: String] = [:] {
     didSet {
       guard !loading, efforts != oldValue else { return }
+      invalidateSubmissions(oldValue, efforts)
       markDirty()
     }
   }
@@ -34,6 +37,7 @@ import Foundation
     var newTasks: [String: String]
     var texts: [String: String]
     var efforts: [String: String]
+    var submissions: [String: String]?
   }
 
   private struct Snapshot: Sendable {
@@ -62,6 +66,7 @@ import Foundation
   private struct FileIdentity: Equatable {
     let dev: dev_t
     let ino: ino_t
+    let digest: SHA256.Digest
   }
 
   private final class Store: @unchecked Sendable {
@@ -110,8 +115,8 @@ import Foundation
       }
     }
 
-    func write(_ snapshot: Snapshot) -> WriteOutcome {
-      if blocked {
+    func write(_ snapshot: Snapshot, retry: Bool = false) -> WriteOutcome {
+      if blocked && !retry {
         lastWriteFailed = true
         return .failed(blockedMessage, permanent: true)
       }
@@ -193,48 +198,26 @@ import Foundation
         return .failed(WorkbenchDrafts.writeIssue, permanent: false)
       }
       unlinked = true
-      lastIdentity = FileIdentity(dev: tmpInfo.st_dev, ino: tmpInfo.st_ino)
+      lastIdentity = FileIdentity(dev: tmpInfo.st_dev, ino: tmpInfo.st_ino, digest: SHA256.hash(data: data))
       guard fsync(dirFD) == 0 else {
         lastWriteFailed = true
         return .failed(WorkbenchDrafts.writeIssue, permanent: false)
       }
+      blocked = false
       highestWrittenRevision = snapshot.revision
       lastWriteFailed = false
       return .written
     }
 
     private func verifyExistingTarget(dirFD: Int32) -> Failure? {
-      var info = stat()
-      if fstatat(dirFD, WorkbenchDrafts.fileName, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-        if errno == ENOENT {
-          lastIdentity = nil
-          return nil
-        }
-        return Failure(message: WorkbenchDrafts.unsafeFileIssue, permanent: true)
+      // Retrying an unsafe target must never adopt another writer's file as
+      // our own baseline. Check the content as well as the inode before rename.
+      switch Self.inspectAndRead(dirFD: dirFD) {
+      case .success(let (_, identity)) where identity == lastIdentity: return nil
+      case .failure(let failure) where failure.missing && lastIdentity == nil: return nil
+      case .failure(let failure) where !failure.missing: return failure
+      default: return Failure(message: "草稿文件已被修改，已保留现有文件及内存草稿。", permanent: true)
       }
-      guard info.st_mode & S_IFMT == S_IFREG,
-        info.st_uid == getuid(),
-        info.st_mode & 0o077 == 0,
-        info.st_nlink == 1,
-        info.st_size >= 0,
-        info.st_size <= WorkbenchDrafts.maxFileBytes
-      else {
-        return Failure(message: WorkbenchDrafts.unsafeFileIssue, permanent: true)
-      }
-      let current = FileIdentity(dev: info.st_dev, ino: info.st_ino)
-      if lastIdentity != current {
-        switch Self.inspectAndRead(dirFD: dirFD) {
-        case .success(let (_, identity)):
-          lastIdentity = identity
-        case .failure(let failure):
-          if failure.missing {
-            lastIdentity = nil
-            return nil
-          }
-          return failure
-        }
-      }
-      return nil
     }
 
     private static func isSharedRoot(_ path: String) -> Bool {
@@ -469,14 +452,14 @@ import Foundation
       else {
         return .failure(Failure(message: WorkbenchDrafts.malformedIssue, permanent: true))
       }
-      return .success((payload, FileIdentity(dev: post.st_dev, ino: post.st_ino)))
+      return .success((payload, FileIdentity(dev: post.st_dev, ino: post.st_ino, digest: SHA256.hash(data: data))))
     }
 
     private static func decodePayload(_ data: Data) -> Payload? {
       guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return nil
       }
-      let allowedKeys: Set<String> = ["version", "newTasks", "texts", "efforts"]
+      let allowedKeys: Set<String> = ["version", "newTasks", "texts", "efforts", "submissions"]
       guard object.keys.allSatisfy({ allowedKeys.contains($0) }),
         let versionNumber = object["version"] as? NSNumber,
         CFGetTypeID(versionNumber) != CFBooleanGetTypeID(),
@@ -484,9 +467,10 @@ import Foundation
         versionNumber.doubleValue == 1,
         let newTasks = stringDictionary(object["newTasks"], requireUUID: true),
         let texts = stringDictionary(object["texts"], requireUUID: false),
-        let efforts = stringDictionary(object["efforts"], requireUUID: false)
+        let efforts = stringDictionary(object["efforts"], requireUUID: false),
+        let submissions = stringDictionary(object["submissions"] ?? [:], requireUUID: true)
       else { return nil }
-      return Payload(version: 1, newTasks: newTasks, texts: texts, efforts: efforts)
+      return Payload(version: 1, newTasks: newTasks, texts: texts, efforts: efforts, submissions: submissions)
     }
 
     private static func stringDictionary(_ value: Any?, requireUUID: Bool) -> [String: String]? {
@@ -541,6 +525,7 @@ import Foundation
   private let store: Store?
   var selections: [String:NSRange] = [:]
   private var newTaskIds: [String: String] = [:]
+  private var submissions = [String: String]()
   private var loading = false
   private var blocked = false
   private var revision: UInt64 = 0
@@ -573,6 +558,7 @@ import Foundation
         newTaskIds = payload.newTasks
         texts = payload.texts
         efforts = payload.efforts
+        submissions = payload.submissions ?? [:]
         loading = false
       case .missing:
         break
@@ -631,6 +617,28 @@ import Foundation
     return Self.newDraftKey(botId: botId, id: fresh)
   }
 
+  // Only keys with an outstanding intent need edit tracking. An edit followed
+  // by undo must not let a late reply erase the newly typed version.
+  private func invalidateSubmissions(_ before: [String:String], _ after: [String:String]) {
+    for key in submissions.keys where before[key] != after[key] { submissions[key] = nil }
+  }
+
+  func submissionKey(_ key: String, fields: Data) -> String? {
+    if submissions[key] == nil {
+      submissions[key] = UUID().uuidString.lowercased()
+      markDirty()
+    }
+    guard let nonce = submissions[key], flush() else { return nil }
+    // Persist the salt before handing off. On restart the daemon looks up this
+    // exact intent in its transaction before deciding whether to enqueue.
+    var bytes = Array(SHA256.hash(data: Data(nonce.utf8) + fields).prefix(16))
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)).uuidString.lowercased() }
+  }
+
+  func submissionVersion(_ key: String) -> String? { submissions[key] }
+
   func clearIfUnchanged(_ key: String, text: String, effort: String) {
     guard (texts[key] ?? "") == text, (efforts[key] ?? "") == effort else { return }
     selections[key] = nil
@@ -652,12 +660,8 @@ import Foundation
       issue = ""
       return true
     }
-    if blocked {
-      hasUnsaved = true
-      return false
-    }
     let snapshot = makeSnapshot()
-    let outcome = ioQueue.sync { store.write(snapshot) }
+    let outcome = ioQueue.sync { store.write(snapshot, retry: true) }
     applyWriteOutcome(outcome, revision: snapshot.revision)
     return savedRevision >= revision
   }
@@ -680,7 +684,8 @@ import Foundation
     let compactTasks = newTaskIds.filter { !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }
     return Snapshot(
       revision: revision,
-      payload: Payload(version: 1, newTasks: compactTasks, texts: compactTexts, efforts: compactEfforts))
+      payload: Payload(version: 1, newTasks: compactTasks, texts: compactTexts, efforts: compactEfforts,
+        submissions: submissions.isEmpty ? nil : submissions.filter { compactTexts[$0.key] != nil }))
   }
 
   private func performScheduledWrite(targetRevision: UInt64) {
@@ -708,8 +713,10 @@ import Foundation
   }
 
   private func applyWriteOutcome(_ outcome: WriteOutcome, revision writtenRevision: UInt64) {
+    guard writtenRevision > savedRevision else { return }
     switch outcome {
     case .written:
+      blocked = false
       if writtenRevision > savedRevision { savedRevision = writtenRevision }
       hasUnsaved = revision > savedRevision
       if !blocked { issue = "" }

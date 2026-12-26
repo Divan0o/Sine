@@ -23,11 +23,10 @@ struct TaskConversation: View {
   @SineState private var pendingAnchor = ""
   @SineState private var pendingCount = 0
 
-  private static let supportedProviders: Set<String> = ["codex", "antigravity"]
   private static let allowedEfforts: Set<String> = ["low", "medium", "high", "xhigh"]
 
   private var readOnly: Bool {
-    bot["status"] == "archived" || !Self.supportedProviders.contains(bot["provider"])
+    bot["status"] == "archived" || !BotChoice.providers.contains(bot["provider"])
   }
   private var isExplicitNew: Bool { bots.target.isEmpty }
 
@@ -107,7 +106,7 @@ struct TaskConversation: View {
   }
 
   private var validUpstreamCount: Int {
-    upstreamEdges.filter { isValidUpstream($0, jobs: bots.jobs) }.count
+    upstreamEdges.filter { linkStatus($0, jobs: bots.jobs).valid }.count
   }
 
   var body: some View {
@@ -132,9 +131,9 @@ struct TaskConversation: View {
         targetJob: job,
         hasUpstreamLinks: !upstreamEdges.isEmpty,
         validUpstreamCount: validUpstreamCount,
-        supportedProvider: Self.supportedProviders.contains(bot["provider"]),
+        supportedProvider: BotChoice.providers.contains(bot["provider"]),
         online: model.online,
-        busy: bots.busy,
+        busy: bots.draftBusy(draftKey),
         matchedModel: matchedModel,
         effortLevels: effortLevels,
         bodyOnly: bodyOnlyBinding
@@ -209,7 +208,7 @@ struct TaskConversation: View {
           }
           if let job, !job["shortId"].isEmpty {
             Button {
-              copyToPasteboard(job["shortId"])
+              copyText(job["shortId"])
             } label: {
               Label("复制任务 ID (\(job["shortId"]))", systemImage: "doc.on.doc")
             }
@@ -246,7 +245,7 @@ struct TaskConversation: View {
         if let job {
           if !job["shortId"].isEmpty {
             Button {
-              copyToPasteboard(job["shortId"])
+              copyText(job["shortId"])
             } label: {
               Label(job["shortId"], systemImage: "doc.on.doc")
                 .font(StudioInk.label)
@@ -298,14 +297,14 @@ struct TaskConversation: View {
         .frame(width: 170)
         .onSubmit { saveRename() }
       Button("保存") { saveRename() }
-        .disabled(name.trimmed.isEmpty || bots.busy || !model.online)
+        .disabled(!BotChoice.validName(name) || bots.botBusy(bot.id) || !model.online)
     }
     .padding(12)
   }
 
   private func saveRename() {
     let trimmed = name.trimmed
-    guard !trimmed.isEmpty, !bots.busy, model.online else { return }
+    guard BotChoice.validName(trimmed), !bots.botBusy(bot.id), model.online else { return }
     bots.send(model, "workbench.rename", ["botId": bot.id, "name": trimmed])
     rename = false
   }
@@ -596,13 +595,13 @@ struct TaskConversation: View {
         bots.send(model, "jobs.cancel", ["jobId": job.id])
       }
       .buttonStyle(QuietButton(pad: 6))
-      .disabled(bots.busy || !model.online)
+      .disabled(bots.jobBusy(job.id) || !model.online)
     }
   }
 
   @ViewBuilder
   private func trialButtons(_ job: SineItem) -> some View {
-    if job.usableTrialSource(for: bot.id) && bot.count("fanout") >= 4 {
+    if job.canImprove(with:bot) {
       Button("改进回答…") {
         var fields = HarnessEngine.model.input("", jobId: job.id, adopt: "auto")
         fields.merge(bot.ownerFields) { _, value in value }
@@ -613,18 +612,13 @@ struct TaskConversation: View {
         bots.send(model, "harness.startTrial", fields)
       }
       .help(HarnessEngine.model.cost(1, readOnly: bot.trackGate == .read))
-      .disabled(bots.busy || !model.online)
+      .disabled(bots.jobBusy(job.id) || !model.online)
     }
     Button("对照记录") {
       bots.comparing = true
       bots.send(model, "harness.listTrials", ["botId": bot.id])
     }
-    .disabled(bots.busy || !model.online)
-  }
-
-  private func copyToPasteboard(_ value: String) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(value, forType: .string)
+    .disabled(!model.online)
   }
 }
 
@@ -750,10 +744,10 @@ private struct TaskComposer: View {
       return "仅发正文（不附带历史与上游摘要）· 外发必审"
     }
     if validUpstreamCount > 0 {
-      return "下次发送附带 \(validUpstreamCount) 条上游摘要 · 外发必审"
+      return "可引用 \(validUpstreamCount) 条上游摘要 · 以审批预览为准"
     }
     if hasUpstreamLinks {
-      return "上游摘要不可用 · 含历史摘要 · 外发必审"
+      return "上游摘要待核验 · 可选择仅发正文"
     }
     return "含历史摘要 · 外发必审"
   }
@@ -848,15 +842,21 @@ private struct TaskComposer: View {
   }
 }
 
-private func isValidUpstream(_ edge: SineItem, jobs: [SineItem]) -> Bool {
-  guard edge.count("input") == 1 else { return false }
-  let live = jobs.first(where: { $0.id == edge.id })
-  let trialId = edge["trialId"].isEmpty ? (live?["trialId"] ?? "") : edge["trialId"]
-  guard trialId.isEmpty else { return false }
-  let status = edge["status"].isEmpty ? (live?["status"] ?? "") : edge["status"]
-  if !status.isEmpty && status != "completed" { return false }
-  let sourceStatus = edge["sourceStatus"].isEmpty ? (live?["sourceStatus"] ?? "") : edge["sourceStatus"]
-  return sourceStatus == "available"
+// The server checks input links against the exact continuation policy, even
+// when the source has fallen outside the recent snapshot. Never infer an
+// available source from the independent Harness eligibility of a live row.
+private func linkStatus(_ edge: SineItem, jobs: [SineItem]) -> (text: String, valid: Bool) {
+  let live = jobs.first { $0.id == edge.id }
+  if !edge["trialId"].isEmpty || !(live?["trialId"] ?? "").isEmpty { return ("对照任务", false) }
+  let status = live?["status"] ?? edge["status"]
+  if !status.isEmpty && status != "completed" { return (BotPanel.statusLabel(live ?? edge), false) }
+  if edge.count("input") != 1 { return ("下游任务", false) }
+  switch edge["sourceStatus"] {
+  case "available": return ("摘要可用", true)
+  case "stale": return ("来源已变更", false)
+  case "unverified": return ("摘要未通过核验", false)
+  default: return ("摘要状态未知", false)
+  }
 }
 
 // Build the picker only when it opens. The track browser already owns the
@@ -869,7 +869,7 @@ private struct LinkDestinations: View {
   private var choices: [SineItem] {
     var seen = Set(job.items("connections").map(\.id))
     seen.insert(job.id)
-    let valid = bots.tracks(solo:"").filter { ["codex","antigravity"].contains($0["provider"]) }
+    let valid = bots.tracks(solo:"").filter { BotChoice.providers.contains($0["provider"]) }
     let owners = Set(valid.map(\.id))
     return (bots.jobs + valid.flatMap { bots.lane($0.id) }).filter { row in
       owners.contains(row["botId"]) && row["trialId"].isEmpty && row["status"] == "completed"
@@ -917,29 +917,6 @@ private struct TaskLinks: View {
     bots.send(model, "workbench.link", ["upstream": a, "downstream": b, "remove": remove])
   }
 
-  private func statusLabel(for edge: SineItem) -> (text: String, valid: Bool) {
-    let isInput = edge.count("input") == 1
-    let live = bots.jobs.first(where: { $0.id == edge.id })
-    let trialId = edge["trialId"].isEmpty ? (live?["trialId"] ?? "") : edge["trialId"]
-    if !trialId.isEmpty { return ("对照任务", false) }
-    let status = edge["status"].isEmpty ? (live?["status"] ?? "") : edge["status"]
-    if !status.isEmpty && status != "completed" {
-      return (BotPanel.statusLabel(live ?? edge), false)
-    }
-    let sourceStatus = edge["sourceStatus"].isEmpty ? (live?["sourceStatus"] ?? "") : edge["sourceStatus"]
-    if sourceStatus == "available" {
-      return (isInput ? "摘要可用" : "来源可用", true)
-    }
-    switch sourceStatus {
-    case "missing", "deleted": return ("来源缺失", false)
-    case "stale", "changed": return ("来源已变更", false)
-    case "empty": return ("无摘要内容", false)
-    case "blocked", "restricted": return ("摘要受限", false)
-    case "": return ("摘要状态未知", false)
-    default: return ("摘要不可用", false)
-    }
-  }
-
   var body: some View {
     let edges = job.items("connections")
     let hasInputs = edges.contains { $0.count("input") == 1 }
@@ -964,7 +941,7 @@ private struct TaskLinks: View {
       }
       ForEach(edges) { edge in
         let input = edge.count("input") == 1
-        let info = statusLabel(for: edge)
+        let info = linkStatus(edge, jobs: bots.jobs)
         HStack(spacing: 6) {
           Button((input ? "← " : "→ ") + edge["shortId"]) {
             bots.openClip(model, edge.id)

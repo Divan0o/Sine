@@ -48,6 +48,9 @@ struct WorkbenchPreferences: View {
         Button("选取…") { choose() }
       }
       Text("自定义目录须仅当前用户可访问。留空使用默认位置，现有 Bot 不会迁移。").foregroundStyle(Ink.sub)
+      if !bots.preferenceIssue.isEmpty {
+        Label(bots.preferenceIssue, systemImage:"exclamationmark.triangle").foregroundStyle(Ink.warning)
+      }
       Button("保存目录") { bots.send(model,"workbench.preferences",["root":root]) }
         .buttonStyle(QuietButton(prominent:true)).disabled(!ready || bots.busy)
     }.onAppear {
@@ -78,7 +81,7 @@ private struct BotSettings: View {
       HStack {
         TextField("Bot 名称",text:$name).sineField()
         Button("更名") { bots.send(model,"workbench.rename",["botId":current.id,"name":name.trimmed]) }
-          .disabled(name.trimmed.isEmpty || name.trimmed == current["name"] || bots.busy)
+          .disabled(!BotChoice.validName(name) || name.trimmed == current["name"] || bots.busy)
       }
       HStack {
         Text(verbatim:current["provider"] + " · " + current["model"]).textSelection(.enabled)

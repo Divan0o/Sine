@@ -57,6 +57,7 @@ struct StudioTrack: View, Equatable {
       && lhs.animate == rhs.animate && lhs.soloID == rhs.soloID && lhs.query == rhs.query
       && lhs.canReorderBots == rhs.canReorderBots && lhs.canReorderTasks == rhs.canReorderTasks
       && lhs.isFiltering == rhs.isFiltering && lhs.botOrderIds == rhs.botOrderIds
+
   }
   let model: SineSession
   let bots: BotSlice
@@ -130,6 +131,9 @@ struct StudioTrack: View, Equatable {
   var body: some View {
     let groups = BotStudio.clipGroups(jobs)
     let lane = bots.browser.lanes[bot.id]
+    let canLoadMore = lane.map {
+      $0.loaded && !$0.stale && !$0.loading && !$0.afterId.isEmpty && !$0.pageFailed
+    } ?? false
 
     HStack(spacing: 0) {
       botHeadDragDrop(botHead)
@@ -137,9 +141,32 @@ struct StudioTrack: View, Equatable {
         .fill(chosen ? tint.opacity(0.45) : Ink.hairline)
         .frame(width: 1, height: 60)
       TaskLane(model:model, bots:bots, bot:bot, groups:groups, selected:selectedTask,
-        clipWidth:bots.layout.clipWidth, canReorder:canReorderTasks && ["codex","antigravity"].contains(bot["provider"]), filtering:isFiltering,
-        more:(lane?.afterId.isEmpty == false && lane?.loading == false),tint:tint)
+        clipWidth:bots.layout.clipWidth, canReorder:canReorderTasks && lane?.canMove == true && BotChoice.providers.contains(bot["provider"]), filtering:isFiltering,
+        more:canLoadMore,tint:tint)
         .frame(maxWidth:.infinity).frame(height:60)
+      if let lane, !isFiltering, lane.pageFailed || lane.loadFailed, !lane.loading {
+        let retryMore = lane.pageFailed && lane.loaded && !lane.stale && !lane.afterId.isEmpty
+        Button {
+          bots.loadTrack(model, bot.id, more: retryMore)
+        } label: {
+          Label("重试", systemImage: "arrow.clockwise")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Ink.text)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Ink.page, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Ink.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help(retryMore ? "加载后续任务失败，点击重试" : "加载任务轨道失败，点击重试")
+        .accessibilityIdentifier("retry-track-\(bot.id)")
+        .padding(.trailing, 8)
+      } else if let lane, !isFiltering, lane.offPage > 0 && !lane.afterId.isEmpty {
+        Button("另有 \(lane.offPage) 项") { bots.loadTrack(model, bot.id, more:true) }
+          .buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(Ink.text)
+          .help("最近任务中有尚未展示的项目，按顺序加载下一页")
+          .disabled(!canLoadMore).padding(.trailing, 8)
+      }
     }
     .frame(height: 60)
     .background(chosen ? tint.opacity(0.06) : Ink.page, in: RoundedRectangle(cornerRadius: 8))
@@ -148,12 +175,12 @@ struct StudioTrack: View, Equatable {
       RoundedRectangle(cornerRadius: 8)
         .stroke(chosen ? tint : Ink.border, lineWidth: chosen ? 1.75 : 1)
     )
-    .onAppear {
-      rowVisible = true
-      if !isFiltering && bots.browser.lanes[bot.id]?.loaded != true && bot.raw["orderRevision"] != nil {
-        bots.loadTrack(model, bot.id, more: false)
+    .onAppear { rowVisible = true }
+    .onChange(of: rowVisible && !isFiltering && lane?.loaded != true &&
+      lane?.loading != true && lane?.loadFailed != true && bot.raw["orderRevision"] != nil,
+      initial:true) { _, shouldLoad in
+        if shouldLoad { bots.loadTrack(model, bot.id) }
       }
-    }
     .onDisappear {
       rowVisible = false
     }
@@ -170,7 +197,7 @@ struct StudioTrack: View, Equatable {
           .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
       }
       .buttonStyle(.plain)
-      .disabled(!["codex","antigravity"].contains(bot["provider"]))
+      .disabled(!BotChoice.providers.contains(bot["provider"]))
       .help("波形与标识颜色")
       .popover(isPresented: $editing) {
         BotAppearance(model: model, bots: bots, bot: bot)
@@ -200,7 +227,7 @@ struct StudioTrack: View, Equatable {
         Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
           solo = solo == bot.id ? "" : bot.id
         }
-        if ["codex","antigravity"].contains(bot["provider"]) {
+        if BotChoice.providers.contains(bot["provider"]) {
         Button(paused ? "恢复" : "暂停") {
           bots.setTrack(model, bot, paused ? "active" : "paused")
         }
@@ -219,7 +246,7 @@ struct StudioTrack: View, Equatable {
     .contentShape(Rectangle())
     .onTapGesture {
       if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type),
-        event.clickCount == 2, ["codex","antigravity"].contains(bot["provider"]) {
+        event.clickCount == 2, BotChoice.providers.contains(bot["provider"]) {
         configure()
         return
       }

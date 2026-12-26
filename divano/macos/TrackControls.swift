@@ -90,6 +90,7 @@ extension BotSlice {
     clearReader()
     layout.collapsed = false
     target = id
+    if job != nil { revealSelected(model, selectedBot) }
     if restoreHistory() { return }
     guard let job else { send(model,"jobs.get",["jobId":id]); return }
     if job["status"] == "completed" || !job["previousId"].isEmpty {

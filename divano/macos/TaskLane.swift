@@ -118,21 +118,141 @@ private final class DropIndicatorView: NSView {
 }
 
 @MainActor
-private final class TaskClipButton: NSButton {
-  private(set) var jobId = ""
+private protocol TaskClipItem: NSView {
+  var jobId: String { get }
+  var interaction: TaskClipInteraction { get }
+}
+
+@MainActor
+private final class TaskClipInteraction {
+  var jobId = ""
+  var canReorder = false
+  var isSelectedClip = false
+  var onClick: ((String) -> Void)?
+  var onDragStart: ((any TaskClipItem, NSEvent) -> Void)?
+  var onKey: ((String, UInt16) -> Void)?
+  var onMenu: ((String) -> NSMenu?)?
+  private var down: NSEvent?
+
+  static func isMenuKey(_ event: NSEvent) -> Bool {
+    event.keyCode == 110
+      || (event.modifierFlags.contains(.control) && (event.keyCode == 36 || event.keyCode == 49))
+  }
+
+  func mouseDown(_ event: NSEvent, in view: NSView) {
+    view.window?.makeFirstResponder(view)
+    down = event
+  }
+
+  func mouseDragged(_ event: NSEvent, in item: any TaskClipItem) {
+    guard let initial = down, canReorder else { return }
+    let from = initial.locationInWindow, to = event.locationInWindow
+    if hypot(from.x - to.x, from.y - to.y) >= 4 {
+      down = nil
+      onDragStart?(item, event)
+    }
+  }
+
+  func mouseUp(_ event: NSEvent, in view: NSView) {
+    defer { down = nil }
+    guard down != nil, view.bounds.contains(view.convert(event.locationInWindow, from: nil)) else {
+      return
+    }
+    onClick?(jobId)
+  }
+
+  func menu() -> NSMenu? { onMenu?(jobId) }
+
+  func showMenu(in view: NSView) -> Bool {
+    guard let menu = onMenu?(jobId), let window = view.window else { return false }
+    window.makeFirstResponder(view)
+    menu.popUp(
+      positioning: nil,
+      at: NSPoint(x: view.bounds.midX, y: view.bounds.midY),
+      in: view
+    )
+    return true
+  }
+
+  func handleKeyDown(_ event: NSEvent, in view: NSView) -> Bool {
+    if Self.isMenuKey(event) {
+      return showMenu(in: view)
+    }
+    switch event.keyCode {
+    case 123, 124, 115, 119, 36, 76, 49:
+      onKey?(jobId, event.keyCode)
+      return true
+    default:
+      return false
+    }
+  }
+
+  func performPress() -> Bool {
+    onClick?(jobId)
+    return true
+  }
+
+  func applyAccessibility(to view: NSView, id: String, label: String, selected: Bool) {
+    view.setAccessibilityElement(true)
+    view.setAccessibilityIdentifier("task-\(id)")
+    view.setAccessibilityLabel(label)
+    view.setAccessibilityValue(selected ? "已选中" : "")
+    view.setAccessibilitySelected(selected)
+    view.setAccessibilityHelp("打开完整任务和审批记录")
+    view.toolTip = "打开完整任务和审批记录"
+  }
+
+  func dragSnapshot(of view: NSView) -> NSImage {
+    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+      return NSImage(size: view.bounds.size)
+    }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    let img = NSImage(size: view.bounds.size)
+    img.addRepresentation(rep)
+    return img
+  }
+}
+
+@MainActor
+private final class ClipOutlineView: NSView {
+  var color: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
+  var lineWidth: CGFloat = 0 { didSet { needsDisplay = true } }
+
+  override var isFlipped: Bool { true }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    setAccessibilityElement(false)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard lineWidth > 0 else { return }
+    let shape = NSBezierPath(
+      roundedRect: bounds.insetBy(dx: lineWidth * 0.5, dy: 2 + lineWidth * 0.5),
+      xRadius: 7, yRadius: 7)
+    color.setStroke()
+    shape.lineWidth = lineWidth
+    shape.stroke()
+  }
+}
+
+@MainActor
+private final class TaskClipButton: NSButton, TaskClipItem {
+  let interaction = TaskClipInteraction()
   private var statusLabel = ""
   private var symbolName = ""
   private var statusIcon: NSImage?
   private var shortId = ""
   private var summary = ""
   private var metaColor: NSColor = .secondaryLabelColor
-  private var isSelectedClip = false
   private var isApproval = false
-  private var canReorder = false
-  var onClick: ((String) -> Void)?
-  var onDragStart: ((TaskClipButton, NSEvent) -> Void)?
-  var onKey: ((String, UInt16) -> Void)?
-  var onMenu: ((String) -> NSMenu?)?
+
+  var jobId: String { interaction.jobId }
+  private var isFocused: Bool { window?.firstResponder === self }
 
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
@@ -150,7 +270,7 @@ private final class TaskClipButton: NSButton {
   func configure(
     job: SineItem, pending: Bool, selected: Bool, tint: NSColor, canReorder: Bool
   ) {
-    self.canReorder = canReorder
+    interaction.canReorder = canReorder
     let status = job["status"]
     let approval = pending && status == "needs_approval"
     let meta = Self.statusMeta(status: status, approval: approval, tint: tint)
@@ -160,11 +280,11 @@ private final class TaskClipButton: NSButton {
     let nextSummary = links.isEmpty ? job["message"].or(job["prompt"]).or(job["name"]) : links.joined(separator: " ")
     let nextShort = job["shortId"]
     let changed =
-      jobId != job.id || statusLabel != meta.0 || symbolName != meta.1 || shortId != nextShort
-      || summary != nextSummary || isSelectedClip != selected || isApproval != approval
+      interaction.jobId != job.id || statusLabel != meta.0 || symbolName != meta.1 || shortId != nextShort
+      || summary != nextSummary || interaction.isSelectedClip != selected || isApproval != approval
       || !metaColor.isEqual(meta.2)
     guard changed else { return }
-    jobId = job.id
+    interaction.jobId = job.id
     statusLabel = meta.0
     if symbolName != meta.1 || !metaColor.isEqual(meta.2) {
       let base = NSImage(systemSymbolName: meta.1, accessibilityDescription: nil)
@@ -176,17 +296,12 @@ private final class TaskClipButton: NSButton {
     shortId = nextShort
     summary = nextSummary
     metaColor = meta.2
-    isSelectedClip = selected
+    interaction.isSelectedClip = selected
     isApproval = approval
-    setAccessibilityElement(true)
-    setAccessibilityIdentifier("task-\(job.id)")
+    interaction.applyAccessibility(
+      to: self, id: job.id, label: "\(meta.0) \(nextShort) \(nextSummary)", selected: selected)
     cell?.setAccessibilityIdentifier("task-\(job.id)")
     cell?.setAccessibilityValue(selected ? "已选中" : "")
-    setAccessibilityLabel("\(meta.0) \(nextShort) \(nextSummary)")
-    setAccessibilityValue(selected ? "已选中" : "")
-    setAccessibilitySelected(selected)
-    setAccessibilityHelp("打开完整任务和审批记录")
-    toolTip = "打开完整任务和审批记录"
     needsDisplay = true
   }
 
@@ -208,10 +323,12 @@ private final class TaskClipButton: NSButton {
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    let lineW: CGFloat = isSelectedClip ? 2 : 1
+    let selected = interaction.isSelectedClip
+    let focused = isFocused
+    let lineW: CGFloat = (selected || focused) ? 2 : 1
     let shape = NSBezierPath(
       roundedRect: bounds.insetBy(dx: lineW * 0.5, dy: lineW * 0.5), xRadius: 6, yRadius: 6)
-    metaColor.withAlphaComponent(isSelectedClip ? 0.22 : 0.12).setFill()
+    metaColor.withAlphaComponent(selected ? 0.22 : 0.12).setFill()
     shape.fill()
     if isApproval {
       NSGraphicsContext.saveGraphicsState()
@@ -228,7 +345,7 @@ private final class TaskClipButton: NSButton {
       hatch.stroke()
       NSGraphicsContext.restoreGraphicsState()
     }
-    metaColor.withAlphaComponent(isSelectedClip ? 1 : (isApproval ? 0.85 : 0.5)).setStroke()
+    metaColor.withAlphaComponent(selected ? 1 : (focused || isApproval ? 0.85 : 0.5)).setStroke()
     shape.lineWidth = lineW
     shape.stroke()
 
@@ -250,7 +367,7 @@ private final class TaskClipButton: NSButton {
       withAttributes: statusAttrs)
 
     let bodyAttrs: [NSAttributedString.Key: Any] = [
-      .font: isSelectedClip ? StripTone.bodySelectedFont : StripTone.bodyFont,
+      .font: selected ? StripTone.bodySelectedFont : StripTone.bodyFont,
       .foregroundColor: NSColor.labelColor,
       .paragraphStyle: StripTone.tailStyle,
     ]
@@ -259,48 +376,145 @@ private final class TaskClipButton: NSButton {
       withAttributes: bodyAttrs)
   }
 
-  private var down: NSEvent?
-  override func mouseDown(with event: NSEvent) {
-    window?.makeFirstResponder(self)
-    down = event
-  }
-  override func mouseDragged(with event: NSEvent) {
-    guard let initial = down, canReorder else { return }
-    let from = initial.locationInWindow, to = event.locationInWindow
-    if hypot(from.x - to.x, from.y - to.y) >= 4 {
-      down = nil
-      onDragStart?(self,event)
-    }
-  }
-  override func mouseUp(with event: NSEvent) {
-    defer { down = nil }
-    guard down != nil, bounds.contains(convert(event.locationInWindow, from:nil)) else { return }
-    onClick?(jobId)
+  override func becomeFirstResponder() -> Bool {
+    let ok = super.becomeFirstResponder()
+    if ok { needsDisplay = true }
+    return ok
   }
 
-  override func menu(for event: NSEvent) -> NSMenu? { onMenu?(jobId) }
+  override func resignFirstResponder() -> Bool {
+    let ok = super.resignFirstResponder()
+    if ok { needsDisplay = true }
+    return ok
+  }
+
+  override func mouseDown(with event: NSEvent) { interaction.mouseDown(event, in: self) }
+  override func mouseDragged(with event: NSEvent) { interaction.mouseDragged(event, in: self) }
+  override func mouseUp(with event: NSEvent) { interaction.mouseUp(event, in: self) }
+
+  override func rightMouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    super.rightMouseDown(with: event)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? { interaction.menu() }
 
   override func keyDown(with event: NSEvent) {
-    switch event.keyCode {
-    case 123, 124, 115, 119, 36, 76, 49: onKey?(jobId, event.keyCode)
-    default: super.keyDown(with: event)
+    if !interaction.handleKeyDown(event, in: self) {
+      super.keyDown(with: event)
     }
   }
 
-  override func accessibilityPerformPress() -> Bool {
-    onClick?(jobId)
-    return true
+  override func accessibilityPerformPress() -> Bool { interaction.performPress() }
+  override func accessibilityPerformShowMenu() -> Bool { interaction.showMenu(in: self) }
+}
+
+@MainActor
+private final class TrialClipGroupView: NSView, TaskClipItem {
+  let interaction = TaskClipInteraction()
+  private let host: NSHostingView<TrialClips>
+  private let outline = ClipOutlineView()
+  private var currentLabel = ""
+  private var tintColor: NSColor = .controlAccentColor
+
+  var jobId: String { interaction.jobId }
+  var fittingContentWidth: CGFloat { host.fittingSize.width }
+  private var isFocused: Bool { window?.firstResponder === self }
+
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { true }
+
+  init(rootView: TrialClips) {
+    host = NSHostingView(rootView: rootView)
+    super.init(frame: .zero)
+    host.autoresizingMask = [.width, .height]
+    outline.autoresizingMask = [.width, .height]
+    addSubview(host)
+    addSubview(outline)
+    setAccessibilityRole(.group)
   }
 
-  func dragSnapshot() -> NSImage {
-    guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else {
-      return NSImage(size: bounds.size)
-    }
-    cacheDisplay(in: bounds, to: rep)
-    let img = NSImage(size: bounds.size)
-    img.addRepresentation(rep)
-    return img
+  required init?(coder: NSCoder) { nil }
+
+  func configure(
+    rootView: TrialClips, job: SineItem, selected: Bool, tint: NSColor, canReorder: Bool
+  ) {
+    host.rootView = rootView
+    interaction.canReorder = canReorder
+    let nextShort = job["shortId"]
+    let label = nextShort.isEmpty ? "行为对照" : "行为对照 \(nextShort)"
+    let changed =
+      interaction.jobId != job.id || currentLabel != label
+      || interaction.isSelectedClip != selected || !tintColor.isEqual(tint)
+    guard changed else { return }
+    interaction.jobId = job.id
+    currentLabel = label
+    interaction.isSelectedClip = selected
+    tintColor = tint
+    interaction.applyAccessibility(to: self, id: job.id, label: label, selected: selected)
+    refreshOutline()
   }
+
+  private func refreshOutline() {
+    let focused = isFocused
+    let selected = interaction.isSelectedClip
+    outline.lineWidth = (selected || focused) ? 2 : 0
+    outline.color = tintColor.withAlphaComponent(selected ? 1 : 0.85)
+  }
+
+  override func layout() {
+    super.layout()
+    host.frame = bounds
+    outline.frame = bounds
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard !isHidden, alphaValue > 0, bounds.contains(convert(point, from: superview)) else {
+      return nil
+    }
+    // Leave the child buttons with SwiftUI so hit testing, VoiceOver and
+    // keyboard activation share the same action. The header drags the group.
+    let local = convert(point, from: superview)
+    if local.y > bounds.midY, NSApp.currentEvent?.type != .rightMouseDown,
+       NSApp.currentEvent?.modifierFlags.contains(.control) != true {
+      return super.hitTest(point)
+    }
+    return self
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    let ok = super.becomeFirstResponder()
+    if ok { refreshOutline() }
+    return ok
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let ok = super.resignFirstResponder()
+    if ok { refreshOutline() }
+    return ok
+  }
+
+  override func mouseDown(with event: NSEvent) { interaction.mouseDown(event, in: self) }
+  override func mouseDragged(with event: NSEvent) { interaction.mouseDragged(event, in: self) }
+
+  override func mouseUp(with event: NSEvent) { interaction.mouseUp(event, in:self) }
+
+  override func rightMouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    super.rightMouseDown(with: event)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? { interaction.menu() }
+
+  override func keyDown(with event: NSEvent) {
+    if !interaction.handleKeyDown(event, in: self) {
+      super.keyDown(with: event)
+    }
+  }
+
+  override func accessibilityChildren() -> [Any]? { host.accessibilityChildren() }
+  override func accessibilityPerformPress() -> Bool { interaction.performPress() }
+  override func accessibilityPerformShowMenu() -> Bool { interaction.showMenu(in: self) }
 }
 
 private final class MovePayload {
@@ -336,6 +550,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
   private var widths: [CGFloat] = []
   private var totalWidth: CGFloat = 0
   private var idToIndex: [String: Int] = [:]
+  private var taskToGroupId: [String: String] = [:]
   private var trialWidths: [String: CGFloat] = [:]
 
   private var anchorId: String?
@@ -347,7 +562,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
 
   private var buttonPool: [TaskClipButton] = []
   private var activeButtons: [String: TaskClipButton] = [:]
-  private var activeTrials: [String: NSHostingView<TrialClips>] = [:]
+  private var activeTrials: [String: TrialClipGroupView] = [:]
   private let indicator = DropIndicatorView()
 
   override var isFlipped: Bool { true }
@@ -368,7 +583,8 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     tint: NSColor
   ) {
     let botChanged = self.bot?.id != bot.id
-    let selectedChanged = self.selected != selected
+    // A long-range selection can arrive several pages before its clip.
+    let selectedChanged = self.selected != selected || (!selected.isEmpty && groupId(for:selected) == nil)
     if !botChanged && anchorId == nil && !self.groups.isEmpty { captureAnchor() }
     if botChanged {
       anchorId = nil
@@ -396,9 +612,9 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     restoreAnchor(reset: botChanged)
     if (selectedChanged || botChanged) && !selected.isEmpty { scrollIntoView(selected) }
     layoutVisible()
-    if let fid = pendingFocusId, let btn = activeButtons[fid] {
+    if let fid = pendingFocusId, let view = itemView(for: fid) {
       pendingFocusId = nil
-      window?.makeFirstResponder(btn)
+      window?.makeFirstResponder(view)
     }
   }
 
@@ -416,11 +632,13 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     xs.removeAll(keepingCapacity: true)
     widths.removeAll(keepingCapacity: true)
     idToIndex.removeAll(keepingCapacity: true)
+    taskToGroupId.removeAll(keepingCapacity: true)
     for (i, g) in groups.enumerated() {
       let w = g.children.isEmpty ? clipWidth : (trialWidths[g.id] ?? clipWidth)
       xs.append(x)
       widths.append(w)
       idToIndex[g.id] = i
+      for child in g.children { taskToGroupId[child.id] = g.id }
       x += w + Self.gap
     }
     let trailing: CGFloat = groups.isEmpty ? Self.padX : (canReorder ? Self.endZone : 0) + Self.padX - Self.gap
@@ -474,8 +692,20 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     isAdjustingScroll = false
   }
 
+  private func groupId(for taskId: String) -> String? {
+    if idToIndex[taskId] != nil { return taskId }
+    return taskToGroupId[taskId]
+  }
+
+  private func itemView(for id: String) -> (any TaskClipItem)? {
+    if let btn = activeButtons[id] { return btn }
+    return activeTrials[id]
+  }
+
   private func scrollIntoView(_ id: String) {
-    guard let scroll = enclosingScrollView, let idx = idToIndex[id] else { return }
+    guard let scroll = enclosingScrollView,
+      let gid = groupId(for: id), let idx = idToIndex[gid]
+    else { return }
     let clip = scroll.contentView
     let vis = clip.bounds
     guard vis.width > 0 else { return }
@@ -544,24 +774,24 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
         activeButtons[g.id] = btn
       } else {
         let root = TrialClips(model: model, bots: bots, bot: bot, root: g.job, children: g.children)
-        let host: NSHostingView<TrialClips>
+        let groupView: TrialClipGroupView
         if let existing = activeTrials[g.id] {
-          existing.rootView = root
-          host = existing
+          groupView = existing
         } else {
-          host = NSHostingView(rootView: root)
-          activeTrials[g.id] = host
-          addSubview(host, positioned: .below, relativeTo: indicator)
+          groupView = TrialClipGroupView(rootView: root)
+          bindItem(groupView)
+          activeTrials[g.id] = groupView
+          addSubview(groupView, positioned: .below, relativeTo: indicator)
         }
-        host.setAccessibilityIdentifier("task-\(g.id)")
-        host.setAccessibilityValue(selected == g.id ? "已选中" : "")
-        host.setAccessibilitySelected(selected == g.id)
-        let measured = ceil(max(clipWidth, host.fittingSize.width))
+        let isSelected = selected == g.id || taskToGroupId[selected] == g.id
+        groupView.configure(
+          rootView: root, job: g.job, selected: isSelected, tint: tintColor, canReorder: canReorder)
+        let measured = ceil(max(clipWidth, groupView.fittingContentWidth))
         if abs((trialWidths[g.id] ?? clipWidth) - measured) > 1 {
           trialWidths[g.id] = measured
           trialResized = true
         }
-        host.frame = NSRect(x: xs[i], y: 0, width: measured, height: Self.height)
+        groupView.frame = NSRect(x: xs[i], y: 0, width: measured, height: Self.height)
       }
     }
 
@@ -588,19 +818,31 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     }
   }
 
-  private func dequeueButton() -> TaskClipButton {
-    let btn = buttonPool.popLast() ?? TaskClipButton()
-    btn.onClick = { [weak self] id in
+  private func bindItem(_ item: any TaskClipItem) {
+    item.interaction.onClick = { [weak self] id in
       guard let self, let model = self.model, let bots = self.bots else { return }
       bots.openClip(model, id)
     }
-    btn.onDragStart = { [weak self] b, event in self?.startDrag(from: b, event: event) }
-    btn.onKey = { [weak self] id, code in self?.handleKey(from: id, keyCode: code) }
-    btn.onMenu = { [weak self] id in self?.makeMenu(for: id) }
+    item.interaction.onDragStart = { [weak self] source, event in
+      self?.startDrag(from: source, event: event)
+    }
+    item.interaction.onKey = { [weak self] id, code in self?.handleKey(from: id, keyCode: code) }
+    item.interaction.onMenu = { [weak self] id in self?.makeMenu(for: id) }
+  }
+
+  private func dequeueButton() -> TaskClipButton {
+    let btn = buttonPool.popLast() ?? TaskClipButton()
+    bindItem(btn)
     return btn
   }
 
   override func keyDown(with event: NSEvent) {
+    if TaskClipInteraction.isMenuKey(event),
+      let gid = groupId(for: selected), let item = itemView(for: gid),
+      item.interaction.showMenu(in: item)
+    {
+      return
+    }
     switch event.keyCode {
     case 123, 124, 115, 119, 36, 76, 49: handleKey(from: selected, keyCode: event.keyCode)
     default: super.keyDown(with: event)
@@ -609,7 +851,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
 
   private func handleKey(from currentId: String, keyCode: UInt16) {
     guard !groups.isEmpty, let model, let bots else { return }
-    let idx = idToIndex[currentId] ?? 0
+    let idx = groupId(for: currentId).flatMap { idToIndex[$0] } ?? 0
     let targetIdx: Int
     switch keyCode {
     case 123: targetIdx = max(0, idx - 1)
@@ -625,9 +867,9 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     pendingFocusId = nextId
     scrollIntoView(nextId)
     layoutVisible()
-    if let btn = activeButtons[nextId] {
+    if let view = itemView(for: nextId) {
       pendingFocusId = nil
-      window?.makeFirstResponder(btn)
+      window?.makeFirstResponder(view)
     }
     bots.openClip(model, nextId)
   }
@@ -645,7 +887,10 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     }
     add("向左移", "arrow.left", before: idx > 0 ? order[idx - 1] : jobId)
     let rightBefore: String? = idx + 2 < order.count ? order[idx + 2] : nil
-    add("向右移", "arrow.right", before: idx + 1 < order.count ? rightBefore : jobId)
+    // nil is an absolute end-of-track operation. Never infer the adjacent
+    // position past the last loaded clip while another page remains.
+    let canStepRight = idx + 1 < order.count && (!more || rightBefore != nil)
+    add("向右移", "arrow.right", before: canStepRight ? rightBefore : jobId)
     add("移到末尾", "arrow.right.to.line", before: nil)
     return menu
   }
@@ -653,6 +898,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
   @objc func performMenuMove(_ sender: NSMenuItem) {
     guard canReorder, let model, let bots, let bot,
       let p = sender.representedObject as? MovePayload,
+      idToIndex[p.sourceId] != nil,
       TaskMoveDrop.reordered(order, from: p.sourceId, before: p.beforeId) != nil
     else { return }
     bots.moveTask(model, bot.id, p.sourceId, p.beforeId)
@@ -676,12 +922,12 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     return (botId, jobId)
   }
 
-  private func startDrag(from button: TaskClipButton, event: NSEvent) {
-    guard canReorder, let bot, !button.jobId.isEmpty else { return }
+  private func startDrag(from source: any TaskClipItem, event: NSEvent) {
+    guard canReorder, let bot, !source.jobId.isEmpty, idToIndex[source.jobId] != nil else { return }
     let pb = NSPasteboardItem()
-    pb.setString(Self.encodeDrag(botId: bot.id, jobId: button.jobId), forType: Self.pasteboardType)
+    pb.setString(Self.encodeDrag(botId: bot.id, jobId: source.jobId), forType: Self.pasteboardType)
     let item = NSDraggingItem(pasteboardWriter: pb)
-    item.setDraggingFrame(button.frame, contents: button.dragSnapshot())
+    item.setDraggingFrame(source.frame, contents: source.interaction.dragSnapshot(of: source))
     beginDraggingSession(with: [item], event: event, source: self)
   }
 
@@ -702,7 +948,9 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
       if px < xs[i] + widths[i] * 0.5 { insertIdx = i; break }
     }
     let beforeId = insertIdx < groups.count ? groups[insertIdx].id : nil
-    guard TaskMoveDrop.reordered(order, from: drag.jobId, before: beforeId) != nil else { return nil }
+    guard beforeId != nil || !more, idToIndex[drag.jobId] != nil,
+      TaskMoveDrop.reordered(order, from: drag.jobId, before: beforeId) != nil
+    else { return nil }
     let ix = insertIdx < groups.count ? xs[insertIdx] - Self.gap * 0.5 : (xs.last! + widths.last!) + Self.gap * 0.5
     return (drag.jobId, beforeId, ix)
   }

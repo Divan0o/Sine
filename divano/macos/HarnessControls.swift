@@ -24,6 +24,11 @@ enum HarnessEngine: String, CaseIterable {
 }
 
 extension SineItem {
+  func canImprove(with bot: SineItem) -> Bool {
+    BotChoice.providers.contains(bot["provider"]) && bot["status"] == "active"
+      && bot.count("fanout") >= 4 && usableTrialSource(for:bot.id)
+  }
+
   func usableTrialSource(for botId: String) -> Bool {
     self["botId"] == botId && self["status"] == "completed"
       && self["actionKind"] == "provider.send" && self["sourceStatus"] == "available"

@@ -4,11 +4,16 @@ struct TrackBrowser {
   static let pageLimit = 32
   private static let liveStatuses: Set<String> = ["running", "queued", "needs_approval", "needs_verification"]
   struct Lane {
-    var revision: Int?, requestedRevision: Int?
-    var order = [String](), afterId = "", requestedAfter = "", requestedAnchor = ""
-    var orderSet = Set<String>(), deferred = Set<String>(), pending = Set<String>(), displaySet = Set<String>()
+    var revision: Int?, requestedRevision: Int?, failedRevision: Int?
+    var order = [String](), afterId = "", requestedAfter = ""
+    var orderSet = Set<String>(), displaySet = Set<String>()
     var cache = [String: SineItem](), display = [SineItem]()
-    var loaded = false, stale = false, loading = false, anchored = false
+    var loaded = false, stale = false, loading = false
+    var loadFailed = false, pageFailed = false
+    var offPage = 0
+    var canMove: Bool {
+      loaded && !loading && !stale && !pageFailed && !loadFailed && displaySet == orderSet
+    }
   }
   var lanes = [String: Lane](), matches = [SineItem]()
   var query = "", searching = false
@@ -32,7 +37,10 @@ struct TrackBrowser {
     lane.displaySet = Set(rows.map(\.id))
   }
   static func appendMissing(_ lane: inout Lane, liveJobs: [SineItem]) {
-    let missing = liveJobs.filter { !lane.orderSet.contains($0.id) && !lane.deferred.contains($0.id) }
+    let missing = liveJobs.filter { !lane.orderSet.contains($0.id) }
+    lane.offPage = missing.count
+    guard !lane.loaded || (!lane.stale && !lane.loading && lane.afterId.isEmpty) else { return }
+    lane.offPage = 0
     for job in missing.sorted(by: stableLess) where lane.orderSet.insert(job.id).inserted { lane.order.append(job.id) }
   }
   static func liveMap(_ list: [SineItem]) -> [String: SineItem] {
@@ -43,9 +51,7 @@ struct TrackBrowser {
 @MainActor extension BotSlice {
   var matches: [SineItem] { browser.matches }
   func lane(_ botId: String) -> [SineItem] {
-    guard let entry = browser.lanes[botId] else { return [] }
-    guard !target.isEmpty, !entry.displaySet.contains(target), let extra = selectedItem(for: botId) else { return entry.display }
-    return entry.display + [extra]
+    browser.lanes[botId]?.display ?? []
   }
   func loadTrack(_ model: SineSession, _ botId: String, more: Bool = false) {
     guard !botId.isEmpty, model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate, !model.isAuthorizingOrConfirming else { return }
@@ -53,24 +59,25 @@ struct TrackBrowser {
     let rev = snapshotRevision(botId) ?? entry.revision
     var fields: DeskObject = ["botId": botId, "limit": TrackBrowser.pageLimit]
     if let rev { fields["revision"] = rev }
-    let after: String, anchor: String
+    let after: String
     if more {
       guard entry.loaded, !entry.stale, !entry.loading, !entry.afterId.isEmpty else { return }
-      after = entry.afterId; anchor = ""; fields["afterId"] = after
+      after = entry.afterId; fields["afterId"] = after
+      entry.pageFailed = false
     } else {
       after = ""
-      let needAnchor = !target.isEmpty && selectedItem(for: botId) != nil && (!entry.displaySet.contains(target) || (entry.stale && entry.anchored))
-      anchor = needAnchor ? target : ""
-      if !anchor.isEmpty { fields["anchorId"] = anchor }
-      if entry.loading && entry.requestedAfter.isEmpty && entry.requestedRevision == rev && entry.requestedAnchor == anchor { return }
-      entry.pending = Set(jobs.lazy.filter { $0["botId"] == botId }.map(\.id))
+      // Always rebuild the prefix. A forward-only window starting at the
+      // selected ID has no cursor for returning to earlier items.
+      if entry.loading && entry.requestedAfter.isEmpty && entry.requestedRevision == rev { return }
+      entry.loadFailed = false; entry.failedRevision = nil; entry.pageFailed = false
     }
-    entry.loading = true; entry.requestedRevision = rev; entry.requestedAfter = after; entry.requestedAnchor = anchor
+    entry.loading = true; entry.requestedRevision = rev; entry.requestedAfter = after
     browser.lanes[botId] = entry
+    fields["priority"] = selectedBot == botId
     send(model, "workbench.track", fields)
   }
   func moveTask(_ model: SineSession, _ botId: String, _ jobId: String, _ beforeId: String?) {
-    guard !botId.isEmpty, !jobId.isEmpty, beforeId != jobId, let rev = snapshotRevision(botId) ?? browser.lanes[botId]?.revision else { return }
+    guard let lane = browser.lanes[botId], lane.canMove, lane.displaySet.contains(jobId), beforeId.map(lane.displaySet.contains) ?? true, beforeId != jobId, let rev = snapshotRevision(botId) ?? browser.lanes[botId]?.revision else { return }
     var fields: DeskObject = ["botId": botId, "jobId": jobId, "revision": rev, "beforeId": NSNull()]
     if let beforeId, !beforeId.isEmpty { fields["beforeId"] = beforeId }
     send(model, "workbench.move", fields)
@@ -79,6 +86,7 @@ struct TrackBrowser {
     let q = text.trimmed
     if q.isEmpty {
       if !browser.query.isEmpty || !browser.matches.isEmpty || browser.searching { browser.query = ""; browser.matches = []; browser.searching = false }
+      revealSelected(model, selectedBot)
       return
     }
     if q == browser.query && browser.searching { return }
@@ -95,36 +103,57 @@ struct TrackBrowser {
   }
   func clearRead(_ operation: String, fields: DeskObject) {
     if operation == "workbench.track", let id = fields["botId"] as? String,
-      browser.lanes[id]?.requestedRevision == (fields["revision"] as? NSNumber)?.intValue { browser.lanes[id]?.loading = false }
-    else if operation == "workbench.search", (fields["query"] as? String ?? "").trimmed == browser.query { browser.searching = false }
+      var entry = browser.lanes[id]
+    {
+      let reqRev = (fields["revision"] as? NSNumber)?.intValue
+      let reqAfter = fields["afterId"] as? String ?? ""
+      guard Self.matchesRequest(entry, rev: reqRev, after: reqAfter) else { return }
+      entry.loading = false
+      if !reqAfter.isEmpty {
+        entry.pageFailed = true
+      } else {
+        entry.loadFailed = true
+        entry.failedRevision = reqRev
+      }
+      browser.lanes[id] = entry
+    } else if operation == "workbench.search", (fields["query"] as? String ?? "").trimmed == browser.query {
+      browser.searching = false
+    }
   }
-  func acceptPage(_ data: SineItem, fields: DeskObject) {
+  func acceptPage(_ data: SineItem, fields: DeskObject, model: SineSession) {
     guard let botId = fields["botId"] as? String, !botId.isEmpty else { return }
     let track = data.child("track")
-    guard track.raw["jobs"] is [DeskObject] else { return }
+    guard track.raw["jobs"] is [DeskObject] else { clearRead("workbench.track", fields: fields); return }
     let pageJobs = track.items("jobs")
-    guard pageJobs.allSatisfy({ $0["botId"] == botId }) else { return }
+    guard pageJobs.allSatisfy({ $0["botId"] == botId && !$0.id.isEmpty }) else { clearRead("workbench.track", fields: fields); return }
     let rev = track.count("revision"), afterId = track["afterId"]
-    let reqAfter = fields["afterId"] as? String ?? "", reqAnchor = fields["anchorId"] as? String ?? ""
+    let reqAfter = fields["afterId"] as? String ?? ""
     let reqRev = (fields["revision"] as? NSNumber)?.intValue, liveRev = snapshotRevision(botId)
     var entry = browser.lanes[botId] ?? TrackBrowser.Lane()
-    if entry.loading && reqAfter == entry.requestedAfter && reqAnchor != entry.requestedAnchor { return }
+    guard entry.loading, Self.matchesRequest(entry, rev: reqRev, after: reqAfter) else { return }
     let liveJobs = jobs.filter { $0["botId"] == botId }, liveById = TrackBrowser.liveMap(liveJobs)
     if !reqAfter.isEmpty {
       guard entry.loaded, reqAfter == entry.afterId else { return }
       if entry.revision != rev || (reqRev != nil && reqRev != rev) || (liveRev != nil && rev != liveRev) {
-        entry.stale = true
-        if reqRev == entry.requestedRevision { entry.loading = false }
+        entry.stale = true; entry.afterId = ""
+        entry.loadFailed = true; entry.failedRevision = reqRev
+        entry.loading = false
+        browser.lanes[botId] = entry; return
+      }
+      if !afterId.isEmpty && (entry.orderSet.contains(afterId) || afterId != pageJobs.last?.id) {
+        entry.pageFailed = true
+        entry.loading = false
         browser.lanes[botId] = entry; return
       }
       for job in pageJobs {
-        entry.cache[job.id] = liveById[job.id] ?? job; entry.deferred.remove(job.id)
+        entry.cache[job.id] = liveById[job.id] ?? job
         if entry.orderSet.insert(job.id).inserted { entry.order.append(job.id) }
       }
+      entry.pageFailed = false
     } else {
-      if let liveRev, rev < liveRev {
-        entry.stale = true
-        if reqRev == entry.requestedRevision { entry.loading = false }
+      if liveRev.map({ $0 != rev }) == true || (entry.loaded && rev < (entry.revision ?? 0)) {
+        entry.stale = true; entry.loadFailed = true; entry.failedRevision = reqRev
+        entry.loading = false
         browser.lanes[botId] = entry; return
       }
       entry.order = []; entry.orderSet = []; entry.cache = [:]
@@ -132,18 +161,26 @@ struct TrackBrowser {
         entry.cache[job.id] = liveById[job.id] ?? job
         if entry.orderSet.insert(job.id).inserted { entry.order.append(job.id) }
       }
-      entry.revision = rev; entry.anchored = !reqAnchor.isEmpty; entry.loaded = true
+      entry.revision = rev; entry.loaded = true
       entry.stale = liveRev != nil && rev != liveRev
-      entry.deferred = (afterId.isEmpty || !reqAnchor.isEmpty) ? [] : entry.pending.subtracting(entry.orderSet)
-      entry.pending.removeAll()
+      entry.loadFailed = false; entry.pageFailed = false; entry.failedRevision = nil
     }
     entry.afterId = afterId
-    if reqRev == entry.requestedRevision && reqAfter == entry.requestedAfter { entry.loading = false }
+    entry.loading = false
     for job in liveJobs { entry.cache[job.id] = job }
     TrackBrowser.appendMissing(&entry, liveJobs: liveJobs)
     TrackBrowser.rebuild(&entry, liveById: liveById)
     browser.lanes[botId] = entry
+    revealSelected(model, botId)
   }
+
+  func revealSelected(_ model: SineSession, _ botId: String) {
+    guard selectedBot == botId, browser.query.isEmpty, !target.isEmpty,
+      let lane = browser.lanes[botId], !lane.loading, !lane.pageFailed, !lane.loadFailed,
+      !lane.orderSet.contains(target), !lane.afterId.isEmpty else { return }
+    loadTrack(model, botId, more:true)
+  }
+
   func refreshTracks(_ model: SineSession, reset: Bool) {
     if reset { browser.reset() }
     let grouped = Dictionary(grouping: jobs, by: { $0["botId"] })
@@ -159,9 +196,17 @@ struct TrackBrowser {
       let liveJobs = grouped[botId] ?? [], liveById = TrackBrowser.liveMap(liveJobs), liveRev = revisions[botId]
       var entry = browser.lanes[botId] ?? TrackBrowser.Lane()
       if entry.loaded, let liveRev, entry.revision != liveRev {
-        entry.stale = true; entry.revision = liveRev; entry.afterId = ""; entry.deferred.removeAll()
-        if !entry.loading || entry.requestedRevision != liveRev { reloadIds.append(botId) }
-      } else if !entry.loaded, let liveRev { entry.revision = liveRev }
+        entry.stale = true; entry.afterId = ""
+        if entry.failedRevision != liveRev {
+          entry.loadFailed = false; entry.pageFailed = false; entry.failedRevision = nil
+          if !entry.loading || entry.requestedRevision != liveRev { reloadIds.append(botId) }
+        }
+      } else if !entry.loaded, let liveRev {
+        if entry.failedRevision != liveRev {
+          entry.loadFailed = false; entry.failedRevision = nil
+        }
+        entry.revision = liveRev
+      }
       for job in liveJobs { entry.cache[job.id] = job }
       TrackBrowser.appendMissing(&entry, liveJobs: liveJobs)
       TrackBrowser.rebuild(&entry, liveById: liveById)
@@ -170,13 +215,13 @@ struct TrackBrowser {
     if reset, !selectedBot.isEmpty, keep.contains(selectedBot) { reloadIds.append(selectedBot) }
     for botId in reloadIds { loadTrack(model, botId) }
   }
+  private static func matchesRequest(
+    _ entry: TrackBrowser.Lane, rev: Int?, after: String
+  ) -> Bool {
+    entry.requestedRevision == rev && entry.requestedAfter == after
+  }
   private func snapshotRevision(_ botId: String) -> Int? {
     guard let bot = bots.first(where: { $0.id == botId }), let num = bot.raw["orderRevision"] as? NSNumber else { return nil }
     return num.intValue
-  }
-  private func selectedItem(for botId: String) -> SineItem? {
-    guard botId == selectedBot, !target.isEmpty else { return nil }
-    let item = jobs.first(where: { $0.id == target }) ?? detail?.child("job")
-    return item?.id == target && item?["botId"] == botId ? item : nil
   }
 }

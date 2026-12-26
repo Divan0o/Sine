@@ -150,7 +150,12 @@ private struct StudioWorkspace: View {
   private func laneJobs(for bot: SineItem) -> [SineItem] {
     guard isSearching else { return bots.lane(bot.id) }
     let remote = bots.matches.filter { $0["botId"] == bot.id }
-    if !remote.isEmpty { return remote }
+    if !remote.isEmpty {
+      // A search hit is display-only. Live transitions win over the search reply.
+      return remote.map { item in
+        bots.jobs.first { $0.id == item.id && $0["botId"] == bot.id } ?? item
+      }
+    }
     if bot["name"].localizedCaseInsensitiveContains(query) { return bots.lane(bot.id) }
     return bots.lane(bot.id).filter {
       ($0["shortId"] + " " + $0["prompt"] + " " + $0["message"])
