@@ -4667,7 +4667,7 @@ import SwiftUI
     host.botNotifications.route(job)
     precondition(model.panel?.id == "botInbox" && bots.target == job)
     precondition(posted.count == 1 && posted[0]["method"] == "refresh")
-    model.receive("botResult", ["requestId":bots.pending])
+    model.receive("botResult", ["requestId":posted.last!["requestId"]])
     let view = NSHostingView(rootView: BotPanel(model:model,bots:bots,mode:"botInbox").frame(width:480))
     precondition(view.fittingSize.height > 0)
     ticket["expires"] = 0
@@ -4677,7 +4677,7 @@ import SwiftUI
     bots.decide(model,live,"approve")
     precondition(posted.count == 2 && posted.last?["method"] == "approvals.decide")
     precondition(posted.last?["ref"] == live["ref"] && posted.last?.raw["token"] == nil)
-    model.receive("botResult", ["requestId":bots.pending])
+    model.receive("botResult", ["requestId":posted.last!["requestId"]])
     model.receive("botInbox", ["tickets":[],"jobs":[["id":job,"status":"needs_verification"]]])
     bots.decide(model,live,"approve")
     precondition(posted.count == 2 && bots.waiting.first?.id == job)
@@ -4687,7 +4687,7 @@ import SwiftUI
     let workerPanel = NSHostingView(rootView: BotPanel(model:model,bots:bots,mode:"botJobs").frame(width:480))
     precondition(workerPanel.fittingSize.height > 0)
     bots.send(model, "jobs.grantCli", ["jobId":job])
-    model.receive("botResult", ["requestId":bots.pending,"id":job])
+    model.receive("botResult", ["requestId":posted.last!["requestId"],"id":job])
     precondition(bots.granted == job && posted.last?.raw["job_capability_token"] == nil)
     print("PASS worker actions render and CLI grant acknowledgement contains only the job reference")
     let draft = SkillDraft.BotSteps(SineItem(["jobId":job,"steps":"核对步骤","title":"离线技能","required_tools":["provider.send"]]))
@@ -4713,7 +4713,7 @@ import SwiftUI
     model.show("botInbox")
     host.botNotifications.route("live")
     precondition(model.panel?.id == "botInbox" && bots.target == "live")
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     let current: DeskObject = ["id":"live","status":"needs_verification","actionKind":"worktree.merge",
       "actionId":"action","execution":"outcome_unknown","attempt":2,"updatedAt":30]
     model.receive("botInbox",["jobs":[current],"blockedCount":56])
@@ -4730,14 +4730,14 @@ import SwiftUI
     bots.verify(model,job,"completed")
     precondition(posted.last?["method"] == "jobs.verifyUnknownAction" && posted.last?.count("attempt") == 2)
     precondition(posted.last?.raw["token"] == nil)
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     bots.loadPage(model,blocked:true)
     precondition(posted.last?["method"] == "jobs.list" && posted.last?.flag("blocked") == true)
     let oldPage: DeskObject = ["id":"old","status":"blocked"]
-    model.receive("botResult",["requestId":bots.pending,"page":["jobs":[oldPage],"beforeId":"old"]])
+    model.receive("botResult",["requestId":posted.last!["requestId"],"page":["jobs":[oldPage],"beforeId":"old"]])
     precondition(bots.displayedJobs.map(\.id) == ["old"] && bots.waiting.count == 1)
     bots.readJob(model,SineItem(oldPage))
-    let pending = bots.pending
+    let pending = posted.last!["requestId"]
     model.receive("botInbox",["reset":true,"jobs":[current]])
     model.receive("botResult",["requestId":pending,"detail":["job":oldPage,"roomId":"other"]])
     precondition(bots.page == nil && bots.detail == nil)
@@ -4870,7 +4870,7 @@ import SwiftUI
     precondition(moved[0] == "b1" && moved[1] == "b0" && BotDrop.ordered(order,from:"b0",to:"b0") == nil)
     bots.send(model,"workbench.reorder",["ids":moved])
     precondition(posted.count == 1 && posted[0].strings("ids") == moved)
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     var data = harnessFixture()
     model.receive("botInbox",data)
     precondition(bots.bots[0].count("evo_enabled") == 1 && bots.trials.first?.id == "trial")
@@ -4907,6 +4907,8 @@ import SwiftUI
     render(SineHome(model:model),width:1340,height:900,proof:"workbench")
     window.appearance = NSAppearance(named:.aqua)
     render(SineHome(model:model),width:900,height:640,proof:"workbench-compact")
+    render(SineHome(model:model),width:854,height:640,proof:"workbench-minimum")
+    render(SineHome(model:model),width:1125,height:740,proof:"workbench-standard")
     window.appearance = nil
     bots.choose("b0")
     precondition(bots.tracks(solo:"").count == 6 && ScopeView.frames == 0 && posted.count == 1)
@@ -4917,26 +4919,26 @@ import SwiftUI
     bots.send(model,"harness.startTrial",form)
     let key = posted.last!["key"]
     precondition(UUID(uuidString:key) != nil)
-    model.receive("botResult",["requestId":bots.pending, "issue":"操作未确认，请刷新核对。没有自动重发。"])
+    model.receive("botResult",["requestId":posted.last!["requestId"], "issue":"操作未确认，请刷新核对。没有自动重发。"])
     precondition(posted.count == 2)
     bots.send(model,"harness.startTrial",form)
     precondition(posted.last?["key"] == key)
-    model.receive("botResult",["requestId":bots.pending, "id":"trial"])
+    model.receive("botResult",["requestId":posted.last!["requestId"], "id":"trial"])
     precondition(posted.last?["method"] == "harness.getTrial" && posted.last?["trialId"] == "trial")
-    model.receive("botResult",["requestId":bots.pending, "trial":["id":"old"]])
+    model.receive("botResult",["requestId":posted.last!["requestId"], "trial":["id":"old"]])
     precondition(bots.trial == nil)
     bots.send(model,"harness.getTrial",["trialId":"trial"])
-    model.receive("botResult",["requestId":bots.pending, "trial":harnessReport()])
+    model.receive("botResult",["requestId":posted.last!["requestId"], "trial":harnessReport()])
     precondition(bots.trial?.items("variants").map(\.id) == ["reference","general","domain","combined"])
     let history: [DeskObject] = (0..<32).map {
       ["id":"trial\($0)","botId":"b0","status":"completed","k":1,"engine":"deterministic",
        "createdAt":1_798_200_000_000 - $0 * 3600000]
     }
     bots.send(model,"harness.listTrials",["botId":"b0"])
-    model.receive("botResult",["requestId":bots.pending,"trialHistory":history])
+    model.receive("botResult",["requestId":posted.last!["requestId"],"trialHistory":history])
     precondition(bots.trialHistory.count == 32 && bots.nextTrial == "trial31")
     bots.send(model,"harness.listTrials",["botId":"b0","beforeId":bots.nextTrial])
-    model.receive("botResult",["requestId":bots.pending,"trialHistory":[["id":"older","botId":"b0"]]])
+    model.receive("botResult",["requestId":posted.last!["requestId"],"trialHistory":[["id":"older","botId":"b0"]]])
     precondition(bots.trialHistory.count == 33 && bots.nextTrial.isEmpty)
     render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:836,height:604,proof:"harness-offline")
 
@@ -5020,7 +5022,7 @@ import SwiftUI
     fixture["tickets"] = [live.raw]
     model.receive("botInbox",fixture)
     bots.send(model,"harness.getTrial",["trialId":"trial"])
-    model.receive("botResult",["requestId":bots.pending, "trial":trial])
+    model.receive("botResult",["requestId":posted.last!["requestId"], "trial":trial])
     precondition(bots.trial?.items("rounds").last?.items("variants").count == 4)
     precondition(bots.trials[0].trialPublication == "经验提案 · 待审批")
     render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:836,height:604,proof:"harness-model")
@@ -5069,7 +5071,7 @@ import SwiftUI
     bots.clearTrials()
     bots.openClip(model,"general")
     precondition(model.panel == nil && posted.last?["jobId"] == "general")
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     model.closePanel()
     bots.openClip(model,"coordinator")
     precondition(model.panel == nil && bots.target == "coordinator")
@@ -5077,7 +5079,7 @@ import SwiftUI
     precondition(posted.last?["method"] == "approvals.decide" && posted.last?["ref"] == live["ref"])
     precondition(posted.allSatisfy { $0.raw["token"] == nil && $0.raw["decision_token"] == nil })
     let count = posted.count
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     data["tickets"] = [DeskObject]()
     model.receive("botInbox",data)
     bots.decide(model,live,"approve")
@@ -5085,9 +5087,718 @@ import SwiftUI
     bots.comparing = true
     bots.send(model,"harness.listTrials",["botId":"b0"])
     model.receive("botInbox",["reset":true])
-    model.receive("botResult",["requestId":bots.pending,"trialHistory":history])
+    model.receive("botResult",["requestId":posted.last!["requestId"],"trialHistory":history])
     precondition(!bots.comparing && bots.trials.isEmpty && bots.trialHistory.isEmpty && bots.trial == nil)
     print("PASS report pagination, ambiguous trial retry, EXPERIENCE.md card, private refs, revocation and reset")
+  }
+
+  static func checkStudioStartup() {
+    let source = SineItem(studioFixture())
+    var legacy = source.items("bots")[0].raw
+    legacy["provider"] = "gemini"
+    legacy["model"] = "gemini-2.5-pro"
+    for state in ["syncing", "empty", "paused", "archived", "legacy"] {
+      let host = Workbench()
+      let model = host.session, bots = model.botSlice
+      var posted = [SineItem]()
+      model.post = { posted.append(SineItem($0)); return true }
+      model.online = true
+      var rows = [DeskObject]()
+      if state == "legacy" { rows = [legacy] }
+      if ["paused", "archived"].contains(state) {
+        rows = source.items("bots").map { $0.raw.merging(["status":state]) { _, new in new } }
+      }
+      if state != "syncing" {
+        model.receive("botInbox", ["bots":rows, "jobs":state == "legacy" ? [source.items("jobs")[1].raw] : []])
+      }
+      let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:854,height:640),
+        styleMask:[.borderless],backing:.buffered,defer:false)
+      host.window = window
+      let view = NSHostingView(rootView:SineHome(model:model).frame(width:854,height:640))
+      window.contentView = view
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+      RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+      precondition(view.bounds.width >= 854 && view.bounds.height >= 640)
+      precondition(!posted.contains {
+        ["workbench.create","bots.create","jobs.dispatch","workbench.send","harness.startTrial"].contains($0["method"])
+      }, "Unexpected automatic creation or dispatch on \(state)")
+      if state == "paused" {
+        precondition(bots.tracks(solo:"").count == rows.count && bots.bots.allSatisfy { $0["status"] == "paused" })
+      } else if state == "archived" {
+        precondition(bots.tracks(solo:"").isEmpty)
+      } else if state == "legacy" {
+        precondition(bots.bots.first?["provider"] == "gemini" && bots.jobs.first?.id == "j0-1")
+        let bot = bots.bots[0]
+        bots.newTask(bot.id)
+        let key = bots.draftKey(bot.id,"")
+        bots.drafts[key] = "旧来源仅供查看"
+        bots.sendTurn(model,bot:bot,previous:"",text:"旧来源仅供查看",draftKey:key)
+        precondition(!posted.contains { $0["method"] == "workbench.send" } && bots.drafts[key] == "旧来源仅供查看")
+      }
+      window.contentView = nil
+    }
+    print("PASS syncing, empty, paused, archived and legacy workbenches never create a Bot or dispatch")
+  }
+
+  static func checkStudioLayout() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice, layout = bots.layout
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    model.receive("botInbox", studioFixture())
+    bots.openClip(model, "j0-0")
+    layout.collapsed = false
+    layout.resetWidth()
+    let sizes: [CGFloat] = [854,900,1125,1340]
+    for size in sizes {
+      precondition(abs(layout.width(size) - max(216, min(294, size * 0.222))) < 1)
+      layout.resize(1, available:size)
+      precondition(layout.width(size) == 216)
+      layout.resize(900, available:size)
+      precondition(abs(layout.width(size) - min(520, size * 0.45, size - 480)) < 1)
+      layout.resetWidth()
+    }
+    layout.resize(512, available:1340)
+    precondition(layout.width(854) == 374 && layout.width(1340) == 512)
+    let initialDensity = layout.density
+    for (density, width) in [CGFloat(130),155,195].enumerated() {
+      layout.density = density
+      precondition(layout.clipWidth == width)
+    }
+    layout.density = initialDensity
+    layout.collapsed = true
+    precondition(layout.width(1125) == 0)
+    precondition(bots.target == "j0-0" && bots.selectedBot == "b0")
+    bots.openClip(model, "j1-0")
+    precondition(!layout.collapsed && layout.width(1340) == 512 && bots.target == "j1-0")
+    layout.resetWidth()
+    precondition(layout.width(1340) == 294 && posted.isEmpty)
+    precondition(layout.usesOverlay(695) && !layout.usesOverlay(696))
+    let domain = "sine.check.layout." + UUID().uuidString
+    let preferences = UserDefaults(suiteName:domain)!
+    defer { preferences.removePersistentDomain(forName:domain) }
+    let editing = WorkbenchLayout(defaults:preferences)
+    editing.resize(460, available:1125)
+    editing.resize(480, available:1125)
+    precondition(WorkbenchLayout(defaults:preferences).storedWidth == nil)
+    editing.commitWidth()
+    editing.density = 2
+    editing.collapsed = true
+    let restored = WorkbenchLayout(defaults:preferences)
+    precondition(restored.collapsed && restored.clipWidth == 195)
+    restored.collapsed = false
+    precondition(restored.width(854) == 374 && restored.width(1340) == 480)
+    restored.resetWidth()
+    precondition(WorkbenchLayout(defaults:preferences).width(1340) == 294)
+    print("PASS local pane limits at four window widths, drag commit, preference restoration, collapse and clip density")
+  }
+
+  static func checkStudioReads() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    var data = studioFixture()
+    model.receive("botInbox", data)
+    func select(_ job: String, _ bot: String) {
+      bots.openClip(model, job)
+      precondition(bots.target == job && bots.selectedBot == bot && !bots.busy)
+      precondition(bots.history.isEmpty || bots.history.last?.id == job)
+      precondition(bots.detail == nil || bots.detail?.child("job").id == job)
+    }
+    func complete(_ request: SineItem, _ text: String) {
+      let id = request["jobId"]
+      var row = bots.jobs.first { $0.id == id }!.raw
+      row["reply"] = text
+      model.receive("botResult", ["requestId":request["requestId"], "history":[row]])
+    }
+    select("j0-1", "b0")
+    select("j1-1", "b1")
+    select("j2-1", "b2")
+    precondition(posted.map { $0["jobId"] } == ["j0-1","j1-1","j2-1"])
+    precondition(posted.allSatisfy { $0["method"] == "workbench.history" })
+    complete(posted[1], "B")
+    precondition(bots.target == "j2-1" && bots.history.isEmpty && posted.count == 3)
+    precondition(posted[2]["method"] == "workbench.history" && posted[2]["jobId"] == "j2-1")
+    precondition(Set(posted.map { $0["requestId"] }).count == 3)
+    complete(posted[2], "C")
+    complete(posted[0], "A")
+    precondition(bots.history.last?["reply"] == "C" && bots.target == "j2-1" && bots.selectedBot == "b2")
+    bots.choose("b0")
+    precondition(bots.selectedBot == "b0" && bots.target == "j0-1")
+    bots.choose("b2")
+    precondition(bots.selectedBot == "b2" && bots.target == "j2-1")
+
+    // Same ID, newer version. The first A must not supply either content or an error to the second A.
+    select("j0-2","b0")
+    let oldA = posted.last!
+    precondition(oldA["jobId"] == "j0-2")
+    select("j1-2","b1")
+    let oldB = posted.last!
+    precondition(oldB["jobId"] == "j1-2")
+    var rows = data["jobs"] as! [DeskObject]
+    let index = rows.firstIndex { $0["id"] as? String == "j0-2" }!
+    rows[index]["updatedAt"] = 1_798_200_000_999.0
+    data["jobs"] = rows
+    model.receive("botInbox", data)
+    select("j0-2","b0")
+    model.receive("botResult", ["requestId":oldB["requestId"], "issue":"已离开的任务读取失败"])
+    let newA = posted.last!
+    precondition(newA["jobId"] == "j0-2" && newA["requestId"] != oldA["requestId"])
+    complete(newA, "A2")
+    complete(oldA, "A1")
+    precondition(bots.issue.isEmpty && bots.target == "j0-2" && bots.selectedBot == "b0")
+    precondition(bots.history.last?["reply"] == "A2")
+
+    select("j3-1","b3")
+    let prior = posted.last!
+    precondition(prior["jobId"] == "j3-1")
+    let live = bots.tickets[0]
+    precondition(bots.isAvailable(live))
+    bots.disconnected()
+    precondition(!bots.isAvailable(live))
+    model.receive("botInbox", data)
+    select("j3-1","b3")
+    let current = posted.last!
+    precondition(current["jobId"] == "j3-1" && current["requestId"] != prior["requestId"])
+    complete(current, "本次连接")
+    complete(prior, "旧连接")
+    precondition(bots.history.last?["reply"] == "本次连接" && bots.target == "j3-1")
+    bots.send(model, "workbench.info", ["botId":"b0"])
+    let first = posted.last!
+    bots.send(model, "workbench.info", ["botId":"b1"])
+    let second = posted.last!
+    precondition(!bots.busy && first["botId"] == "b0" && second["botId"] == "b1")
+    model.receive("botResult", ["requestId":second["requestId"], "info":["folder":"folder-B"]])
+    model.receive("botResult", ["requestId":first["requestId"], "info":["folder":"folder-A"]])
+    precondition(bots.info.id == "b1" && bots.info["folder"] == "folder-B" && bots.target == "j3-1")
+    let start = posted.count
+    select("j4-1", "b4")
+    select("j4-1", "b4")
+    let repeated = Array(posted.dropFirst(start))
+    precondition(!repeated.isEmpty && repeated.allSatisfy { $0["method"] == "workbench.history" && $0["jobId"] == "j4-1" })
+    complete(repeated.last!, "当前结果")
+    for request in repeated.dropLast() { complete(request, "迟到结果") }
+    precondition(bots.target == "j4-1" && bots.history.last?["reply"] == "当前结果")
+    let readCount = posted.count
+    bots.choose("b5")
+    precondition(bots.history.isEmpty)
+    bots.choose("b4")
+    precondition(bots.history.last?["reply"] == "当前结果" && posted.count == readCount)
+    bots.choose("b5")
+    var changed = data["jobs"] as! [DeskObject]
+    let changedIndex = changed.firstIndex { $0["id"] as? String == "j4-1" }!
+    changed[changedIndex]["updatedAt"] = 1_798_200_001_999.0
+    data["jobs"] = changed
+    model.receive("botInbox", data)
+    bots.choose("b4")
+    precondition(bots.target == "j4-1" && bots.history.isEmpty)
+    bots.openClip(model, "j4-1")
+    precondition(posted.last?["jobId"] == "j4-1" && posted.count == readCount + 1)
+    print("PASS transcript reuse scoped to completed owner, task, revision and connection")
+    print("PASS repeated clicks, A-B-C, versioned A-B-A, per-Bot selection, reconnect and stale settings")
+  }
+
+  static func checkStudioDrafts() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    model.receive("botInbox", studioFixture())
+    let a = bots.bots[0], b = bots.bots[1]
+    bots.newTask(a.id)
+    let first = bots.draftKey(a.id, "")
+    precondition(!first.isEmpty && first != a.id + "/")
+    let text = "第一段\n第二段 👩🏽‍💻"
+    bots.drafts[first] = text
+    bots.composer.efforts[first] = "low"
+    for _ in 0..<3 {
+      bots.sendTurn(model,bot:a,previous:"",text:text,draftKey:first,thinking:"low")
+    }
+    precondition(posted.count == 1 && bots.busy)
+    let sent = posted[0]
+    precondition(sent["method"] == "workbench.send" && sent["botId"] == a.id && sent["previous"].isEmpty)
+    precondition(sent["prompt"] == text && sent["thinking_level"] == "low")
+    precondition(UUID(uuidString:sent["key"]) != nil && sent.count("generation") == 7)
+    bots.newTask(b.id)
+    let next = bots.draftKey(b.id, "")
+    precondition(next != first && bots.selectedBot == b.id)
+    bots.drafts[next] = "B 的输入"
+    bots.choose(a.id)
+    precondition(bots.draftKey(a.id, "") == first && bots.drafts[first] == text)
+    bots.drafts[first] = "A 的新版本"
+    bots.choose(b.id)
+    model.receive("botResult", ["requestId":sent["requestId"], "id":"accepted-A"])
+    precondition(bots.selectedBot == b.id && bots.target.isEmpty && !bots.busy)
+    precondition(bots.drafts[first] == "A 的新版本" && bots.drafts[next] == "B 的输入" && posted.count == 1)
+
+    bots.newTask(a.id)
+    let second = bots.draftKey(a.id, "")
+    precondition(second != first && bots.drafts[second, default:""].isEmpty)
+    bots.drafts[second] = text
+    func submit(_ effort: String) -> SineItem {
+      let count = posted.count
+      bots.composer.efforts[second] = effort
+      bots.sendTurn(model,bot:a,previous:"",text:text,draftKey:second,thinking:effort)
+      precondition(posted.count == count + 1 && posted.last?["method"] == "workbench.send")
+      return posted.last!
+    }
+    let high = submit("high")
+    precondition(high["thinking_level"] == "high" && high["key"] != sent["key"])
+    model.receive("botResult", ["requestId":high["requestId"], "issue":"结果不明，请先核对"])
+    precondition(bots.drafts[second] == text && posted.count == 2)
+    let retry = submit("high")
+    precondition(retry["key"] == high["key"] && retry["requestId"] != high["requestId"])
+    model.receive("botResult", ["requestId":retry["requestId"], "issue":"未入队"])
+    let changed = submit("low")
+    precondition(changed["key"] != retry["key"] && changed["thinking_level"] == "low")
+    bots.choose(b.id)
+    model.receive("botResult", ["requestId":changed["requestId"], "id":"accepted-second"])
+    precondition(bots.selectedBot == b.id && bots.drafts[second] == nil && bots.drafts[next] == "B 的输入")
+    precondition(bots.drafts[first] == "A 的新版本")
+    let before = posted.count
+    bots.disconnected()
+    model.online = false
+    bots.drafts[next] = "离线补充"
+    bots.sendTurn(model,bot:b,previous:"",text:"离线补充",draftKey:next)
+    model.online = true
+    model.receive("botInbox", studioFixture())
+    model.receive("botResult", ["requestId":sent["requestId"], "id":"accepted-A"])
+    precondition(posted.count == before && bots.drafts[next] == "离线补充" && bots.drafts[first] == "A 的新版本")
+    print("PASS separate new drafts, rapid submit, late acknowledgements, frozen effort, retry keys and offline editing")
+  }
+
+  static func checkStudioMoves() {
+    let ids = (1...65).map { "j\($0)" }
+    let moved = TaskMoveDrop.reordered(ids,from:"j65",before:"j1")!
+    precondition(moved == ["j65"] + ids.dropLast())
+    precondition(TaskMoveDrop.reordered(moved,from:"j65",before:nil) == ids)
+    let across = TaskMoveDrop.reordered(ids,from:"j4",before:"j35")!
+    precondition(Array(across[31...34]) == ["j33","j34","j4","j35"])
+    precondition(TaskMoveDrop.reordered(across,from:"j4",before:"j5") == ids)
+    precondition(!TaskMoveDrop.canMove(ids,from:"other-track",to:"j2"))
+    precondition(!TaskMoveDrop.canMove(ids,from:"j1",to:"other-track"))
+    precondition(!TaskMoveDrop.canMove(ids + ["j1"],from:"j2",to:"j1"))
+    precondition(!TaskMoveDrop.canMove(ids,from:"j1",to:"j1"))
+    precondition(!TaskMoveDrop.canMove(ids,from:"j1",to:"j2"))
+    precondition(!TaskMoveDrop.canMove(ids,from:"j65",to:nil))
+    let roots = BotStudio.clipGroups(SineItem(harnessFixture()).items("jobs").filter { $0["botId"] == "b0" })
+    let track = roots.map(\.id)
+    precondition(!TaskMoveDrop.canMove(track,from:"general",to:track.last))
+    precondition(TaskMoveDrop.reordered(track,from:"coordinator",before:nil)?.last == "coordinator")
+    print("PASS two-way movement across 32-item boundaries, whole trial groups and invalid drops")
+  }
+
+  static func checkStudioCommands() {
+    let host = Workbench()
+    let menu = NSApp.mainMenu, windows = NSApp.windowsMenu
+    defer { NSApp.windowsMenu = windows; NSApp.mainMenu = menu }
+    host.installMenu()
+    let items = NSApp.mainMenu!.items.flatMap { $0.submenu?.items ?? [] }
+    func binding(_ key: String, _ flags: NSEvent.ModifierFlags) -> NSMenuItem {
+      let matches = items.filter { $0.keyEquivalent.lowercased() == key && $0.keyEquivalentModifierMask == flags }
+      precondition(matches.count == 1 && matches[0].target === host && matches[0].action != nil)
+      return matches[0]
+    }
+    precondition(binding("n", [.command]).action == #selector(Workbench.startTask))
+    precondition(binding("n", [.command,.shift]).action == #selector(Workbench.createBot))
+    precondition(binding("k", [.command]).action == #selector(Workbench.searchTasks))
+    precondition(binding(",", [.command]).action == #selector(Workbench.settings))
+    precondition(!items.contains { item in
+      ["新助手", "新群聊", "新话题", "团队与流程", "搜索助手"].contains { item.title.contains($0) }
+    })
+    precondition(Set(BotAppearanceChoice.waveforms.map(\.id)) == ["sine","square","sawtooth","noise"])
+    precondition(Set(StudioInk.swatches.map(\.id)).count == 6)
+    print("PASS native task, Bot, search and settings shortcuts without legacy dispatch menus")
+  }
+
+  static func checkStudioConsent() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    var data = studioFixture()
+    model.receive("botInbox", data)
+    let ticket = bots.tickets[0]
+    bots.openClip(model,"j2-1")
+    precondition(posted.count == 1 && posted[0]["method"] == "workbench.history")
+    precondition(bots.isAvailable(ticket))
+    bots.decide(model,ticket,"approve")
+    bots.decide(model,ticket,"reject")
+    precondition(posted.count == 2 && posted.last?["method"] == "approvals.decide")
+    precondition(posted[1]["ref"] == ticket["ref"] && posted[1]["decision"] == "approve")
+    precondition(posted[1].raw["token"] == nil && posted[1].raw["decision_token"] == nil)
+    bots.openClip(model,"j0-0")
+    precondition(bots.target == "j0-0" && bots.selectedBot == "b0")
+    model.receive("botResult",["requestId":posted[0]["requestId"],"issue":"先前任务已失效"])
+    precondition(bots.busy && !bots.isAvailable(ticket) && bots.issue.isEmpty)
+    var replacement = ticket.raw
+    replacement["id"] = "reissued"
+    replacement["ref"] = "renewed-reference"
+    data["tickets"] = [replacement]
+    model.receive("botInbox",data)
+    model.receive("botResult",["requestId":posted[1]["requestId"]])
+    precondition(!bots.busy && bots.isAvailable(SineItem(replacement)) && !bots.isAvailable(ticket))
+    bots.decide(model,ticket,"approve")
+    precondition(posted.count == 2 && bots.target == "j0-0")
+    precondition(bots.tickets[0].id == "reissued" && bots.tickets[0]["ref"] == "renewed-reference")
+    print("PASS unblocked approval while reading, mutually exclusive decisions, replacement ticket and preserved focus")
+  }
+
+  static func checkStudioContinuation() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    var data = studioFixture()
+    var jobs = data["jobs"] as! [DeskObject]
+    jobs.append(SineItem(harnessFixture()).items("jobs").first { $0.id == "general" }!.raw)
+    data["jobs"] = jobs
+    model.receive("botInbox", data)
+    let text = "待发送的内容"
+    for id in ["j0-0", "j1-0", "j3-0", "general"] {
+      let item = bots.jobs.first { $0.id == id }!
+      let bot = bots.bots.first { $0.id == item["botId"] }!
+      bots.openClip(model,id)
+      let key = bots.draftKey(bot.id,id)
+      bots.drafts[key] = text
+      let before = posted.count
+      for previous in ["",id] {
+        bots.sendTurn(model,bot:bot,previous:previous,text:text,draftKey:key)
+      }
+      precondition(posted.count == before && bots.target == id && bots.drafts[key] == text)
+    }
+    let bot = bots.bots.first { $0.id == "b2" }!
+    let job = bots.jobs.first { $0.id == "j2-0" }!
+    bots.openClip(model,job.id)
+    let read = posted.last!
+    precondition(read["method"] == "workbench.history" && read["jobId"] == job.id)
+    let key = bots.draftKey(bot.id,job.id)
+    let body = String(repeating:"字",count:4094) + "🌊"
+    bots.drafts[key] = body
+    bots.composer.efforts[key] = "high"
+    bots.sendTurn(model,bot:bot,previous:"",text:body,draftKey:key)
+    precondition(posted.last?["requestId"] == read["requestId"] && bots.drafts[key] == body)
+    model.receive("botResult", ["requestId":read["requestId"],"history":[job.raw]])
+    bots.sendTurn(model,bot:bot,previous:job.id,text:body,draftKey:key,thinking:"high",bodyOnly:true)
+    let write = posted.last!
+    precondition(write["method"] == "workbench.send" && write.flag("bodyOnly"))
+    precondition(write["previous"] == job.id && write["thinking_level"] == "high")
+    precondition(write["prompt"].utf16.count == 4096 && write["prompt"] == body)
+    model.receive("botResult", ["requestId":write["requestId"],"issue":"未完成发送"])
+    precondition(bots.drafts[key] == body && bots.target == job.id)
+    print("PASS locked continuation targets, explicit body-only choice and intact 4096-unit Unicode prompt")
+  }
+
+  static func checkStudioDraftStore() throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent("sine-check-" + UUID().uuidString, isDirectory:true)
+    try files.createDirectory(at:directory, withIntermediateDirectories:false, attributes:[.posixPermissions:0o700])
+    defer { try? files.removeItem(at:directory) }
+    let path = directory.appendingPathComponent("drafts.json")
+    let store = WorkbenchDrafts(directory:directory)
+    let fresh = store.newTask("a"), reply = store.key("a","task"), other = store.newTask("b")
+    precondition(Set([fresh,reply,other]).count == 3 && store.issue.isEmpty)
+    store.texts[fresh] = "换行\n保留末尾空格 "
+    store.efforts[fresh] = "high"
+    store.texts[reply] = "续聊 🌊"
+    store.efforts[reply] = "low"
+    store.texts[other] = "另一个 Bot"
+    precondition(store.hasUnsaved && store.flush() && !store.hasUnsaved)
+    let info = try files.attributesOfItem(atPath:path.path)
+    precondition((info[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    let restored = WorkbenchDrafts(directory:directory)
+    precondition(restored.key("a","") == fresh && restored.key("a","task") == reply && restored.key("b","") == other)
+    precondition(restored.texts == store.texts && restored.efforts == store.efforts && !restored.hasUnsaved)
+    restored.clearIfUnchanged(fresh,text:store.texts[fresh]!,effort:"low")
+    restored.clearIfUnchanged(reply,text:"旧版",effort:"low")
+    precondition(restored.texts == store.texts && restored.efforts == store.efforts)
+    restored.clearIfUnchanged(reply,text:"续聊 🌊",effort:"low")
+    precondition(restored.flush())
+    let clean = WorkbenchDrafts(directory:directory)
+    precondition(clean.texts[reply] == nil && clean.efforts[reply] == nil && clean.texts[other] == store.texts[other])
+
+    // A changed destination may contain a different user's draft. Leave both the file and memory intact.
+    let saved = directory.appendingPathComponent("saved")
+    let original = try Data(contentsOf:path)
+    try files.moveItem(at:path,to:saved)
+    try files.createSymbolicLink(at:path,withDestinationURL:saved)
+    clean.texts[other] = "待重试"
+    precondition(!clean.flush() && clean.hasUnsaved && clean.texts[other] == "待重试" && !clean.issue.isEmpty)
+    let unsafe = WorkbenchDrafts(directory:directory)
+    precondition(!unsafe.issue.isEmpty && unsafe.texts.isEmpty)
+    let unchanged = try Data(contentsOf:saved)
+    precondition(unchanged == original)
+    print("PASS private draft storage, interrupted edit protection, effort recovery and redirected file refusal")
+  }
+
+  static func checkStudioTrackBrowser() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    var bot = SineItem(studioFixture()).items("bots")[0].raw
+    bot["orderRevision"] = 7
+    let rows = (1...65).map { index -> DeskObject in
+      ["id":"id-\(index)", "botId":"b0", "shortId":"#T-\(index)", "status":"completed",
+       "createdAt":1000-index, "updatedAt":index.isMultiple(of:2) ? 10_800_000 : 3000]
+    }
+    var running = rows[1]
+    running["status"] = "running"
+    let initial: [DeskObject] = [rows[64], rows[9], running, rows[0]]
+    model.receive("botInbox",["bots":[bot], "jobs":initial])
+    precondition(bots.lane("b0").map(\.id) == ["id-1","id-2","id-10","id-65"])
+    bots.loadTrack(model,"b0")
+    let first = posted.last!
+    precondition(first["method"] == "workbench.track" && first["botId"] == "b0" && first.count("limit") == 32)
+    precondition(first.count("revision") == 7 && !bots.busy)
+    func page(_ request: SineItem, _ range: Range<Int>, _ revision: Int, _ after: String) {
+      let track: DeskObject = ["jobs":Array(rows[range]), "afterId":after, "revision":revision]
+      model.receive("botResult",["requestId":request["requestId"], "track":track])
+    }
+    page(first, 0..<32, 7, "id-32")
+    precondition(bots.lane("b0").count == 32 && bots.lane("b0")[1]["status"] == "running")
+    bots.loadTrack(model,"b0",more:true)
+    let second = posted.last!
+    precondition(second["afterId"] == "id-32" && second.count("revision") == 7)
+    page(second, 32..<64, 7, "id-64")
+    bots.loadTrack(model,"b0",more:true)
+    let last = posted.last!
+    precondition(last["afterId"] == "id-64")
+    page(last, 64..<65, 7, "")
+    let expected = rows.map { $0["id"] as! String }
+    precondition(bots.lane("b0").map(\.id) == expected)
+    model.receive("botInbox",["bots":[bot],"jobs":[rows[0],rows[64],rows[1],rows[9]]])
+    precondition(bots.lane("b0").map(\.id) == expected && bots.lane("b0")[1]["status"] == "completed")
+    bots.searchTracks(model,"#T-1")
+    let old = posted.last!
+    bots.searchTracks(model," #T-45 ")
+    let search = posted.last!
+    precondition(search["method"] == "workbench.search" && search["query"] == "#T-45")
+    model.receive("botResult",["requestId":search["requestId"],"matches":[rows[44]]])
+    model.receive("botResult",["requestId":old["requestId"],"matches":[rows[0]]])
+    precondition(bots.matches.map(\.id) == ["id-45"])
+    bots.searchTracks(model,"")
+    precondition(bots.matches.isEmpty && bots.lane("b0").map(\.id) == expected)
+    bots.moveTask(model,"b0","id-65","id-1")
+    let move = posted.last!
+    precondition(move["method"] == "workbench.move" && move["botId"] == "b0")
+    precondition(move["jobId"] == "id-65" && move["beforeId"] == "id-1" && move.count("revision") == 7)
+    precondition(move.raw["ids"] == nil && move.raw["generation"] == nil)
+    model.receive("botResult",["requestId":move["requestId"]])
+    bot["orderRevision"] = 8
+    model.receive("botInbox",["bots":[bot],"jobs":initial])
+    let reload = posted.last!
+    precondition(reload["method"] == "workbench.track" && reload.count("revision") == 8)
+    let reordered: DeskObject = ["jobs":[rows[64]] + Array(rows[0..<31]), "revision":8, "afterId":"id-31"]
+    model.receive("botResult",["requestId":reload["requestId"],"track":reordered])
+    page(second, 32..<64, 7, "id-64")
+    precondition(bots.lane("b0").map(\.id) == ["id-65"] + expected.prefix(31))
+    print("PASS 65-item paging, stable completion order, stale search, anchor move and revision reload")
+  }
+
+  static func checkStudioProgress() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    var data = studioFixture()
+    var jobs = data["jobs"] as! [DeskObject]
+    jobs[0]["attempt"] = 2
+    data["jobs"] = jobs
+    model.receive("botInbox",data)
+    bots.openClip(model,"j0-0")
+    func preview(_ id: String, _ attempt: Int, _ text: String) {
+      model.receive("botPreview",["jobId":id,"attempt":attempt,"partial":text])
+    }
+    for i in 1...8 { preview("j0-0",2,"进度 \(i)") }
+    preview("j1-0",2,"其他任务")
+    preview("j0-0",1,"旧尝试")
+    precondition(bots.preview == "进度 8" && posted.isEmpty && bots.tickets.count == 1)
+    bots.layout.collapsed = true
+    preview("j0-0",2,"折叠中")
+    precondition(bots.preview != "折叠中")
+    bots.layout.collapsed = false
+    bots.settingsPage = "通用"
+    preview("j0-0",2,"设置中")
+    precondition(bots.preview != "设置中" && posted.isEmpty)
+    bots.settingsPage = nil
+    jobs[0]["status"] = "completed"
+    jobs[0]["reply"] = "最终回执"
+    data["jobs"] = jobs
+    model.receive("botInbox",data)
+    preview("j0-0",2,"迟到片段")
+    precondition(bots.preview.isEmpty && bots.cachedJob("j0-0")?["reply"] == "最终回执")
+
+    bots.openClip(model,"j2-0")
+    let read = posted.last!
+    precondition(read["method"] == "workbench.history" && read["jobId"] == "j2-0" && read["beforeId"].isEmpty)
+    var recent: [DeskObject] = (1...19).map { ["id":"turn-\($0)", "message":"步骤 \($0)"] }
+    recent.append(bots.cachedJob("j2-0")!.raw)
+    model.receive("botResult",["requestId":read["requestId"],"history":recent])
+    precondition(bots.canLoadOlder && bots.history.count == 20 && bots.history.last?.id == "j2-0")
+    precondition(bots.history.allSatisfy { $0["botId"] == "b2" })
+    bots.older(model)
+    let earlier = posted.last!
+    precondition(earlier["method"] == "workbench.history" && earlier["jobId"] == "j2-0" && earlier["beforeId"] == "turn-1")
+    let page: [DeskObject] = [["id":"turn-0","botId":"b2"],recent[0]]
+    model.receive("botResult",["requestId":earlier["requestId"],"history":page])
+    precondition(!bots.canLoadOlder && bots.history.count == 21 && bots.history.first?.id == "turn-0")
+    precondition(bots.history.last?.id == "j2-0" && bots.target == "j2-0")
+    print("PASS selected-attempt preview without refresh, terminal precedence and deduplicated history pages")
+  }
+
+  static func checkStudioLifecycle() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let waiting: DeskObject = ["id":"check","status":"needs_verification","actionId":"a","attempt":2]
+    let pending: [DeskObject] = [
+      ["id":"pending-1","jobId":"approve"], ["id":"pending-2","jobId":"approve"],
+      ["id":"pending-3","jobId":"check"],
+    ]
+    let jobs: [DeskObject] = [
+      ["id":"running","status":"running"], ["id":"queued","status":"queued"],
+      ["id":"blocked","status":"blocked"], ["id":"approve","status":"needs_approval"], waiting,
+    ]
+    model.receive("botInbox",["jobs":jobs,"tickets":pending,"blockedCount":8,"resident":true])
+    precondition(bots.resident && bots.unfinishedCount == 12)
+    precondition(bots.tickets.allSatisfy { !bots.isAvailable($0) })
+    for ticket in bots.tickets { bots.decide(model,ticket,"approve") }
+    precondition(posted.isEmpty)
+    bots.disconnected()
+    precondition(!bots.loaded && bots.tickets.isEmpty && bots.unfinishedCount == 12 && bots.resident)
+    model.receive("botInbox",["reset":true])
+    precondition(!bots.resident && bots.unfinishedCount == 0 && bots.tickets.isEmpty)
+    let draft = bots.draftKey("local","")
+    bots.drafts[draft] = "退出前保留"
+    precondition(bots.composer.hasUnsaved && !model.hasUnconfirmedDraft && !bots.busy)
+    precondition(host.applicationShouldTerminate(NSApp) == .terminateNow)
+    precondition(!bots.composer.hasUnsaved && bots.drafts[draft] == "退出前保留" && posted.isEmpty)
+    print("PASS deduplicated quit risk including off-page blocks, missing references and draft flush before exit")
+  }
+
+  static func checkDraftInput() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let route: DeskObject = ["id":"codex:offline","member":"codex","model":"offline","levels":[["id":"low"]]]
+    model.state = SineItem(["models":[route]])
+    model.receive("botInbox",studioFixture())
+    let bot = bots.bots.first { $0.id == "b2" }!
+    let first = bots.draftKey(bot.id,"j2-0"), second = bots.draftKey(bot.id,"j2-1")
+    bots.drafts[second] = "第二项草稿"
+    bots.openClip(model,"j2-0")
+    let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:294,height:700),
+      styleMask:[.borderless],backing:.buffered,defer:false)
+    host.window = window
+    let view = NSHostingView(rootView:TaskConversation(model:model,bots:bots,bot:bot).frame(width:294,height:700))
+    window.contentView = view
+    defer { window.contentView = nil }
+    func editor() -> DraftTextView {
+      func find(_ node: NSView) -> DraftTextView? {
+        if let input = node as? DraftTextView { return input }
+        for child in node.subviews { if let input = find(child) { return input } }
+        return nil
+      }
+      RunLoop.main.run(until:Date().addingTimeInterval(0.03))
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+      return find(view)!
+    }
+    func enter(_ input: DraftTextView) -> Bool {
+      let coordinator = input.delegate as! DraftInput.Coordinator
+      return coordinator.textView(input,doCommandBy:#selector(NSResponder.insertNewline(_:)))
+    }
+    let input = editor()
+    precondition(input.isEditable && !input.isRichText && input.readablePasteboardTypes == [.string])
+    input.insertText("首行",replacementRange:NSRange(location:0,length:0))
+    input.insertNewlineIgnoringFieldEditor(nil)
+    let marked = NSRange(location:NSNotFound,length:0)
+    input.setMarkedText("zhong",selectedRange:NSRange(location:5,length:0),replacementRange:marked)
+    precondition(input.hasMarkedText() && !enter(input) && bots.drafts[first] == "首行\n")
+    input.insertText("中🌊",replacementRange:marked)
+    precondition(!input.hasMarkedText() && input.string == "首行\n中🌊" && bots.drafts[first] == input.string)
+    precondition(enter(input) && posted.allSatisfy { $0["method"] == "workbench.history" })
+    let range = NSRange(location:4,length:2)
+    input.setSelectedRange(range)
+    bots.openClip(model,"j2-1")
+    let other = editor()
+    precondition(other.string == "第二项草稿" && other.selectedRange() == NSRange(location:5,length:0))
+    other.setSelectedRange(NSRange(location:0,length:2))
+    bots.openClip(model,"j2-0")
+    let restored = editor()
+    precondition(restored.string == "首行\n中🌊" && restored.selectedRange() == range)
+    precondition(bots.composer.selections[second] == NSRange(location:0,length:2))
+    let request = posted.last!
+    precondition(request["method"] == "workbench.history" && request["jobId"] == "j2-0")
+    bots.composer.efforts[first] = "xhigh"
+    model.receive("botResult",["requestId":request["requestId"],"history":[bots.cachedJob("j2-0")!.raw]])
+    let before = posted.count
+    precondition(enter(editor()) && posted.count == before && bots.composer.efforts[first] == "xhigh")
+    bots.composer.efforts[first] = "low"
+    precondition(enter(editor()) && posted.count == before + 1)
+    precondition(posted.last?["method"] == "workbench.send" && posted.last?["thinking_level"] == "low")
+    precondition(posted.last?["prompt"] == "首行\n中🌊" && posted.last?["previous"] == "j2-0")
+    print("PASS AppKit IME, newline, per-draft UTF-16 selections, missing history and unavailable effort guards")
+  }
+
+  static func checkNativeLane() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    var data = studioFixture()
+    var tracks = data["bots"] as! [DeskObject]
+    tracks[0]["orderRevision"] = 9
+    data["bots"] = tracks
+    model.receive("botInbox",data)
+    let bot = bots.bots[0], groups = BotStudio.clipGroups(bots.lane("b0"))
+    precondition(groups.count == 3)
+    let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:720,height:60),
+      styleMask:[.borderless],backing:.buffered,defer:false)
+    host.window = window
+    defer { window.contentView = nil }
+    func menu(_ filtered: Bool, width: CGFloat) -> NSMenu {
+      let lane = TaskLane(model:model,bots:bots,bot:bot,groups:groups,selected:groups[0].id,
+        clipWidth:width,canReorder:!filtered,filtering:filtered,more:false,tint:.blue)
+      let view = NSHostingView(rootView:lane.frame(width:720,height:60))
+      window.contentView = view
+      window.layoutIfNeeded()
+      view.layoutSubtreeIfNeeded()
+      func buttons(_ parent: NSView) -> [NSButton] {
+        if let button = parent as? NSButton, button.accessibilityIdentifier().hasPrefix("task-") == true {
+          return [button]
+        }
+        return parent.subviews.flatMap { buttons($0) }
+      }
+      let clips = buttons(view).sorted { $0.frame.minX < $1.frame.minX }
+      precondition(clips.count == 3 && clips.allSatisfy { $0.frame.width == width })
+      precondition(clips.map { $0.accessibilityIdentifier() } == groups.map { "task-" + $0.id })
+      let event = NSEvent.mouseEvent(with:.rightMouseDown,location:.zero,modifierFlags:[],timestamp:0,
+        windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+      return clips[0].menu(for:event)!
+    }
+    precondition(menu(true,width:130).items.allSatisfy { !$0.isEnabled } && posted.isEmpty)
+    let regular = menu(false,width:195)
+    precondition(regular.items.map(\.isEnabled) == [false,true,true])
+    regular.performActionForItem(at:1)
+    precondition(posted.count == 1 && posted[0]["method"] == "workbench.move" && posted[0].count("revision") == 9)
+    precondition(posted[0]["jobId"] == groups[0].id && posted[0]["beforeId"] == groups[2].id)
+    print("PASS native equal widths, filtered lane menu guard and real move action with adjacent anchor")
   }
 
   static func checkStudio() {
@@ -5175,13 +5886,13 @@ import SwiftUI
     precondition(posted.isEmpty && !BotGate.allCases.contains { $0.rawValue.contains("L3") })
     bots.setTrack(model,bot,"paused")
     precondition(posted.last?["method"] == "bots.setStatus" && posted.last?["status"] == "paused")
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     bots.armTrack(model,bot,false,"cancel_queued")
     precondition(posted.last?["method"] == "bots.setAutoTrigger" && posted.last?["queued_job_policy"] == "cancel_queued")
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     bots.paint(model,bot,"waveform","noise")
     precondition(posted.last?["method"] == "bots.updateUiSynth" && posted.last?.raw["armed"] == nil)
-    model.receive("botResult",["requestId":bots.pending])
+    model.receive("botResult",["requestId":posted.last!["requestId"]])
     precondition(!bots.needsAttention("j1-0") && bots.tickets.isEmpty && bots.waiting.isEmpty)
     model.receive("botInbox",studioFixture())
     draw()
@@ -5190,11 +5901,15 @@ import SwiftUI
     model.closePanel()
     bots.openClip(model,"j2-0")
     precondition(model.panel == nil && bots.target == "j2-0" && posted.count == 4)
-    precondition(posted.last?["method"] == "jobs.get" && posted.last?["jobId"] == "j2-0")
+    precondition(posted.last?["method"] == "workbench.history" && posted.last?["jobId"] == "j2-0")
+    let picked = bots.jobs.first { $0.id == "j2-0" }!
+    model.receive("botResult", ["requestId":posted.last!["requestId"], "history":[picked.raw]])
+    precondition(bots.history.last?.id == picked.id && bots.detail == nil)
+    bots.readJob(model, picked)
+    precondition(posted.count == 5 && posted.last?["method"] == "jobs.get" && posted.last?["jobId"] == picked.id)
     let mergePreview: DeskObject = ["kind":"worktree.merge", "status":"confirmed_success",
       "attempt":2,"receipt":"local","preview":"+ 附加行"]
-    let picked = bots.jobs.first { $0.id == "j2-0" }!
-    model.receive("botResult", ["requestId":bots.pending, "detail":["job":picked.raw,"actions":[mergePreview]]])
+    model.receive("botResult", ["requestId":posted.last!["requestId"], "detail":["job":picked.raw,"actions":[mergePreview]]])
     precondition(bots.detail?.items("actions").first?["preview"] == "+ 附加行")
     let detail = NSHostingView(rootView: BotPanel(model:model,bots:bots,mode:"botJobs").frame(width:540))
     precondition(detail.fittingSize.height > 0)
@@ -5213,10 +5928,23 @@ import SwiftUI
     precondition(SineRules.shared.skills == Set(BuiltInSkill.allCases.map(\.id)))
     precondition(
       Set(SineRules.shared.archiveErrors.keys) == Set(ArchiveFailure.allCases.map(\.rawValue)))
+    checkDraftInput()
+    checkNativeLane()
     checkPrivateApproval()
     checkBotInbox()
     checkBotReader()
     checkRoutineRenewal()
+    checkStudioStartup()
+    checkStudioReads()
+    checkStudioConsent()
+    checkStudioLifecycle()
+    checkStudioProgress()
+    checkStudioContinuation()
+    checkStudioDrafts()
+    try checkStudioDraftStore()
+    checkStudioLayout()
+    checkStudioMoves()
+    checkStudioTrackBrowser()
     checkStudio()
     checkHarness()
     checkSwitchAndReconnect(host)
@@ -5552,6 +6280,7 @@ import SwiftUI
     print(
       "PASS composer selection, one send, stale approval refused, draft cleared on durable acknowledgement"
     )
+    checkStudioCommands()
     guard CommandLine.arguments.count == 2 else { return }
     let output = URL(fileURLWithPath: CommandLine.arguments[1])
     let window = NSWindow(

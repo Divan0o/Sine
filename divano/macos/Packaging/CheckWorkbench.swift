@@ -1,0 +1,778 @@
+import AppKit
+import SwiftUI
+import simd
+
+// In-process native UI benchmark. No desktop automation permissions, screen capture, service,
+// model calls, clipboard changes or production data. See check-workbench.zsh for the build.
+private func now() -> Double { CACurrentMediaTime() * 1000 }
+
+@MainActor
+private struct Element {
+  let node: NSObject
+  let window: NSWindow
+  // SwiftUI nodes implement the AppKit accessors without declaring NSAccessibilityProtocol.
+  func read(_ key: String) -> Any? {
+    node.responds(to: NSSelectorFromString(key)) ? node.value(forKey: key) : nil
+  }
+  var id: String { read("accessibilityIdentifier") as? String ?? "" }
+  var label: String { read("accessibilityLabel") as? String ?? "" }
+  var value: String { read("accessibilityValue") as? String ?? "" }
+  var enabled: Bool { read("isAccessibilityEnabled") as? Bool == true }
+  var selected: Bool { value == "已选中" || read("isAccessibilitySelected") as? Bool == true }
+  var rect: NSRect {
+    if let view = node as? NSView { return view.convert(view.bounds, to: nil) }
+    guard let frame = (read("accessibilityFrame") as? NSValue)?.rectValue else { return .zero }
+    return window.convertFromScreen(frame)
+  }
+  var center: NSPoint { NSPoint(x: rect.midX, y: rect.midY) }
+  // Asking SwiftUI for every child of an offscreen LazyVStack can instantiate
+  // invisible rows and fire their pagination handlers. Avoid the track list
+  // when verifying the conversation pane or the split handle.
+  func pane(_ predicate: (Element) -> Bool) -> Element? {
+    find(predicate, skippingTracks: true)
+  }
+  func find(_ predicate: (Element) -> Bool, skippingTracks: Bool = false, depth: Int = 0)
+    -> Element?
+  {
+    if skippingTracks && node is NSScrollView && rect.minX < 300 { return nil }
+    if predicate(self) { return self }
+    guard depth < 20, let children = read("accessibilityChildren") as? [NSObject] else {
+      return nil
+    }
+    for child in children {
+      if let hit = Element(node: child, window: window).find(
+        predicate, skippingTracks: skippingTracks, depth: depth + 1)
+      {
+        return hit
+      }
+    }
+    return nil
+  }
+  func event(_ type: NSEvent.EventType, at point: NSPoint) {
+    let event = NSEvent.mouseEvent(
+      with: type, location: point, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil,
+      eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+    // Queue and dequeue in this process so NSApp.currentEvent matches the
+    // mouse action. Direct NSWindow dispatch leaves the previous event there.
+    NSApp.postEvent(event, atStart: true)
+    let mask = NSEvent.EventTypeMask(rawValue: 1 << type.rawValue)
+    if let next = NSApp.nextEvent(
+      matching: mask, until: Date().addingTimeInterval(0.05),
+      inMode: .default, dequeue: true)
+    {
+      NSApp.sendEvent(next)
+    }
+  }
+  func click() {
+    let point = center
+    event(.leftMouseDown, at: point)
+    event(.leftMouseUp, at: point)
+  }
+}
+
+@main @MainActor
+private final class CheckWorkbench: NSObject {
+  let app = Workbench()
+  let window = WorkbenchWindow(
+    contentRect: NSRect(x: 0, y: 0, width: 1125, height: 740),
+    styleMask: [.titled, .miniaturizable, .resizable], backing: .buffered, defer: false)
+  lazy var model = SineSession(app, skillStore: nil, libraryFile: URL(fileURLWithPath: "/dev/null"))
+  var bots: BotSlice { model.botSlice }
+  let args = CommandLine.arguments
+  let jobs = Int(CommandLine.arguments.dropFirst().first ?? "") ?? 24
+  var count: Int { jobs == 5000 ? 20 : jobs == 500 ? 6 : 2 }
+  var records = [DeskObject]()
+  var tracks = [DeskObject]()
+  var root: Element { Element(node: window.contentView!, window: window) }
+  var trackPageReads = 0
+  var outstanding = 0
+  var slowPending = false
+  var finished = 0.0
+
+  func fixture() {
+    tracks = (0..<count).map { i -> DeskObject in
+      [
+        "id": "B\(i)", "name": "Track-\(i)", "status": "active", "model": "bench",
+        "provider": "codex",
+        "generation": 1, "ui_synth_json": ["waveform": "sine", "color": "#58D6AB"],
+      ]
+    }
+    if recent {
+      for i in tracks.indices { tracks[i]["orderRevision"] = 0 }
+    }
+    records = (0..<jobs).map { i -> DeskObject in
+      [
+        "id": "J\(i)", "shortId": "S-\(i)", "botId": "B\(i % count)", "provider": "codex",
+        "model": "bench",
+        "status": "completed", "message": "Prompt-\(i)", "prompt": "Prompt-\(i)",
+        "reply": "Summary-\(i)",
+        "previousId": "P\(i)", "updatedAt": jobs - i, "createdAt": jobs - i,
+      ]
+    }
+    model.post = { [unowned self] payload in
+      let request = SineItem(payload)
+      if request["method"] == "workbench.info" {
+        slowPending = true
+        let start = now()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [unowned self] in
+          bots.receive(
+            "botResult", SineItem(["requestId": request["requestId"], "info": DeskObject()]),
+            model: model)
+          slowPending = false
+          add("background", now() - start)
+        }
+        return true
+      }
+      if request["method"] == "workbench.track" {
+        guard let owner = Int(request["botId"].dropFirst()), owner >= 0, owner < count else {
+          return false
+        }
+        trackPageReads += 1
+        let ids = Array(stride(from: owner, to: jobs, by: count))
+        let offset =
+          (Int(request["afterId"].dropFirst()).flatMap { ids.firstIndex(of: $0) } ?? -1) + 1
+        let page = ids.dropFirst(offset).prefix(32)
+        let data: DeskObject = [
+          "jobs": page.map { records[$0] }, "revision": 0,
+          "afterId": offset + page.count < ids.count ? "J\(page.last!)" : "",
+        ]
+        DispatchQueue.main.async { [unowned self] in
+          model.receive("botResult", ["requestId": request["requestId"], "track": data])
+        }
+        return true
+      }
+      guard request["op"] == "bot", ["jobs.get", "workbench.history"].contains(request["method"]),
+        let i = Int(request["jobId"].dropFirst()), records.indices.contains(i)
+      else { return false }
+      let job = records[i]
+      let prev: DeskObject = [
+        "id": "P\(i)", "botId": "B\(i % count)", "status": "completed",
+        "message": "Earlier-\(i)", "reply": "History-\(i)", "shortId": "P-\(i)",
+      ]
+      outstanding += 1
+      DispatchQueue.main.asyncAfter(deadline: .now()) { [unowned self] in
+        let response = SineItem([
+          "requestId": request["requestId"], "detail": ["job": job], "history": [prev, job],
+        ])
+        bots.receive("botResult", response, model: model)
+        outstanding -= 1
+        finished = now()
+      }
+      return true
+    }
+    model.online = true
+    refresh()
+    bots.choose("B0")
+  }
+  // Default stress case passes every record into the native slice. --recent reproduces
+  // the recent-32 projection for these terminal jobs and serves older rows by track.
+  var recent: Bool { args.contains("--recent") }
+  func refresh() {
+    let projected = recent ? Array(records.prefix(32)) : records
+    bots.receive("botInbox", SineItem(["jobs": projected, "bots": tracks]), model: model)
+  }
+  func pump(until limit: Date) {
+    repeat {
+      autoreleasepool {
+        if let event = NSApp.nextEvent(
+          matching: .any, until: limit, inMode: .default, dequeue: true)
+        {
+          NSApp.sendEvent(event)
+        }
+        NSApp.updateWindows()
+      }
+    } while Date() < limit
+  }
+  func setup() {
+    app.window = window
+    window.title = "Sine UI benchmark"
+    window.isRestorable = false
+    window.isReleasedWhenClosed = false
+    window.tabbingMode = .disallowed
+    window.center()
+    fixture()
+    let host = NSHostingView(rootView: SineHome(model: model))
+    host.sizingOptions = []
+    window.contentView = host
+    window.makeKeyAndOrderFront(nil)
+    window.orderFrontRegardless()
+    pump(until: Date().addingTimeInterval(0.5))
+  }
+  var failures = 0
+  func idle() {
+    let duration = args.contains("--smoke") ? 1.0 : 60.0
+    func observe(_ name: String, _ condition: () -> Bool) {
+      pump(until: Date().addingTimeInterval(1))
+      ScopeView.frames = 0
+      let start = now()
+      var invalid = 0
+      repeat {
+        if !condition() { invalid += 1 }
+        pump(until: Date().addingTimeInterval(0.1))
+      } while now() - start < duration * 1000
+      if invalid != 0 || ScopeView.frames != 0 { failures += 1 }
+      print(
+        name, "ms", now() - start, "frames", ScopeView.frames, "invalid", invalid,
+        window.occlusionState.rawValue, window.isVisible, window.isMiniaturized, bots.active.count)
+      fflush(stdout)
+    }
+    func visible() -> Bool { window.occlusionState.contains(.visible) && window.isVisible }
+    observe("idle") { visible() && bots.active.isEmpty }
+    for i in 0..<count { records[i]["status"] = "running" }
+    refresh()
+    ScopeView.frames = 0
+    pump(until: Date().addingTimeInterval(1))
+    print("running.frames", ScopeView.frames)
+    if ScopeView.frames == 0 { failures += 1 }
+    window.miniaturize(nil)
+    observe("miniaturized") { window.isMiniaturized }
+    window.deminiaturize(nil)
+    pump(until: Date().addingTimeInterval(1))
+    let cover = NSWindow(
+      contentRect: window.frame.insetBy(dx: -20, dy: -20), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    cover.backgroundColor = .windowBackgroundColor
+    cover.isOpaque = true
+    cover.level = .floating
+    cover.hasShadow = false
+    cover.contentView = NSView(frame: cover.frame)
+    cover.contentView?.wantsLayer = true
+    cover.contentView?.layer?.backgroundColor = NSColor.gray.cgColor
+    cover.orderFrontRegardless()
+    observe("occluded") { !visible() && window.isVisible && !window.isMiniaturized }
+    cover.orderOut(nil)
+    // SwiftUI exposes the system value as read-only. Override only this test hosting tree.
+    let host = NSHostingView(
+      rootView: SineHome(model: model).environment(\._accessibilityReduceMotion, true))
+    host.sizingOptions = []
+    window.contentView = host
+    observe("reduceMotion") { visible() && bots.active.count == count }
+  }
+  // The display-link observation is an upper bound for a validated AppKit update, not
+  // a measurement of photons at the panel. Keep it separate from CPU and request timings.
+  var tick = 0
+  var lastTick = 0.0
+  var tickSpacing = 0.0
+  var lastBeat = 0.0
+  var maxGap = 0.0
+  var over100 = 0
+  var misses = 0
+  var samples = [String: [Double]]()
+  var n: Int { args.contains("--smoke") ? 4 : 100 }
+  var baseline: Bool { args.contains("--baseline") }
+  @objc func display(_ link: CADisplayLink) {
+    tick += 1
+    let stamp = link.timestamp * 1000
+    tickSpacing = stamp - lastTick
+    lastTick = stamp
+  }
+  @objc func heartbeat() {
+    let stamp = now()
+    let gap = stamp - lastBeat
+    if lastBeat > 0 {
+      maxGap = max(maxGap, gap)
+      if gap > 100 { over100 += 1 }
+    }
+    lastBeat = stamp
+  }
+  func add(_ name: String, _ ms: Double) { samples[name, default: []].append(ms) }
+  func report(_ scenario: String) {
+    heartbeat()
+    var result: DeskObject = [
+      "scenario": scenario, "jobs": jobs, "bots": count,
+      "inboxJobs": recent ? min(32, jobs) : jobs, "trackPageReads": trackPageReads,
+      "misses": misses, "mainGapMs": maxGap, "mainOver100": over100, "samples": samples,
+    ]
+    var summary = [String: DeskObject]()
+    for (key, times) in samples {
+      let sorted = times.sorted()
+      func p(_ percent: Int) -> Double { sorted[(percent * sorted.count + 99) / 100 - 1] }
+      summary[key] = ["n": sorted.count, "p50": p(50), "p95": p(95), "max": p(100)]
+    }
+    result["summary"] = summary
+    var exceeded = [String]()
+    func check(_ key: String, _ limit: Double) {
+      if let p95 = summary[key]?["p95"] as? Double, p95 > limit { exceeded.append(key) }
+    }
+    if ["task", "bot", "slow", "stream"].contains(scenario) {
+      check("highlightDisplay", 50)
+      check("historyDisplay", 100)
+    }
+    if scenario == "settings" {
+      check("gearMenuDisplay", 50)
+      check("settingsDisplay", 100)
+    }
+    if ["scroll", "zoom", "drag"].contains(scenario) {
+      check("displayInterval", 16.7)
+      if over100 > 0 { exceeded.append("mainOver100") }
+    }
+    result["exceeded"] = exceeded
+    if !exceeded.isEmpty && args.contains("--strict") { failures += 1 }
+    let bytes = try! JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+    print(String(decoding: bytes, as: UTF8.self))
+    fflush(stdout)
+    if misses != 0 { failures += 1 }
+    samples = [:]
+    misses = 0
+    maxGap = 0
+    over100 = 0
+    lastBeat = now()
+  }
+  @discardableResult
+  func wait(_ seconds: Double = 1, for valid: () -> Bool) -> Bool {
+    let deadline = now() + seconds * 1000
+    while !valid() {
+      if now() >= deadline { return false }
+      pump(until: Date().addingTimeInterval(0.001))
+    }
+    return true
+  }
+  func nextDisplay() -> Bool {
+    let start = tick
+    return wait(2.5) { tick != start && self.window.occlusionState.contains(.visible) }
+  }
+  func layout() {
+    let start = now()
+    window.contentView?.layoutSubtreeIfNeeded()
+    window.displayIfNeeded()
+    CATransaction.flush()
+    add("layoutFlush", now() - start)
+  }
+  func task(_ index: Int) -> Element? {
+    // AppKit can expose an NSButtonCell as the AX child while the identifier
+    // lives on its owning NSButton. Locate that native view first.
+    func button(in view: NSView) -> Element? {
+      if let native = view as? NSButton, native.accessibilityIdentifier() == "task-J\(index)" {
+        return Element(node: native, window: window)
+      }
+      for child in view.subviews {
+        if let match = button(in: child) { return match }
+      }
+      return nil
+    }
+    if !baseline, let host = window.contentView, let result = button(in: host) { return result }
+    return root.find {
+      baseline ? $0.label.hasSuffix(", Prompt-\(index)") : $0.id == "task-J\(index)"
+    }
+  }
+  func track(_ index: Int) -> Element? {
+    root.find { baseline ? $0.value == "Track-\(index)" : $0.id == "bot-B\(index)" }
+  }
+  func selection(_ scenario: String, bot: Bool = false) {
+    let slow = scenario == "slow"
+    let stream = scenario == "stream"
+    if stream {
+      records[1]["status"] = "running"
+      records[1]["reply"] = ""
+      refresh()
+    }
+    var inputCount = 0
+    for step in 0..<(scenario == "firstTask" ? 1 : n) {
+      if slow && !slowPending {
+        bots.send(model, "workbench.info", ["botId": "B0"])
+        if !slowPending {
+          misses += 1
+          break
+        }
+      }
+      let index = bot ? (bots.selectedBot == "B0" ? 1 : 0) : (bots.target == "J0" ? count : 0)
+      guard let button = bot ? track(index) : task(index) else {
+        misses += 1
+        break
+      }
+      let target = bot ? "B\(index)" : "J\(index)"
+      func correct() -> Bool {
+        bot ? bots.selectedBot == target : bots.target == target && bots.selectedBot == "B0"
+      }
+      finished = 0
+      let start = now()
+      button.click()
+      if stream && step % 12 == 0 && inputCount < 8 {
+        inputCount += 1
+        records[1]["partial"] = "Progress-\(inputCount)"
+        refresh()
+      }
+      if !correct() { _ = wait(slow ? 0.04 : 0.7, for: correct) }
+      if !correct() {
+        misses += 1
+        continue
+      }
+      add("eventSelection", now() - start)
+      layout()
+      guard nextDisplay(), correct() else {
+        misses += 1
+        continue
+      }
+      let shown = now() - start
+      let marker =
+        baseline
+        ? root.pane { $0.label == (bot ? "Track-\(index)" : "S-\(index)") } != nil
+        : (bot ? track(index) : task(index))?.selected == true
+      if marker { add(baseline ? "headerDisplay" : "highlightDisplay", shown) } else { misses += 1 }
+      if !bot && !slow {
+        let summary = root.pane { $0.value == "Summary-\(index)" }
+        if summary != nil { add("summaryDisplay", shown) } else { misses += 1 }
+        if root.pane({ $0.value.hasPrefix("History-") && $0.value != "History-\(index)" }) != nil {
+          misses += 1
+        }
+        var history = shown
+        if root.pane({ $0.value == "History-\(index)" }) == nil {
+          _ = wait { outstanding == 0 }
+          guard nextDisplay() else {
+            misses += 1
+            continue
+          }
+          history = now() - start
+        }
+        if root.pane({ $0.value == "History-\(index)" }) != nil {
+          add("historyDisplay", history)
+        } else {
+          misses += 1
+        }
+        if wait(for: { outstanding == 0 }), finished > start {
+          add("requestsEnd", finished - start)
+        } else if outstanding != 0 {
+          misses += 1
+        }
+      }
+      if !correct() { misses += 1 }
+    }
+    if slow { if !wait(3, for: { !slowPending }) { misses += 1 } }
+    if stream {
+      add("progressInputs", Double(inputCount))
+      records[1]["status"] = "completed"
+      records[1]["reply"] = "Summary-1"
+      refresh()
+    }
+    report(scenario)
+  }
+  // Eight independent progress events through the real native receiver. The old bridge
+  // delivered full inbox projections. The new bridge sends a per-attempt preview.
+  // Service queries, durable writes and approval round trips require the service tests.
+  func preview() {
+    let original = records[1]
+    records[1]["status"] = "running"
+    records[1]["reply"] = ""
+    records[1]["previousId"] = ""
+    records[1]["attempt"] = 1
+    refresh()
+    guard nextDisplay(), let button = task(1) else {
+      misses += 1
+      report("preview")
+      return
+    }
+    button.click()
+    guard wait(for: { bots.target == "J1" }), nextDisplay() else {
+      misses += 1
+      report("preview")
+      return
+    }
+    var updates = 0
+    var inboxes = 0
+    for i in 1...8 {
+      let text = "Progress-\(i)"
+      let start = now()
+      if baseline {
+        records[1]["partial"] = text
+        refresh()
+        inboxes += 1
+      } else {
+        bots.receive(
+          "botPreview", SineItem(["jobId": "J1", "attempt": 1, "partial": text]), model: model)
+      }
+      var seen = false
+      repeat {
+        guard nextDisplay() else { break }
+        seen = root.pane({ $0.value == text }) != nil
+      } while !seen && now() - start < 500
+      if seen {
+        updates += 1
+        add("previewDisplay", now() - start)
+      } else {
+        misses += 1
+      }
+      let rest = 0.125 - (now() - start) / 1000
+      if rest > 0 { pump(until: Date().addingTimeInterval(rest)) }
+    }
+    records[1] = original
+    let start = now()
+    refresh()
+    if nextDisplay(), root.pane({ $0.value == "Summary-1" }) != nil,
+      root.pane({ $0.value.hasPrefix("Progress-") }) == nil
+    {
+      add("terminalDisplay", now() - start)
+    } else {
+      misses += 1
+    }
+    add("previewPageUpdates", Double(updates))
+    add("injectedInboxSnapshots", Double(inboxes))
+    report("preview")
+  }
+  func menuOption() -> Element? {
+    // A native popover can own a separate AppKit window.
+    for popup in NSApp.windows where popup.isVisible && popup !== window {
+      if let view = popup.contentView,
+        let option = Element(node: view, window: popup).find({ $0.id == "settings" && $0.enabled })
+      {
+        return option
+      }
+    }
+    return root.find({ $0.id == "settings" && $0.enabled })
+  }
+  func panel() {
+    for _ in 0..<n {
+      let ok = autoreleasepool { settingsTrial() }
+      if !ok {
+        misses += 1
+        break
+      }
+    }
+    report("settings")
+  }
+  func settingsTrial() -> Bool {
+    guard let gear = root.find({ baseline ? $0.label == "设置" : $0.id == "gear" }) else {
+      return false
+    }
+    var start = now()
+    gear.click()
+    if !baseline {
+      var option: Element?
+      repeat {
+        guard nextDisplay() else { break }
+        option = menuOption()
+      } while option == nil && now() - start < 1000
+      guard let option else {
+        return false
+      }
+      add("gearMenuDisplay", now() - start)
+      start = now()
+      option.click()
+    }
+    var back: Element?
+    repeat {
+      guard nextDisplay() else { break }
+      let view: Element
+      if baseline {
+        guard let sheet = window.attachedSheet, let content = sheet.contentView else { continue }
+        view = Element(node: content, window: sheet)
+      } else {
+        view = root
+      }
+      guard view.find({ $0.label.contains("模型连接") && $0.enabled }) != nil else { continue }
+      back = view.find { (baseline ? $0.label == "关闭" : $0.id == "back") && $0.enabled }
+    } while back == nil && now() - start < 2500
+    guard let back else { return false }
+    add(baseline ? "gearSheetDisplay" : "settingsDisplay", now() - start)
+    back.click()
+    guard wait(2.5, for: { window.attachedSheet == nil && model.panel == nil }),
+      nextDisplay()
+    else { return false }
+    return true
+  }
+  func scroll(_ view: NSView) -> NSScrollView? {
+    if let scroll = view as? NSScrollView, let doc = scroll.documentView,
+      doc.frame.width > scroll.contentSize.width + 100, scroll.contentSize.height < 100
+    {
+      return scroll
+    }
+    for child in view.subviews { if let found = scroll(child) { return found } }
+    return nil
+  }
+  func gesture(_ name: String) {
+    for step in 0..<n {
+      let even = step.isMultiple(of: 2)
+      var action: () -> Void
+      var changed: () -> Bool
+      if name == "scroll" {
+        guard let view = scroll(window.contentView!),
+          let cg = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel, wheelCount: 2, wheel1: 0, wheel2: even ? -48 : 48, wheel3: 0),
+          let event = NSEvent(cgEvent: cg)
+        else {
+          misses += 1
+          break
+        }
+        let x = view.contentView.bounds.minX
+        action = { view.scrollWheel(with: event) }
+        changed = { abs(view.contentView.bounds.minX - x) > 1 }
+      } else if name == "zoom" {
+        guard let zoom = root.find({ $0.id == (even ? "zoom-in" : "zoom-out") }),
+          let width = task(0)?.rect.width
+        else {
+          misses += 1
+          break
+        }
+        action = { zoom.click() }
+        changed = { self.task(0).map { abs($0.rect.width - width) > 5 } ?? false }
+      } else {
+        guard let splitter = root.pane({ $0.id == "splitter" }) else {
+          misses += 1
+          break
+        }
+        let from = splitter.center
+        let to = NSPoint(x: from.x + (even ? -20 : 20), y: from.y)
+        action = {
+          splitter.event(.leftMouseDown, at: from)
+          splitter.event(.leftMouseDragged, at: to)
+          splitter.event(.leftMouseUp, at: to)
+        }
+        changed = {
+          self.root.pane({ $0.id == "splitter" }).map { abs($0.center.x - from.x) > 5 } ?? false
+        }
+      }
+      let start = now()
+      action()
+      layout()
+      add("eventFlush", now() - start)
+      guard nextDisplay() else {
+        misses += 1
+        break
+      }
+      add("displayInterval", tickSpacing)
+      if !changed() { misses += 1 }
+    }
+    report(name)
+  }
+  // A lazy accessibility element may report the new selection even if the visible
+  // row was not invalidated. Probe the actual Sine hosting view separately, so
+  // bitmap readback never enters the interaction timings. No desktop pixels.
+  func paint() {
+    guard let host = window.contentView, let first = task(0), let second = task(count)
+    else {
+      misses += 1
+      report("paint")
+      return
+    }
+    let boxes = [first, second].map { host.convert($0.rect, from: nil) }
+    func colors() -> [SIMD3<Double>] {
+      guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return [] }
+      host.cacheDisplay(in: host.bounds, to: bitmap)
+      return boxes.compactMap { box in
+        // Below the badge and well to the right of the short synthetic prompt.
+        let x = box.maxX - 18
+        let y = host.isFlipped ? box.maxY - 11 : host.bounds.maxY - box.minY - 11
+        guard x > 0, x < host.bounds.width, y > 0, y < host.bounds.height,
+          let color = bitmap.colorAt(
+            x: Int(x * CGFloat(bitmap.pixelsWide) / host.bounds.width),
+            y: Int(y * CGFloat(bitmap.pixelsHigh) / host.bounds.height))?.usingColorSpace(.sRGB)
+        else { return nil }
+        return SIMD3(
+          Double(color.redComponent), Double(color.greenComponent), Double(color.blueComponent))
+      }
+    }
+    var difference = [SIMD3<Double>]()
+    for (index, button) in [(0, first), (count, second)] {
+      button.click()
+      pump(until: Date().addingTimeInterval(0.3))
+      let pixels = colors()
+      guard bots.target == "J\(index)", pixels.count == 2 else {
+        misses += 1
+        break
+      }
+      let delta = pixels[0] - pixels[1]
+      difference.append(delta)
+      if simd_length(delta) < 0.025 { misses += 1 }
+    }
+    if difference.count == 2, simd_dot(difference[0], difference[1]) >= 0 { misses += 1 }
+    add("paintObservations", Double(difference.count))
+    report("paint")
+  }
+  func benchmark() {
+    // Window-linked timestamps report display cadence, not GPU work duration.
+    // A heartbeat gap measures main-run-loop unavailability, including modal tracking.
+
+    let link = window.displayLink(target: self, selector: #selector(display(_:)))
+    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+    link.add(to: .main, forMode: .common)
+    let timer = Timer(
+      timeInterval: 0.002, target: self, selector: #selector(heartbeat), userInfo: nil,
+      repeats: true)
+    RunLoop.main.add(timer, forMode: .common)
+    defer {
+      link.invalidate()
+      timer.invalidate()
+    }
+    guard nextDisplay(), nextDisplay() else {
+      misses += 1
+      report("noDisplay")
+      return
+    }
+    add("displayInterval", tickSpacing)
+    add("screenMaxHz", Double(window.screen?.maximumFramesPerSecond ?? 0))
+    if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
+    report("display")
+    var ran = false
+    for scenario in [
+      "firstTask", "task", "bot", "slow", "stream", "settings", "scroll", "zoom", "drag", "preview",
+      "paint",
+    ] {
+      if baseline && ["zoom", "drag", "paint"].contains(scenario) { continue }
+      if args.contains("--only") && !args.contains(scenario) { continue }
+      ran = true
+      switch scenario {
+      case "paint": paint()
+      case "preview": preview()
+      case "settings": panel()
+      case "scroll", "zoom", "drag": gesture(scenario)
+      default: selection(scenario, bot: scenario == "bot")
+      }
+    }
+    if !ran { failures += 1 }
+  }
+  // The ordinary run reports the first click separately from warmed selections.
+  // --cold repeats that first click in a fresh process, with independent SwiftUI state.
+  func cold() throws {
+    for _ in 0..<n {
+      let child = Process()
+      let output = Pipe()
+      child.executableURL = URL(fileURLWithPath: args[0])
+      child.arguments =
+        [String(jobs), "--only", "firstTask"]
+        + (baseline ? ["--baseline"] : []) + (recent ? ["--recent"] : [])
+      child.standardOutput = output
+      try child.run()
+      let bytes = output.fileHandleForReading.readDataToEndOfFile()
+      child.waitUntilExit()
+      guard child.terminationStatus == 0, let row = bytes.split(separator: 10).last,
+        let sample = try JSONSerialization.jsonObject(with: Data(row)) as? DeskObject,
+        sample["scenario"] as? String == "firstTask",
+        let values = sample["samples"] as? [String: [Double]],
+        values["eventSelection"]?.count == 1,
+        let gap = sample["mainGapMs"] as? Double, let stalls = sample["mainOver100"] as? Int
+      else {
+        misses += 1
+        break
+      }
+      maxGap = max(maxGap, gap)
+      over100 += stalls
+      for (key, times) in values { samples[key, default: []] += times }
+    }
+    report("coldProcessFirstTask")
+  }
+  static func main() throws {
+    guard let raw = CommandLine.arguments.dropFirst().first, ["24", "500", "5000"].contains(raw),
+      !CommandLine.arguments.contains("--idle") || raw == "500"
+    else { exit(64) }
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    application.finishLaunching()
+    // Enable the local SwiftUI accessors in this test process only. No global AX requests.
+    application.accessibilitySetValue(
+      true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+    let bench = CheckWorkbench()
+    if bench.args.contains("--cold") {
+      try bench.cold()
+      exit(bench.failures == 0 ? 0 : 1)
+    }
+    bench.setup()
+    if bench.args.contains("--idle") {
+      bench.idle()
+      exit(bench.failures == 0 ? 0 : 1)
+    }
+    bench.benchmark()
+    exit(bench.failures == 0 ? 0 : 1)
+  }
+}
