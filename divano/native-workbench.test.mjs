@@ -1,4 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
+import * as NodeHttp from "node:http";
+import { live } from "./start.mjs";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
@@ -314,5 +316,27 @@ NodeTest.test(
     NodeAssert.equal(e.s.vault(botFor(e.s, id)), dir);
     NodeAssert.equal(botFor(e.s, id).auth_generation, 1);
     NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "loopback liveness verifies the ECG asset, rejects unrelated icons and redirects",
+  async (t) => {
+    let kind = "brand";
+    const server = NodeHttp.createServer((req, res) => {
+      if (req.url === "/desk.svg" && kind === "redirect")
+        res.writeHead(302, { Location: "/other" }).end();
+      else if (kind === "foreign") res.end('<svg fill="#006047"/>');
+      else res.end(NodeFS.readFileSync(new URL("../apps/web/public/desk.svg", import.meta.url)));
+    });
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    t.after(() => server.close());
+    const { port } = server.address();
+    NodeAssert.equal(await live(port), true);
+    NodeAssert.equal(await live(port, AbortSignal.abort()), false);
+    kind = "foreign";
+    NodeAssert.equal(await live(port), false);
+    kind = "redirect";
+    NodeAssert.equal(await live(port), false);
   },
 );

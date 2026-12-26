@@ -79,6 +79,19 @@ async function publicFile(port, path, limit, signal) {
   return Buffer.concat(chunks);
 }
 
+// A liveness marker is never a substitute for probeRuntime's full identity check.
+export async function desktopIconMatches(root, port, signal) {
+  try {
+    const bytes = await publicFile(port, "/desk.svg", 1024 * 1024, signal);
+    const expected = isBundledRoot(root)
+      ? identityFor(root).assets["desk.svg"]
+      : digest(NodeFS.readFileSync(NodePath.join(root, "apps/web/public/desk.svg")));
+    return digest(bytes) === expected;
+  } catch {
+    return false;
+  }
+}
+
 export async function probeRuntime(port, expected, deep = false, signal) {
   if (signal?.aborted) return "unavailable";
   try {

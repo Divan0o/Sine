@@ -7,7 +7,12 @@ import * as NodeUtil from "node:util";
 import * as NodeTimersPromises from "node:timers/promises";
 import { guardNetwork, guardSettings } from "./macos/native/networkPolicy.mjs";
 import { safeIssue } from "./macos/native/store.mjs";
-import { isBundledRoot, serverEntryFor, identityFor } from "./macos/runtime.mjs";
+import {
+  isBundledRoot,
+  serverEntryFor,
+  identityFor,
+  desktopIconMatches,
+} from "./macos/runtime.mjs";
 
 const { execFile, spawn } = NodeChildProcess;
 const { fileURLToPath } = NodeURL;
@@ -162,10 +167,7 @@ export async function live(port, signal) {
   if (signal?.aborted) return false;
   const timeout = AbortSignal.timeout(1500);
   const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
-  const res = await fetch(origin(port) + "/desk.svg", { signal: combined }).catch(() => undefined);
-  if (!res?.ok) return false;
-  const text = await res.text().catch(() => "");
-  return /#(?:bbf576|006047)/iu.test(text);
+  return desktopIconMatches(root, port, combined);
 }
 export async function session(home, port, signal) {
   if (signal?.aborted) throw abortError(signal);
