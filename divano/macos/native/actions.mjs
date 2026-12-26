@@ -430,6 +430,38 @@ async function quota(c, a) {
 }
 export async function handle(c, a) {
   need(c.loaded && !c.closed);
+  if (c.workbenchOnly) {
+    // Explicit surface for signed desktop clients. No legacy contact, team,
+    // dispatch, context mutation or automatic archive/recovery commands.
+    switch (a.op) {
+      case "hello":
+        c.waitingForHello = false;
+        c.lastSent = "";
+        openBots(c);
+        c.publish();
+        return;
+      case "history.list":
+        return c.historyIndex(a);
+      case "history.open":
+        return c.historyRecord(a);
+      case "network":
+        c.online = a.online === true;
+        return;
+      case "wake":
+      case "refresh":
+        c.lastSent = "";
+        return c.refreshConfig();
+      case "snapshot":
+        c.lastSent = "";
+        c.publish();
+        return;
+      default:
+        need(
+          ["bot", "models", "login", "quota", "refreshQuota", "revoke"].includes(a.op),
+          "旧会话仅供查阅，请从工作台新建任务。",
+        );
+    }
+  }
   switch (a.op) {
     case "bot":
       return handleBot(c, a);

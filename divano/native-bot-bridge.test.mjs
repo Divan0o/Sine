@@ -385,3 +385,77 @@ NodeTest.test("blocked proposal notes use only the desktop allowlist", async () 
   NodeAssert.ok(!JSON.stringify(projected).includes("untrusted"));
   for (const close of c.extra) await close();
 });
+
+NodeTest.test(
+  "slow history is bounded and coalesced without stalling a decision or consuming progress cursors",
+  async () => {
+    const gate = Promise.withResolvers(),
+      events = [],
+      calls = [],
+      subscriptions = new Map();
+    const token = NodeCrypto.randomUUID(),
+      ticketId = NodeCrypto.randomUUID(),
+      jobId = NodeCrypto.randomUUID();
+    const epoch = NodeCrypto.randomUUID();
+    let pending = true;
+    const c = {
+      extra: new Set(),
+      emit: (event, data) => events.push({ event, data }),
+      rpc: {
+        supportsBots: true,
+        supportsPreviews: true,
+        subscribe(name, _input, notify) {
+          subscriptions.set(name, notify);
+          return () => subscriptions.delete(name);
+        },
+        async request(method, fields) {
+          calls.push(method);
+          if (method === "jobs.getTrackSnapshot")
+            return {
+              daemon_epoch: epoch,
+              cursor_seq: pending ? 1 : 2,
+              data: {
+                jobs: [],
+                tickets: pending ? [{ id: ticketId, jobId, token, thinking_level: "high" }] : [],
+              },
+            };
+          if (method === "workbench.history") {
+            await gate.promise;
+            return [{ id: fields.jobId, reply: "完成", thinking_level: "high", token }];
+          }
+          if (method === "approvals.decide") {
+            pending = false;
+            return { ok: true, id: jobId };
+          }
+          throw new Error("unexpected request");
+        },
+      },
+    };
+    await openBots(c);
+    const invoke = (method, fields) =>
+      handleBot(c, { method, requestId: NodeCrypto.randomUUID(), ...fields });
+    const [ticket] = events[0].data.tickets;
+    NodeAssert.equal(ticket.thinking_level, "high");
+    const reads = [jobId, jobId, NodeCrypto.randomUUID(), NodeCrypto.randomUUID()].map((id) =>
+      invoke("workbench.history", { jobId: id }),
+    );
+    NodeAssert.equal(calls.filter((m) => m === "workbench.history").length, 2);
+    for (let i = 0; i < 8; i++)
+      subscriptions.get("workbench.previews")({ jobId, attempt: 1, partial: String(i), token });
+    NodeAssert.equal(events.filter((e) => e.event === "botPreview").length, 8);
+    NodeAssert.equal(calls.filter((m) => m === "jobs.getTrackSnapshot").length, 1);
+    await invoke("approvals.decide", { ticketId, ref: ticket.ref, decision: "approve" });
+    NodeAssert.equal(pending, false);
+    NodeAssert.equal(events.filter((e) => e.event === "botInbox").at(-1).data.tickets.length, 0);
+    gate.resolve();
+    await Promise.all(reads);
+    NodeAssert.equal(calls.filter((m) => m === "workbench.history").length, 3);
+    NodeAssert.equal(
+      events.filter((e) => e.data.history?.[0]?.thinking_level === "high").length,
+      4,
+    );
+    NodeAssert.ok(!JSON.stringify(events).includes(token));
+    for (const close of c.extra) close();
+    NodeAssert.equal(subscriptions.size, 0);
+  },
+);

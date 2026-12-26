@@ -185,10 +185,7 @@ final class DeskService {
       "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "AGY_UNIFIED_LOGIN",
     ]
     var clean = env.filter { allowed.contains($0.key) }
-    // Keep the GUI host's executable search path fixed. Only the verified Gemini
-    // resolver may inspect a caller's PATH. No shell or login profile is loaded.
-    clean["SINE_GEMINI_PATH"] = env["PATH"]
-    clean["GEMINI_API_KEY"] = env["GEMINI_API_KEY"]
+    // Keep the GUI host's executable search path fixed. Do not load a login shell.
     clean["PATH"] =
       node.deletingLastPathComponent().path
       + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

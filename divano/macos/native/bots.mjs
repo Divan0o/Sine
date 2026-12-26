@@ -1,3 +1,4 @@
+import { BotReads } from "./botReads.mjs";
 import {
   trialVariants as variants,
   modelPhases as phases,
@@ -50,6 +51,7 @@ function existingRoom(c, job) {
 const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
 const jobKeys = [
+  "thinking_level",
   "shortId",
   "provider",
   "previousId",
@@ -83,6 +85,7 @@ const jobKeys = [
   "receipt",
 ];
 const ticketKeys = [
+  "thinking_level",
   "provider",
   "id",
   "jobId",
@@ -302,7 +305,23 @@ export async function checkRunlog(c, rooms) {
     c.loggedThreads = new Set([...inbox.linked, ...inbox.recent]);
   }, false);
 }
+const historical = new Set([
+  "workbench.info",
+  "workbench.history",
+  "workbench.track",
+  "workbench.search",
+  "jobs.get",
+  "jobs.list",
+  "skills.extractFromJob",
+  "harness.listTrials",
+  "harness.getTrial",
+]);
 class Inbox {
+  reads = new BotReads(localError(messages.unavailable));
+  invalidateReads() {
+    this.reads.close();
+    this.reads = new BotReads(localError(messages.unavailable));
+  }
   tickets = new Map();
   linked = new Set();
   recent = [];
@@ -352,7 +371,10 @@ class Inbox {
     });
     const cursor = { daemon_epoch: result.daemon_epoch, after_seq: result.cursor_seq };
     const subscribe = !this.stop || replace;
-    if (replace) this.linked.clear();
+    if (replace) {
+      this.linked.clear();
+      if (this.cursor) this.invalidateReads();
+    }
     this.cursor = cursor;
     this.recent = snapshot.loggedThreads ?? [];
     this.c.loggedThreads = new Set([...this.linked, ...this.recent]);
@@ -378,6 +400,25 @@ class Inbox {
       this.stop?.();
       const source = {};
       this.source = source;
+      this.stopPreview?.();
+      if (this.c.rpc.supportsPreviews) {
+        this.stopPreview = this.c.rpc.subscribe(
+          "workbench.previews",
+          {},
+          (frame) => {
+            if (
+              source !== this.source ||
+              this.c.closed ||
+              !isUUID(frame?.jobId) ||
+              !Number.isSafeInteger(frame.attempt) ||
+              typeof frame.partial !== "string"
+            )
+              return;
+            this.c.emit("botPreview", pick(frame, ["jobId", "attempt", "partial"]));
+          },
+          () => {},
+        );
+      }
       this.stop = this.c.rpc.subscribe(
         "jobs.subscribeDelta",
         cursor,
@@ -413,6 +454,8 @@ class Inbox {
     return this.snapshot(seq < batch.cursor_seq);
   }
   lost(error) {
+    this.invalidateReads();
+    this.stopPreview?.();
     this.stop?.();
     this.stop = undefined;
     this.source = undefined;
@@ -426,7 +469,35 @@ class Inbox {
     let payload;
     switch (a.method) {
       case "workbench.create":
-        payload = { initial: a.initial };
+        payload = pick(a, ["key", "name", "provider", "model", "waveform", "color"]);
+        break;
+      case "workbench.rename":
+        payload = pick(a, ["botId", "name"]);
+        break;
+      case "workbench.reconnect":
+        payload = pick(a, ["botId", "generation"]);
+        break;
+      case "workbench.track": {
+        const page = await this.c.rpc.request(
+          a.method,
+          pick(a, ["botId", "afterId", "anchorId", "revision", "limit"]),
+        );
+        need(Array.isArray(page?.jobs) && Number.isSafeInteger(page.revision), messages[0]);
+        return {
+          track: {
+            jobs: page.jobs.map(displayJob),
+            revision: page.revision,
+            afterId: page.afterId,
+          },
+        };
+      }
+      case "workbench.search": {
+        const rows = await this.c.rpc.request(a.method, { query: a.query });
+        need(Array.isArray(rows), messages[0]);
+        return { matches: rows.map((row) => pick(row, ["botId", "id", "shortId", "name"])) };
+      }
+      case "workbench.move":
+        payload = pick(a, ["botId", "jobId", "beforeId", "revision"]);
         break;
       case "workbench.link":
         payload = pick(a, ["upstream", "downstream", "remove"]);
@@ -435,22 +506,30 @@ class Inbox {
         payload = { ids: a.ids };
         break;
       case "workbench.send":
-        payload = pick(a, ["botId", "prompt", "key", "previous", "generation"]);
+        payload = pick(a, [
+          "botId",
+          "prompt",
+          "key",
+          "previous",
+          "generation",
+          "thinking_level",
+          "bodyOnly",
+        ]);
         break;
       case "workbench.preferences":
-        payload = pick(a, ["root", "binary", "auth"]);
+        payload = pick(a, ["root"]);
         break;
       case "workbench.info": {
         const info = await this.c.rpc.request(a.method, { botId: a.botId });
         need(info, messages.unavailable);
-        return { info: pick(info, ["root", "binary", "auth", "folder", "ready", "version"]) };
+        return { info: pick(info, ["root", "folder"]) };
       }
       case "workbench.history": {
-        const rows = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        const rows = await this.c.rpc.request(a.method, pick(a, ["jobId", "beforeId"]));
         need(Array.isArray(rows), messages[0]);
         return {
           history: rows.map((row) =>
-            pick(row, ["id", "shortId", "message", "reply", "model", "provider"]),
+            pick(row, ["id", "shortId", "message", "reply", "model", "provider", "thinking_level"]),
           ),
         };
       }
@@ -582,6 +661,7 @@ class Inbox {
         need(a.beforeId === undefined || isUUID(a.beforeId), messages[0]);
         const page = await this.c.rpc.request(a.method, {
           beforeId: a.beforeId,
+          ...(a.botId ? { botId: a.botId } : {}),
           blocked: a.blocked === true,
           limit: 32,
         });
@@ -636,7 +716,11 @@ export function openBots(c) {
   if (!c.rpc.supportsBots || connections.has(c)) return;
   const inbox = new Inbox(c);
   connections.set(c, inbox);
-  c.extra.add(() => inbox.stop?.());
+  c.extra.add(() => {
+    inbox.stop?.();
+    inbox.stopPreview?.();
+    inbox.reads.close();
+  });
   return inbox.queue(() => inbox.snapshot(true));
 }
 const remoteMethods = new Set([
@@ -728,31 +812,31 @@ export async function handleBot(c, a) {
   let id, issue;
   try {
     need(inbox && !c.waitingForHello, messages.unavailable);
-    id = await inbox.queue(() => inbox.act(a), false);
+    if (historical.has(a.method)) {
+      const key = JSON.stringify(
+        a,
+        Object.keys(a)
+          .filter((k) => k !== "requestId")
+          .sort(),
+      );
+      id = await inbox.reads.run(key, () => inbox.act(a));
+    } else id = await inbox.queue(() => inbox.act(a), false);
   } catch (error) {
     issue = safeIssue(error);
   }
-  // Historical reads do not mutate or refresh the live approval projection.
-  if (
-    ![
-      "workbench.info",
-      "workbench.history",
-      "jobs.get",
-      "jobs.list",
-      "skills.extractFromJob",
-      "harness.listTrials",
-      "harness.getTrial",
-    ].includes(a.method)
-  ) {
+  if (!historical.has(a.method)) {
     try {
       await inbox?.queue(() => inbox.snapshot());
     } catch (error) {
       issue ??= safeIssue(error);
     }
   }
+  if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.info ||
+    ...(id?.track ||
+    id?.matches ||
+    id?.info ||
     id?.history ||
     id?.draft ||
     id?.detail ||

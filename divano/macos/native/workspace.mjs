@@ -305,6 +305,7 @@ export class Workspace {
   constructor({ home, rpc, emit, summary, lost, read }) {
     this.home = home;
     this.rpc = rpc;
+    this.workbenchOnly = rpc.supportsBots === true;
     this.summary = summary;
     this.read = read;
     this.emit = (event, data) => {
@@ -321,9 +322,24 @@ export class Workspace {
     this.cfg = await this.rpc.request("server.getConfig");
     const env = this.cfg.environment.environmentId;
     need(env, "无法确认本机环境。");
-    this.scratch = (await this.rpc.request("projects.ensureScratch")).projectId;
+    if (!this.workbenchOnly)
+      this.scratch = (await this.rpc.request("projects.ensureScratch")).projectId;
     need(!this.closed);
     this.store = new DesktopStore(this.home, env, this.read);
+    if (this.workbenchOnly) {
+      // The old room store is an archive. Do not recover, watch or replay its operations.
+      this.extra.add(
+        this.rpc.subscribe(
+          "subscribeServerConfig",
+          { omitKeybindings: true, workspaceSnapshotsOnDemand: true },
+          () => this.later("settings", 230, () => this.refreshConfig()),
+          this.fail,
+        ),
+      );
+      this.loaded = true;
+      this.publish();
+      return this;
+    }
     this.restoreInterrupted();
     this.selected = this.store.get("selected", "");
     if (!this.store.room(this.selected)) this.selected = "";
@@ -843,6 +859,28 @@ export class Workspace {
   }
   publish() {
     if (!this.loaded || this.waitingForHello || this.closed) return;
+    if (this.workbenchOnly) {
+      const state = {
+        ready: true,
+        id: "",
+        draft: "",
+        rows: [],
+        rooms: [],
+        contacts: [],
+        people: [],
+        teams: [],
+        models: catalog(this.cfg, []).filter((m) => peers.includes(m.member)),
+        projects: [],
+        quotas: quotas(this.cfg, this.summary),
+        grants: this.store.list("grant:"),
+      };
+      const key = digest(JSON.stringify(state));
+      if (key !== this.lastSent) {
+        this.emit("state", state);
+        this.lastSent = key;
+      }
+      return;
+    }
     const useCache = !this.archivePreview;
     if (!useCache) this._publishCache = null;
     try {
@@ -1243,6 +1281,72 @@ export class Workspace {
       this._publishCache = null;
       throw error;
     }
+  }
+  historyIndex(a) {
+    const query = String(a.query ?? "")
+      .trim()
+      .slice(0, 128)
+      .toLocaleLowerCase();
+    const offset = a.offset ?? 0;
+    need(Number.isSafeInteger(offset) && offset >= 0);
+    const list = [];
+    const add = (id, title, archived, kind) => {
+      if (!query || title.toLocaleLowerCase().includes(query))
+        list.push({ id, title, archived, kind });
+    };
+    const names = new Map();
+    for (const r of this.rooms()) {
+      const title = r.private ? "私密话题" : titleOf(r, 100);
+      names.set(r.id, title);
+      add("room:" + r.id, title, !!r.archived, r.direct ? "私聊" : "团队");
+    }
+    for (const d of this.store.list("oldDraft:"))
+      add("oldDraft:" + d.id, names.get(d.room) ?? "历史草稿", false, "草稿");
+    if (this.store.get("draft:")?.text) add("draft:", "未发送的草稿", false, "草稿");
+    for (const id of this.store.listDraftFlags())
+      add("draft:" + id, names.get(id) ?? "未发送的草稿", false, "草稿");
+    this.emit("historyIndex", {
+      query,
+      offset,
+      items: list.slice(offset, offset + 32),
+      more: list.length > offset + 32,
+    });
+  }
+  async historyRecord(a) {
+    // Never replace a newer record with a late projection from the previous one.
+    const reading = Symbol();
+    this.currentHistoryRead = reading;
+    const id = a.id;
+    need(typeof id === "string" && /^(room|draft|oldDraft):[^:]{0,160}$/u.test(id));
+    const entry = this.store.get(id);
+    need(entry, "找不到这条历史记录。");
+    let title = "未发送的草稿",
+      text = "";
+    if (id.startsWith("room:")) {
+      title = entry.private ? "私密话题" : titleOf(entry, 100);
+      const projections = new Map();
+      if (entry.environmentId === this.store.environment) {
+        for (const threadId of new Set(threads(entry))) {
+          const pr = await this.rpc
+            .request("orchestration.getThreadProjection", { threadId })
+            .catch(() => null);
+          if (this.closed || this.currentHistoryRead !== reading) return;
+          if (pr?.thread?.id === threadId) projections.set(threadId, pr);
+        }
+      }
+      const { rows } = viewOf(entry, projections, {
+        loaded: true,
+        environment: this.store.environment,
+      });
+      text = rows
+        .map((row) => (row.role === "user" ? "我" : "回复") + "\n" + (row.body || "（暂无正文）"))
+        .join("\n\n");
+    } else {
+      text = entry.text ?? entry.prompt ?? "";
+      if (entry.attachment || entry.attachments?.length)
+        text += "\n（原草稿含附件，请在原存储位置核对）";
+    }
+    this.emit("historyRecord", { id, title, text });
   }
   async receive(a) {
     if (this.closed) return;
