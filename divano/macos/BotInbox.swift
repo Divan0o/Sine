@@ -70,7 +70,31 @@ import SwiftUI
   @Published var selectedBot = ""
   @Published var prompt = ""
   @Published var editor: SineItem?
+  @Published var loaded = false
+  @Published var info = SineItem()
+  @Published var history = [SineItem]()
+  private var requestOwner = ""
+  @Published var drafts: [String:String] = [:]
+  private var pendingDraft = ""
+  private var turnRequest: (SHA256.Digest, String)?
   private var method = ""
+  func choose(_ id: String) {
+    selectedBot = id
+    target = ""
+    clearReader()
+  }
+  func sendTurn(_ model: SineSession, bot: SineItem, previous: String, text: String, draftKey: String) {
+    guard !text.trimmed.isEmpty else { return }
+    var fields = bot.ownerFields
+    fields["previous"] = previous
+    fields["prompt"] = text.trimmed
+    guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
+    let fingerprint = SHA256.hash(data: data)
+    if turnRequest?.0 != fingerprint { turnRequest = (fingerprint, UUID().uuidString.lowercased()) }
+    fields["key"] = turnRequest?.1
+    pendingDraft = draftKey
+    send(model, "workbench.send", fields)
+  }
   private var previousDispatch: (bot: String, prompt: String)?
   private var dispatchKey = UUID().uuidString.lowercased()
   var waiting: [SineItem] { jobs.filter { $0["status"] == "needs_verification" } }
@@ -78,11 +102,14 @@ import SwiftUI
   var busy: Bool { !pending.isEmpty }
 
   func clearReader() {
+    history = []
     page = nil
     detail = nil
     reading = ""
   }
   func disconnected() {
+    loaded = false
+    info = SineItem()
     remote.clear()
     clearReader()
     comparing = false
@@ -100,7 +127,26 @@ import SwiftUI
       pending = ""
       issue = data["issue"]
       guard issue.isEmpty else { return }
-      if method == "harness.startTrial" {
+      if method == "workbench.info" {
+        var fields = data.child("info").raw
+        fields["id"] = requestOwner
+        info = SineItem(fields)
+      } else if method == "workbench.preferences" {
+        send(model, "workbench.info", ["botId":""])
+      } else if method == "workbench.create" {
+        if !data.id.isEmpty { choose(data.id) }
+      } else if method == "bots.setStatus" {
+        if editor != nil { editor = nil }
+      } else if method == "workbench.send" {
+        drafts[pendingDraft] = nil
+        turnRequest = nil
+        choose(requestOwner)
+        target = data.id
+        send(model, "workbench.history", ["jobId":target])
+      } else if method == "workbench.history" {
+        let rows = data.items("history")
+        if target == requestOwner && rows.last?.id == target { history = rows }
+      } else if method == "harness.startTrial" {
         trialRequest = nil
         if comparing {
           focusTrial = data.id
@@ -120,8 +166,10 @@ import SwiftUI
         let response = data.child("detail")
         let job = response.child("job")
         guard !reading.isEmpty, job.id == reading, job.id == target,
-          displayedJobs.contains(where: { $0.matchesVersion(job) }) else { return }
+          (displayedJobs.contains(where: { $0.matchesVersion(job) }) || !displayedJobs.contains(where: { $0.id == job.id })) else { return }
         detail = response
+        selectedBot = job["botId"]
+        if !job["previousId"].isEmpty { send(model, "workbench.history", ["jobId":job.id]) }
       } else if method == "jobs.list" {
         guard reading == "page" else { return }
         var result = data.child("page").raw
@@ -171,6 +219,7 @@ import SwiftUI
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
       handoffs: data.items("handoffs"), trials: data.items("trials"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
+    loaded = true
     let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
     model.app.botNotifications.update(before: previous, after: current)
     showFinishedTrial(model)
@@ -202,6 +251,7 @@ import SwiftUI
     pending = UUID().uuidString.lowercased()
     issue = ""
     method = operation
+    requestOwner = fields["botId"] as? String ?? fields["jobId"] as? String ?? ""
     body["method"] = operation
     body["requestId"] = pending
     if !model.send("bot", body) { pending = "" }
@@ -250,9 +300,6 @@ struct BotSidebar: View {
       SidebarFooterLink(title: "In Progress", symbol: "hourglass", badge: bots.activeCount) {
         bots.clearReader()
         model.showBotReader("botJobs")
-      }
-      SidebarFooterLink(title: "多轨工作台", symbol: "slider.horizontal.3", badge: 0) {
-        model.switchStudio(true)
       }
       SidebarFooterLink(title: "Bots", symbol: "cpu", badge: bots.bots.count) {
         model.show("bots")
@@ -340,7 +387,7 @@ struct BotPanel: View {
               WorkerControls(model: model, bots: bots, job: job)
             }
             if ["needs_approval","needs_verification"].contains(job["status"]) {
-              Button("前往核对") { bots.openClip(model, job.id) }
+              Button("前往核对") { bots.target = job.id; model.showBotReader("botInbox") }
             }
             if ["queued","running","needs_approval","blocked"].contains(job["status"]) {
               Button(job["trialId"].isEmpty ? "取消任务" : "取消本组对照") {
@@ -361,7 +408,7 @@ struct BotPanel: View {
     "failed":"任务未完成","cancelled":"已取消","expired":"审批已过期","completed":"已完成"]
 }
 
-private struct VerificationCard: View {
+struct VerificationCard: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
   let job: SineItem

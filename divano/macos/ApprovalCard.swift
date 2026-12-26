@@ -192,6 +192,7 @@ struct BotApprovalCard: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
   let ticket: SineItem
+  var compact = false
 
   static func preview(_ ticket: SineItem) -> ReplyCard? {
     guard let card = ReplyCard.approvalPreview(ticket["card"]),
@@ -202,7 +203,21 @@ struct BotApprovalCard: View {
 
   var body: some View {
     let preview = Self.preview(ticket)
-    VStack(alignment: .leading, spacing: 12) {
+    VStack(alignment: .leading, spacing: compact ? 6 : 12) {
+      if compact {
+        HStack {
+          Label(ticket["name"], systemImage:"shield").font(.callout.bold())
+          Spacer()
+          Button("详情") { bots.target = ticket["jobId"]; model.showBotReader("botInbox") }.buttonStyle(.plain)
+        }
+        Text(verbatim:ticket["title"]).font(.headline).lineLimit(1)
+        ScrollView {
+          VStack(alignment:.leading,spacing:5) {
+            Text(verbatim:ticket["provider"] + "  " + ticket["model"] + "  " + ticket["rationale"]).foregroundStyle(Ink.sub)
+            Text(verbatim:ticket["prompt"]).textSelection(.enabled)
+          }.frame(maxWidth:.infinity,alignment:.leading)
+        }
+      } else {
       Label("需要批准 · " + ticket["name"], systemImage: "shield")
         .foregroundStyle(Ink.green)
       ReplyCardView.previewHeading(preview?.title ?? ticket["title"], scale: model.scale)
@@ -225,16 +240,17 @@ struct BotApprovalCard: View {
         Label("委派提权 · 仅限本任务", systemImage: "person.2")
       } else {
         Text(verbatim: ReplyCardView.endpointSummary(
-        displayName: nil, member: "codex", model: ticket["model"],
-        route: "codex:" + ticket["model"], models: model.models))
+        displayName: nil, member: ticket["provider"].or("codex"), model: ticket["model"],
+        route: ticket["provider"].or("codex") + ":" + ticket["model"], models: model.models))
       }
       if bots.isPaused(ticket) {
-        Text("轨道已静音。恢复轨道后才能处理此审批。").foregroundStyle(Ink.warning)
+        Text("Bot 已暂停。恢复运行后才能处理此审批。").foregroundStyle(Ink.warning)
       }
       Text(verbatim: ticket["rationale"]).foregroundStyle(Ink.sub)
       Text(verbatim: ticket["prompt"]).textSelection(.enabled).card(Ink.page)
       Text("有效期至 \(ticket.date("expires").formatted(date: .omitted, time: .standard))")
         .font(.callout).foregroundStyle(Ink.sub)
+      }
       ApprovalButtons {
         Button(preview?.items.first ?? "批准一次") { bots.decide(model, ticket, "approve") }
           .buttonStyle(QuietButton(prominent: true, pad: 12))

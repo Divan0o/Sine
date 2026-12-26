@@ -3,7 +3,6 @@ import SwiftUI
 extension SineSession {
   func showBotReader(_ id: String) {
     show(id)
-    if panel?.id == id && studioOpen { switchStudio(false) }
   }
 
   func openOriginal(_ id: String, attention: Bool) {
@@ -11,10 +10,10 @@ extension SineSession {
       !app.pendingTerminate, !isSwitching else { return }
     if ["botInbox","botJobs"].contains(panel?.id ?? "") { closePanel() }
     guard panel == nil else { return }
-    if studioOpen { switchStudio(false) }
     if !attention { select(id) }
     else if id == state.id { focusAttention() }
     else { navigateToAttention(id) }
+    show("sourceRecord")
   }
 }
 

@@ -48,7 +48,7 @@ struct LockedDelivery: View {
   var body: some View {
     HStack(spacing: 6) {
       Circle().fill(StudioInk.alert).frame(width: 8, height: 8)
-      Text("L3 GATE").font(.system(size: 11, weight: .bold, design: .monospaced))
+      Text("L3").font(.system(size: 11, weight: .bold, design: .monospaced))
       Text("外发必审")
       Image(systemName: "lock.fill")
     }.font(.caption).accessibilityElement(children: .combine)
@@ -83,15 +83,18 @@ extension BotSlice {
     return available
   }
   func openClip(_ model: SineSession, _ id: String) {
-    guard let job = jobs.first(where: { $0.id == id }), model.online, !busy,
-      !model.isAuthorizingOrConfirming
-    else { return }
-    selectedBot = job["botId"]
+    guard !id.isEmpty, model.online, !busy, !model.isAuthorizingOrConfirming else { return }
     clearReader()
     target = id
-    model.showBotReader(needsAttention(id) ? "botInbox" : "botJobs")
+    guard let job = jobs.first(where: { $0.id == id }) else {
+      send(model,"jobs.get",["jobId":id])
+      return
+    }
+    selectedBot = job["botId"]
     if ["completed", "failed", "needs_verification"].contains(job["status"]) {
       readJob(model,job)
+    } else if !job["previousId"].isEmpty {
+      send(model,"workbench.history",["jobId":id])
     }
   }
   func needsAttention(_ id: String) -> Bool {
@@ -125,7 +128,7 @@ struct TrackArm: View {
     Button {
       requested = !armed
     } label: {
-      Text(compact ? "ARM" : (armed ? "关闭 ARM…" : "开启 ARM…"))
+      Text(armed ? "关闭自动触发…" : "开启自动触发…")
         .font(.system(size: compact ? 11 : 13, weight: .bold, design: .monospaced))
         .foregroundStyle(armed ? Ink.inverse : Ink.sub)
         .padding(.horizontal, 8).frame(height: 24)

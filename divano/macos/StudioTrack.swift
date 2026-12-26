@@ -62,65 +62,39 @@ struct StudioTrack: View {
   let model: SineSession
   let bots: BotSlice
   let bot: SineItem
-  let index: Int
   let jobs: [SineItem]
   let chosen: Bool
   @Binding var solo: String
   let animate: Bool
-  @SineState private var archive = false
+  @SineState private var editing = false
   private var paused: Bool { bot["status"] == "paused" }
   private var tint: Color { bot.trackColor }
-  private var edges: [SineItem] { bots.handoffs.filter { $0["fromBot"] == bot.id } }
+  private func configure() {
+    bots.editor = bot
+    model.show("bots")
+  }
   var body: some View {
-    HStack(spacing: 0) {
-      Rectangle().fill(tint.opacity(chosen ? 1 : 0.4)).frame(width: 4)
-      VStack(alignment: .leading, spacing: 8) {
-        Button {
-          bots.selectedBot = bot.id
-        } label: {
-          HStack(spacing: 7) {
-            Text(String(format: "%02d", index)).font(StudioInk.label).foregroundStyle(tint)
-            Text(verbatim: bot["name"]).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-            Spacer(minLength: 2)
-            ScopeView(waveform: bot.synth["waveform"], tint: tint, animate: animate)
-              .frame(width: 48, height: 17)
-          }.contentShape(Rectangle())
-        }.buttonStyle(.plain).help("选择此轨道，在下方编辑机架")
-        HStack(spacing: 5) {
-          toggle("M", paused, StudioInk.amber, paused ? "恢复轨道，按 ARM 状态继续自动触发" : "静音并停止接收新任务") {
-            bots.setTrack(model, bot, paused ? "active" : "paused")
-          }
-          toggle("S", solo == bot.id, StudioInk.accent, "仅显示此轨道，再次点击恢复全部") {
-            solo = solo == bot.id ? "" : bot.id
-            bots.selectedBot = bot.id
-          }
-          TrackArm(model: model, bots: bots, bot: bot, compact: true)
-          Spacer(minLength: 0)
-          Menu {
-            Button("派发任务或设置例程") {
-              bots.selectedBot = bot.id
-              bots.editor = nil
-              model.show("bots")
-            }.disabled(paused)
-            Button("归档轨道…", role: .destructive) { archive = true }
-          } label: {
-            Image(systemName: "ellipsis")
-          }
-          .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
+    VStack(alignment:.leading,spacing:8) {
+      HStack(spacing:9) {
+        Button { editing.toggle() } label: {
+          ScopeView(waveform:bot.synth["waveform"],tint:tint,animate:animate).frame(width:34,height:18).padding(5)
+            .background(tint.opacity(0.12),in:RoundedRectangle(cornerRadius:6))
+        }.buttonStyle(.plain).help("波形与标识颜色").popover(isPresented:$editing) {
+          BotAppearance(model:model,bots:bots,bot:bot)
         }
-      }.padding(.horizontal, 12).frame(width: 200)
-      Divider()
-      if jobs.isEmpty {
-        Button {
-          bots.selectedBot = bot.id
-          bots.editor = nil
-          model.show("bots")
-        } label: {
-          Label(paused ? "轨道已静音" : "派发任务", systemImage: paused ? "pause.fill" : "plus")
-            .font(.caption).foregroundStyle(StudioInk.sub)
-        }.disabled(paused).buttonStyle(.plain).padding(.horizontal, 12)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      } else {
+        Circle().fill(tint).frame(width:7,height:7)
+        Text(verbatim:bot["name"]).font(.system(size:14,weight:.semibold)).lineLimit(1)
+        if paused { Text("已暂停").font(.caption).foregroundStyle(Ink.sub) }
+        Spacer(minLength:0)
+        Menu {
+          Button("Bot 设置…") { configure() }
+          Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") { solo = solo == bot.id ? "" : bot.id }
+          Button(paused ? "恢复" : "暂停") { bots.setTrack(model,bot,paused ? "active":"paused") }
+        } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:32)
+      }.contentShape(Rectangle())
+        .onTapGesture(count:2) { configure() }
+        .onTapGesture { bots.choose(bot.id) }
+      if !jobs.isEmpty {
         ScrollView(.horizontal, showsIndicators: false) {
           LazyHStack(spacing: 6) {
             ForEach(BotStudio.clipGroups(jobs)) { clip in
@@ -133,43 +107,12 @@ struct StudioTrack: View {
                 TrialClips(model: model, bots: bots, bot: bot, root: job, children: clip.children)
               }
             }
-          }.padding(.horizontal, 10)
-        }
-      }
-      Divider()
-      Button {
-        bots.selectedBot = bot.id
-        if let edge = edges.first, bots.jobs.contains(where: { $0.id == edge["toJob"] }) {
-          bots.openClip(model, edge["toJob"])
-        }
-      } label: {
-        VStack(spacing: 5) {
-          Label(String(edges.count), systemImage: "arrow.turn.down.right").font(StudioInk.label)
-          if let last = edges.first {
-            Text(verbatim: bots.bots.first(where: { $0.id == last["toBot"] })?["name"] ?? "下游")
-              .font(.caption).lineLimit(1)
           }
-        }.frame(width: 82, height: 58).contentShape(Rectangle())
-      }.buttonStyle(.plain).foregroundStyle(edges.isEmpty ? StudioInk.sub : tint)
-    }.frame(height: 74)
-      .background(chosen ? tint.opacity(0.104) : StudioInk.panel.opacity(0.72))
-      .confirmationDialog("归档这条轨道？", isPresented: $archive, titleVisibility: .visible) {
-        Button("归档并停止在途任务", role: .destructive) {
-          if solo == bot.id { solo = "" }
-          bots.setTrack(model, bot, "archived")
-        }
-      } message: {
-        Text("同时停止子任务、撤销待审票据。已发出但没有回执的操作仍须在 Needs You 核对。")
+        }.frame(height:64)
       }
-  }
-  private func toggle(
-    _ title: String, _ on: Bool, _ accent: Color, _ help: String, _ action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      Text(title).font(StudioInk.label).frame(width: 27, height: 24)
-        .foregroundStyle(on ? Ink.inverse : StudioInk.sub)
-        .background(on ? accent : StudioInk.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
-    }.buttonStyle(.plain).help(help).accessibilityLabel(help).accessibilityValue(on ? "开启" : "关闭")
+    }.padding(11).background(Ink.page,in:RoundedRectangle(cornerRadius:10))
+      .overlay(RoundedRectangle(cornerRadius:10).stroke(chosen ? tint : Ink.border,lineWidth:chosen ? 1.5 : 1))
+      .disabled(!model.online || bots.busy)
   }
 }
 
@@ -181,11 +124,7 @@ private struct StudioClip: View {
   let action: () -> Void
   private var approval: Bool { pending && job["status"] == "needs_approval" }
   private var running: Bool { job["status"] == "running" }
-  private var tint: Color {
-    if approval || job["status"] == "failed" { return StudioInk.alert }
-    if job["status"] == "needs_verification" { return StudioInk.amber }
-    return running || job["status"] == "completed" ? bot.trackColor : StudioInk.sub
-  }
+  private var tint: Color { bot.trackColor }
   private var status: String {
     if approval { return "待审批" }
     return [
@@ -200,15 +139,10 @@ private struct StudioClip: View {
           Circle().fill(tint).frame(width: 7, height: 7)
           Text(status).font(.system(size: 11, weight: .semibold))
           Spacer()
-          if running {
-            ScopeView(waveform: bot.synth["waveform"], tint: tint, animate: animate).frame(
-              width: 50, height: 14)
-          } else {
-            Text(job.date("updatedAt").formatted(date: .omitted, time: .shortened)).font(
-              StudioInk.label)
-          }
+          Text(verbatim:job["shortId"]).font(StudioInk.label)
         }.foregroundStyle(tint)
-        Text(verbatim: job["prompt"]).lineLimit(1)
+        let links = job.items("connections").map { ($0.count("input") == 1 ? "← " : "→ ") + $0["shortId"] }
+        Text(verbatim:links.isEmpty ? job["message"].or(job["prompt"]) : links.joined(separator:" ")).lineLimit(1)
       }.padding(.horizontal, 10).frame(width: 161, height: 56)
         .background {
           tint.opacity(0.115)
