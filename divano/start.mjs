@@ -19,6 +19,10 @@ const { promisify } = NodeUtil;
 const { setTimeout: wait } = NodeTimersPromises;
 
 process.umask(0o077);
+// Do not inherit the optional credential in unrelated host subprocesses or persist
+// it in launchd. Only a foreground daemon gets it via its private spawn environment.
+const geminiKey = process.env.GEMINI_API_KEY;
+delete process.env.GEMINI_API_KEY;
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const base = join(homedir(), "Library/Application Support/Divano Desk T3");
 export const localPort = 41873;
@@ -260,6 +264,9 @@ export function serviceEnv(home, botCodex) {
   guardNetwork([], process.env);
   return {
     ...envFor(home),
+    SINE_GEMINI_PATH: [process.env.SINE_GEMINI_PATH, process.env.PATH, envFor(home).PATH]
+      .filter(Boolean)
+      .join(":"),
     SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "",
     SINE_BOT_CLI: isBundledRoot(root) ? join(root, "../MacOS/sine") : "",
     SINE_BOT_BUILD: isBundledRoot(root) ? identityFor(root).serverEntry : "",
@@ -287,7 +294,10 @@ export async function start(home, port, binaries = {}, computer, lifecycle = {})
     ],
     {
       cwd: join(home, "Workspace"),
-      env: serviceEnv(home, botCodex),
+      env: {
+        ...serviceEnv(home, botCodex),
+        ...(geminiKey ? { GEMINI_API_KEY: geminiKey } : {}),
+      },
       stdio: computer ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
     },
   );
