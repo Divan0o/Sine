@@ -1,0 +1,182 @@
+import { validCheckpoint } from "./checkpoint.ts";
+import { authorized, jobFor, transition, type Action, type Job, type Receipt } from "./domain.ts";
+import { sameExperience } from "./experience.ts";
+import { hash, need, stale } from "./guards.ts";
+import { harnessText } from "./harnessInput.ts";
+import { assertAction, claimAction, claimModel, localReceipt, settle } from "./ledger.ts";
+import { modelState, type ModelTurn } from "./modelProof.ts";
+import type { BotEngine } from "./orchestrator.ts";
+import { publishTrial } from "./reflection.ts";
+
+function live(e: BotEngine, id: string) {
+  const job = jobFor(e.s, id);
+  need(
+    job.status === "running" && authorized(e.s, job, e.provider) && validCheckpoint(e.s, job),
+    stale,
+  );
+  return job;
+}
+
+// This is the local authorization receipt, never a provider receipt. Claim
+// and settle it together before any process is created or any input is sent.
+function grant(e: BotEngine, a: Action) {
+  const { s } = e;
+  const root = live(e, a.job_id);
+  if (a.status === "confirmed_success") return;
+  const now = e.clock();
+  const claimed = claimAction(s, root, e.provider, a, "harness.authorize", now);
+  localReceipt(s, jobFor(s, a.job_id), claimed, now);
+  const row = s.get<{ trial_id: string }>(
+    "UPDATE harness_trials SET status='running',updated_at=? WHERE root_job_id=? AND engine='model' AND status='queued' RETURNING trial_id",
+    now,
+    root.job_id,
+  );
+  need(row, stale);
+  s.event("harness_trial", row.trial_id, "running", now);
+}
+
+function advance(e: BotEngine, rootId: string) {
+  const { s } = e,
+    now = e.clock(),
+    root = live(e, rootId);
+  const { plan, jobs, result, next } = modelState(s, root);
+  if (result) {
+    for (const worker of plan.workers) {
+      const control = live(e, worker.analysis);
+      transition(s, control, "completed", now);
+    }
+    const answers = result.rounds.at(-1)!.answers;
+    publishTrial(
+      e,
+      root,
+      plan,
+      { ...result, recipes: [] },
+      [answers.reference, answers.general, answers.domain],
+      now,
+      plan.overCapacity,
+    );
+    return [];
+  }
+  // Staging and claim share the transaction. An existing unfinished row
+  // therefore has unknown delivery after a crash and must never be retried.
+  need(next.every((t) => !t.action) && sameExperience(s, root.bot_id, plan.prior), stale);
+  return next.map((turn) => {
+    const job = jobs.get(turn.jobId);
+    need(job && validCheckpoint(s, job), stale);
+    if (job.status === "queued") transition(s, job, "running", now);
+    const j = live(e, turn.jobId);
+    const action = claimModel(s, j, e.provider, turn, now);
+    return { turn, action };
+  });
+}
+
+function fail(e: BotEngine, rootId: string) {
+  const root = jobFor(e.s, rootId);
+  if (root.status !== "running") return;
+  const now = e.clock();
+  const pending = e.s.get<{ action_id: string }>(
+    "UPDATE action_executions SET status='cancelled',updated_at=? WHERE job_id=? AND action_kind='harness.authorize' AND status='pending_exec' RETURNING action_id",
+    now,
+    rootId,
+  );
+  if (pending) e.s.event("action", pending.action_id, "cancelled", now);
+  transition(e.s, root, "failed", now, "probe");
+}
+
+function record(
+  e: BotEngine,
+  turn: ModelTurn,
+  a: Action,
+  receipt: Receipt | undefined,
+  started: boolean,
+) {
+  const { s } = e,
+    now = e.clock(),
+    j = jobFor(s, a.job_id);
+  if (j.status !== "running") return;
+  const root = live(e, j.root_job_id);
+  assertAction(s, j, e.provider, a, "harness.model");
+  const input = hash(turn.prompt);
+  let data: string | null = null,
+    ok = false;
+  if (!started)
+    data = JSON.stringify({ id: a.action_id, via: "desktop", input, outcome: "not_sent" });
+  else if (
+    receipt &&
+    (receipt.outcome === "success" || receipt.outcome === "failed") &&
+    typeof receipt.id === "string" &&
+    /^[a-zA-Z0-9_-]{1,100}$/u.test(receipt.id)
+  ) {
+    // Ephemeral trial threads are never resumed. A digest binds the
+    // provider's opaque identifier without persisting it as display text.
+    const id = hash(receipt.id);
+    const { reply } = receipt;
+    const output = typeof reply === "string" ? hash(reply) : undefined;
+    data = JSON.stringify({ id, input, output, outcome: "failed" });
+    if (receipt.outcome === "success" && typeof reply === "string") {
+      // Validate the prospective reply before storing it. Failed validation
+      // retains only audit hashes, never untrusted text or parser errors.
+      try {
+        if (turn.phase === "reference" || turn.phase === "general" || turn.phase === "domain")
+          harnessText(reply);
+        modelState(s, root, { id: a.action_id, reply });
+        data = JSON.stringify({ id, input, output, outcome: "success", reply });
+        ok = true;
+      } catch {
+        /* Rejected output cannot advance this plan. */
+      }
+    }
+  }
+  need(settle(s, j, a, now, data, ok), stale);
+  if (!ok) {
+    if (data) transition(s, j, "failed", now, "provider");
+    else transition(s, j, "needs_verification", now, "unknown");
+    fail(e, j.root_job_id);
+  } else if (turn.phase === "reference" || turn.phase === "general" || turn.phase === "domain") {
+    s.run("UPDATE job_runs SET summary_md=? WHERE job_id=?", receipt!.reply!, j.job_id);
+    transition(s, j, "completed", now);
+  }
+}
+
+async function send(e: BotEngine, turn: ModelTurn, action: Action) {
+  const { s } = e;
+  const j = live(e, turn.jobId);
+  let receipt: Receipt | undefined;
+  let started = false;
+  try {
+    const input: Job = { ...j, input_prompt: turn.prompt, objective_digest: hash(turn.prompt) };
+    const worker = e.provider.prepare(input);
+    const stopped = Promise.withResolvers<undefined>();
+    e.workers.set(j.job_id, {
+      send: worker.send,
+      release() {
+        stopped.resolve(undefined);
+        worker.release();
+      },
+    });
+    live(e, j.job_id);
+    started = true;
+    receipt = await Promise.race([worker.send(action), stopped.promise]);
+  } catch {
+    /* No trusted response proves delivery after send. */
+  } finally {
+    e.release(j.job_id);
+  }
+  if (!e.closing) s.tx(() => record(e, turn, action, receipt, started));
+}
+
+export async function runModel(e: BotEngine, a: Action) {
+  const { s } = e;
+  try {
+    s.tx(() => grant(e, a));
+    while (!e.closing) {
+      const batch = s.tx(() => advance(e, a.job_id));
+      if (!batch.length) return;
+      await Promise.all(batch.map(({ turn, action }) => send(e, turn, action)));
+    }
+  } catch {
+    // The existing descendant stop path converts every unreceipted send
+    // to outcome_unknown and kills each outstanding process group.
+    if (!e.closing) s.tx(() => fail(e, a.job_id));
+  }
+}

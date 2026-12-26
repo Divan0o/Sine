@@ -90,6 +90,7 @@ const jobView = Schema.Struct({
   updatedAt: Schema.Int,
   routineId: optionalText,
   trialId: optionalText,
+  trialRound: Schema.NullOr(Schema.Int),
   variant: optionalText,
   artifact: optionalText,
   depth: Schema.Int,
@@ -142,7 +143,13 @@ const jobPage = Schema.Struct({
   beforeId: optionalText,
   loggedThreads: Schema.Array(Schema.String),
 });
+const variantName = Schema.Literals(["reference", "general", "domain", "combined"]);
+const outputs = Schema.Array(Schema.Struct({ id: variantName, output: Schema.String }));
 const trialFields = {
+  engine: Schema.Literals(["deterministic", "model"]),
+  authorizationStatus: optionalText,
+  proposalStatus: optionalText,
+  proposalKind: optionalText,
   id: Schema.String,
   botId: Schema.String,
   rootJobId: Schema.String,
@@ -251,10 +258,16 @@ export const SineBotRpcGroup = RpcGroup.make(
       Schema.Struct({
         ...trialFields,
         summary: optionalText,
-        variants: Schema.Array(
+        variants: outputs,
+        lesson: optionalText,
+        rounds: Schema.Array(
           Schema.Struct({
-            id: Schema.Literals(["reference", "general", "domain", "combined"]),
-            output: Schema.String,
+            round: Schema.Int,
+            general: Schema.String,
+            domain: Schema.String,
+            adopted: variantName,
+            rationale: Schema.String,
+            variants: outputs,
           }),
         ),
       }),

@@ -1,5 +1,5 @@
 import { NodeFS, NodePath } from "./platform.ts";
-import { actionsFor, botFor, type Job } from "./domain.ts";
+import { actionsFor, botFor, type Action, type Job } from "./domain.ts";
 import { badCheckpoint, hash, need } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -47,20 +47,38 @@ function checkpoint(s: BotStore, j: Job) {
     device: String(stat.dev),
     inode: String(stat.ino),
     objective: j.objective_digest,
-    actions: actions.map((a) => [
-      a.action_id,
-      a.bot_id,
-      a.action_kind,
-      a.ticket_id,
-      a.external_idem_key,
-      a.payload_sha256,
-      hash(a.payload_json),
-      a.status,
-      a.attempt_count,
-      a.auth_generation,
-      hash(a.receipt_json ?? ""),
-    ]),
+    actions: actionDigests(actions),
   });
+}
+// A retired probe no longer has a directory, but its immutable receipt
+// sequence must still match the last checkpoint before it can be reused.
+function actionDigests(actions: Action[]) {
+  return actions.map((a) => [
+    a.action_id,
+    a.bot_id,
+    a.action_kind,
+    a.ticket_id,
+    a.external_idem_key,
+    a.payload_sha256,
+    hash(a.payload_json),
+    a.status,
+    a.attempt_count,
+    a.auth_generation,
+    hash(a.receipt_json ?? ""),
+  ]);
+}
+export function checkedHistory(s: BotStore, j: Job) {
+  const actions = actionsFor(s, j.job_id);
+  const saved = JSON.parse(j.checkpoint_json ?? "null");
+  need(
+    saved?.scope === hash(j.scope_json) &&
+      saved.session_id === j.thread_id &&
+      saved.objective === j.objective_digest &&
+      hash(j.input_prompt) === j.objective_digest &&
+      JSON.stringify(saved.actions) === JSON.stringify(actionDigests(actions)),
+    badCheckpoint,
+  );
+  return actions;
 }
 export function validCheckpoint(s: BotStore, j: Job) {
   try {

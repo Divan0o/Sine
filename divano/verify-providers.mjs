@@ -160,18 +160,16 @@ export function providerFixtures(work, team = false, options = {}) {
       join(work, "peer.mjs"),
       team ? withComputerFixture(instrumented, computerLog, "codex", profile) : instrumented,
     );
+    const textPeer = join(work, "harness-fixture.mjs");
+    if (options.bot)
+      NodeFS.copyFileSync(new URL("./harness-fixture.mjs", import.meta.url), textPeer);
     writeFileSync(
       fake,
       "#!/bin/zsh\n" +
         (options.bot
           ? `if [[ "$1" == "exec" ]]; then
-  [[ "$*" == *"--sandbox read-only"* && "$*" == *"--disable shell_tool"* && "$*" == *"--disable computer_use"* && "$*" == *"--disable browser_use"* && "$*" == *"--model gpt-test"* ]] || exit 4
   print -r -- "$$" > .fixture-pid
-  [[ "$(cat)" == "离线收件箱测试" ]] || exit 5
-  echo '{"type":"thread.started","thread_id":"offline"}'
-  echo '{"type":"item.completed","item":{"type":"agent_message","text":"离线任务已完成"}}'
-  echo '{"type":"turn.completed"}'
-  exit 0
+  exec "${process.execPath}" "${textPeer}" "$@"
 fi
 `
           : "") +

@@ -1,4 +1,5 @@
 import { NodeCrypto } from "./platform.ts";
+import { attachExperience } from "./experience.ts";
 import { requestApproval } from "./approvals.ts";
 import { validCheckpoint } from "./checkpoint.ts";
 import {
@@ -128,6 +129,7 @@ export function escalate(e: BotEngine, j: Job, a: Action) {
       JSON.stringify({ effective: scope.requested }),
       j.job_id,
     );
+    attachExperience(s, jobFor(s, j.job_id));
     requestApproval(s, jobFor(s, j.job_id), now);
   });
 }

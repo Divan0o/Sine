@@ -1,7 +1,7 @@
 import { NodeSqlite, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { assertSafeStoreFile, badFolder, directory, invalid, need } from "./guards.ts";
 import { privateDirectoryId } from "./files.ts";
-import { migrationV1, migrationV2 } from "./migration.ts";
+import { migrationV1, migrationV2, migrationV3 } from "./migration.ts";
 
 export class BotStore {
   onEnd?: (id: string, status: string, now: number) => void;
@@ -43,7 +43,10 @@ export class BotStore {
             "INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at) VALUES (?,'database',?,'created','{}',?)",
           ).run(epoch, epoch, clock());
         }
-        need(version === 0 || version === 1 || version === 2, "任务库版本不兼容，已停止写入。");
+        need(
+          version === 0 || version === 1 || version === 2 || version === 3,
+          "任务库版本不兼容，已停止写入。",
+        );
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
           db.exec("ALTER TABLE job_runs ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'");
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='workspace_pin'"))
@@ -62,7 +65,8 @@ export class BotStore {
           CREATE UNIQUE INDEX IF NOT EXISTS bot_vault_owner ON bots(vault_dir_rel COLLATE NOCASE);
           CREATE TRIGGER IF NOT EXISTS immutable_bot_vault BEFORE UPDATE OF vault_dir_rel ON bots
           WHEN OLD.vault_dir_rel != NEW.vault_dir_rel BEGIN SELECT RAISE(ABORT,'vault'); END;`);
-        if (version !== 2) db.exec(migrationV2);
+        if (version < 2) db.exec(migrationV2);
+        if (version < 3) db.exec(migrationV3);
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;

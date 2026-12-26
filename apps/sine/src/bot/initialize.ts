@@ -16,10 +16,17 @@ export async function initialize(
   try {
     need(projects, unavailable);
     engine.projects = projects;
-    const pending = engine.s.get(
-      "SELECT 1 FROM job_runs WHERE status IN ('queued','running','needs_approval','needs_verification') LIMIT 1",
+    // A trial stays queued until the first claim. Its root is already
+    // running once consent commits, so cold recovery must refresh then.
+    // Waiting roots and reserved children alone need no provider.
+    const pending = engine.s.get<{ refresh: number }>(
+      `SELECT max(CASE WHEN t.engine='model' AND t.status='queued'
+                        AND j.status IN ('needs_approval','queued') THEN 0 ELSE 1 END) refresh
+       FROM job_runs j LEFT JOIN harness_trials t ON t.root_job_id=j.root_job_id
+       WHERE j.status IN ('queued','running','needs_approval','needs_verification')
+       HAVING count(*)>0`,
     );
-    if (pending) await refresh(signal);
+    if (pending?.refresh) await refresh(signal);
     need(!signal.aborted && !engine.closing, unavailable);
     if (tool) {
       const cli = new JobCli(engine, tool, refresh);

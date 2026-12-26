@@ -78,7 +78,7 @@ function review(t: Ticket, access: Access) {
       model: null,
       revision: null,
     };
-  if (title && (risk === "L3") === (t.kind === "provider.send")) {
+  if (!t.localOnly && title && (risk === "L3") === (t.kind === "provider.send")) {
     try {
       // Older code-action tickets lack a project identifier. Require a
       // fresh local review instead of displaying an ambiguous target.

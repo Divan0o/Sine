@@ -11,6 +11,7 @@ import {
   type Receipt,
   type Worker,
 } from "./domain.ts";
+import { sameExperience, withExperience } from "./experience.ts";
 import { claimAction, settle } from "./ledger.ts";
 import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
@@ -54,7 +55,7 @@ export class Executions {
     need(!isTrialJob(j), invalid);
     let worker = this.workers.get(j.job_id);
     if (!worker) {
-      worker = this.provider.prepare(j);
+      worker = this.provider.prepare(withExperience(j));
       this.workers.set(j.job_id, worker);
     }
     return worker;
@@ -89,6 +90,7 @@ export class Executions {
       if (
         !authorized(s, j, this.provider) ||
         !validCheckpoint(s, j) ||
+        !sameExperience(s, j.bot_id, JSON.parse(j.scope_json).experience) ||
         hash(a.payload_json) !== a.payload_sha256 ||
         j.auth_generation !== a.auth_generation ||
         j.bot_id !== a.bot_id

@@ -1,13 +1,24 @@
+import { modelState, validAuthorization, type ModelTurn } from "./modelProof.ts";
 import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import { authorized, tier, isTrialJob, type Action, type Job, type Provider } from "./domain.ts";
+import {
+  jobFor,
+  authorized,
+  tier,
+  isTrialJob,
+  type Action,
+  type Job,
+  type Provider,
+} from "./domain.ts";
 import { hash, invalid, need, stale } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
 type Kind =
   | "provider.send"
   | "harness.probe"
+  | "harness.authorize"
+  | "harness.model"
   | "experience.append"
   | "skill.draft"
   | "routine.prompt"
@@ -32,7 +43,7 @@ function automatic(s: BotStore, j: Job, kind: Kind) {
     j.workspace_mode === "task_folder" &&
     scope.effective === "L0_READONLY" &&
     s.get(
-      `SELECT 1 FROM harness_trials WHERE trial_id=? AND root_job_id=? AND bot_id=? AND status='running'
+      `SELECT 1 FROM harness_trials WHERE trial_id=? AND root_job_id=? AND bot_id=? AND engine='deterministic' AND status='running'
      AND CASE ? WHEN 'reference' THEN ref_job_id WHEN 'general' THEN json_extract(candidate_ids_json,'$[0]')
      WHEN 'domain' THEN json_extract(candidate_ids_json,'$[1]') END=?`,
       scope.harness,
@@ -49,10 +60,27 @@ export function stageSandbox(s: BotStore, j: Job, now: number) {
 export function stageProbe(s: BotStore, j: Job, now: number) {
   return stage(s, j, now, "harness.probe");
 }
-function stage(s: BotStore, j: Job, now: number, kind: "sandbox.run" | "harness.probe") {
-  need(s.db.isTransaction && automatic(s, j, kind) && validCheckpoint(s, j), invalid);
-  const key = NodeCrypto.randomUUID(),
-    payload = autoPayload(j);
+// The child row cannot own the coordinator's unique ticket. Its grant,
+// phase, input digest and parent checkpoint must all match the replay.
+export function claimModel(s: BotStore, j: Job, provider: Provider, turn: ModelTurn, now: number) {
+  need(!turn.action && turn.jobId === j.job_id && j.status === "running", stale);
+  const staged = stage(s, j, now, "harness.model", turn.payload);
+  return claimAction(s, jobFor(s, j.job_id), provider, staged, "harness.model", now);
+}
+function stage(
+  s: BotStore,
+  j: Job,
+  now: number,
+  kind: "sandbox.run" | "harness.probe" | "harness.model",
+  payload = autoPayload(j),
+) {
+  need(
+    s.db.isTransaction &&
+      (kind === "harness.model" || automatic(s, j, kind)) &&
+      validCheckpoint(s, j),
+    invalid,
+  );
+  const key = NodeCrypto.randomUUID();
   const action = s.get<Action>(
     `INSERT INTO action_executions(action_id,job_id,bot_id,action_kind,target_summary,payload_json,payload_sha256,external_idem_key,auth_generation,status,created_at,updated_at)
      VALUES(?,?,?,?,?,?,?,?,?,'pending_exec',?,?) RETURNING *`,
@@ -87,6 +115,20 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
       a.payload_sha256 === hash(a.payload_json),
     stale,
   );
+  if (kind === "harness.model") {
+    const root = jobFor(s, j.root_job_id);
+    need(
+      a.ticket_id === null &&
+        isTrialJob(j) &&
+        root.status === "running" &&
+        validCheckpoint(s, root) &&
+        modelState(s, root).next.some(
+          (t) => t.action?.action_id === a.action_id && t.payload === a.payload_json,
+        ),
+      stale,
+    );
+    return;
+  }
   if (a.ticket_id === null) {
     need(automatic(s, j, kind) && a.payload_json === autoPayload(j), stale);
     return;
@@ -106,6 +148,10 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
     ),
     stale,
   );
+  if (kind === "harness.authorize") {
+    need(validAuthorization(s, j, a.ticket_id), stale);
+    return;
+  }
   if (isTrialJob(j)) {
     const scope = JSON.parse(j.scope_json);
     need(

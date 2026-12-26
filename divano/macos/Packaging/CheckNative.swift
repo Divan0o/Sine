@@ -4825,6 +4825,7 @@ import SwiftUI
     data["jobs"] = jobs
     let report: DeskObject = ["id":"trial", "botId":"b0", "rootJobId":"coordinator", "status":"completed",
       "refJobId":"reference", "candidateIds":["general","domain"], "k":1, "mode":"parallel",
+      "engine":"deterministic", "proposalStatus":"pending", "proposalKind":"experience.append",
       "adopted":"combined", "createdAt":time, "updatedAt":time]
     data["trials"] = [report]
     var tickets = data["tickets"] as! [DeskObject]
@@ -4890,7 +4891,7 @@ import SwiftUI
     let window = StudioWindow(contentRect:NSRect(x:0,y:0,width:1340,height:900),
       styleMask:[.borderless],backing:.buffered,defer:false)
     host.window = window
-    func render<V: View>(_ v: V, width: CGFloat, height: CGFloat) {
+    func render<V: View>(_ v: V, width: CGFloat, height: CGFloat, proof: String? = nil) {
       window.setContentSize(NSSize(width:width,height:height))
       let view = NSHostingView(rootView:v.frame(width:width,height:height))
       window.contentView = view
@@ -4900,6 +4901,10 @@ import SwiftUI
       let image = view.bitmapImageRepForCachingDisplay(in:view.bounds)!
       view.cacheDisplay(in:view.bounds,to:image)
       precondition(image.pixelsWide >= Int(width) && image.pixelsHigh >= Int(height))
+      if let proof, let path = ProcessInfo.processInfo.environment["DIVANO_EVIDENCE_DIR"] {
+        let destination = URL(fileURLWithPath:path).appendingPathComponent(proof + ".png")
+        try! image.representation(using:.png,properties:[:])!.write(to:destination,options:.atomic)
+      }
     }
     window.setVisibility(true)
     ScopeView.frames = 0
@@ -4923,14 +4928,103 @@ import SwiftUI
     bots.send(model,"harness.getTrial",["trialId":"trial"])
     model.receive("botResult",["requestId":bots.pending, "trial":harnessReport()])
     precondition(bots.trial?.items("variants").map(\.id) == ["reference","general","domain","combined"])
-    let history = (0..<32).map { ["id":"trial\($0)","botId":"b0","status":"completed"] }
+    let history: [DeskObject] = (0..<32).map {
+      ["id":"trial\($0)","botId":"b0","status":"completed","k":1,"engine":"deterministic",
+       "createdAt":1_798_200_000_000 - $0 * 3600000]
+    }
     bots.send(model,"harness.listTrials",["botId":"b0"])
     model.receive("botResult",["requestId":bots.pending,"trialHistory":history])
     precondition(bots.trialHistory.count == 32 && bots.nextTrial == "trial31")
     bots.send(model,"harness.listTrials",["botId":"b0","beforeId":bots.nextTrial])
     model.receive("botResult",["requestId":bots.pending,"trialHistory":[["id":"older","botId":"b0"]]])
     precondition(bots.trialHistory.count == 33 && bots.nextTrial.isEmpty)
-    render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:780,height:555)
+    render(HarnessSheet(model:model,bots:bots,botId:"b0"),width:836,height:604,proof:"harness-offline")
+
+    let offline = HarnessEngine.deterministic, online = HarnessEngine.model
+    precondition(offline.cost(2,readOnly:false).contains("零额度") && offline.workers(2) == 3)
+    precondition(online.cost(1,readOnly:false).contains("5–6") && online.workers(1) == 4)
+    precondition(online.cost(2,readOnly:false).contains("10–11") && online.workers(2) == 8)
+    precondition(online.cost(2,readOnly:true).contains("10 次"))
+    let goal = "逐项整理发布清单"
+    let input = online.input(goal,jobId:nil,adopt:"domain")
+    precondition(input["goal"] as? String == goal && input["draft"] == nil)
+    precondition(input["adopt"] as? String == "auto" && input["engine"] as? String == "model")
+    precondition(offline.input(goal,jobId:nil,adopt:"domain")["draft"] as? String == goal)
+    precondition(online.input(goal,jobId:"history",adopt:"auto")["goal"] == nil)
+    let unknown = SineItem(["actionKind":"harness.model","trialId":"trial","attempt":1])
+    precondition(unknown.verificationNotice.contains("不会自动重发"))
+    var lanes = [groups[0].job]
+    for round in 1...2 {
+      for role in ["domain","analysis","reference","general"] {
+        lanes.insert(SineItem(["botId":"b0","trialId":"trial","trialRound":round,
+          "variant":role,"status":round == 1 ? "completed" : "queued","id":"\(role)\(round)"]),at:0)
+      }
+    }
+    precondition(BotStudio.clipGroups(lanes)[0].children.map(\.id) == ["reference1","general1","domain1"])
+    let lane = lanes.firstIndex { $0.id == "analysis2" }!
+    lanes[lane] = SineItem(lanes[lane].raw.merging(["status":"running"]) { _, new in new })
+    precondition(BotStudio.clipGroups(lanes)[0].children.map(\.id) == ["reference2","general2","domain2"])
+
+    bots.clearTrials()
+    var fixture = data, trial = harnessReport()
+    trial["engine"] = "model"
+    trial["authorizationStatus"] = "pending"
+    trial["proposalStatus"] = nil
+    trial["proposalKind"] = nil
+    trial["status"] = "queued"
+    let title = "批准将本轮对照输入和中间结果发送至指定模型？"
+    var grant = live.raw
+    grant["kind"] = "harness.authorize"
+    grant["title"] = title
+    grant["card"] = live["card"].replacingOccurrences(of:live["title"],with:title)
+    grant["rationale"] = "仅授权本次模型对照，预计每轮消耗普通任务 3–4 倍额度。"
+    grant["prompt"] = "L3 · 离线测试模型 · 1 轮 · 预计 5–6 次模型调用\n沿用原账号和模型，通过 Codex · OpenAI 单次请求发送，中断后不自动重发。\n临时只读沙箱（--sandbox read-only），禁用外网、搜索和全部工具。\n任务目标\n" + goal
+    fixture["trials"] = [trial]
+    fixture["tickets"] = [grant]
+    model.receive("botInbox",fixture)
+    precondition(bots.trials[0]["authorizationStatus"] == "pending")
+    precondition(BotApprovalCard.preview(bots.tickets[0])?.title == title)
+    render(HarnessSheet(model:model,bots:bots,botId:"b0",engine:.model),width:836,height:604,proof:"harness-consent")
+    render(BotApprovalCard(model:model,bots:bots,ticket:bots.tickets[0]),width:550,height:460)
+    let baseLine = "核对发布清单"
+    let full = baseLine + "\n记录回退步骤"
+    let variants = [["id":"reference","output":baseLine],["id":"general","output":"- "+baseLine],
+      ["id":"domain","output":full],["id":"combined","output":full]]
+    var sample: DeskObject = ["round":1,"general":"将发布事项分条列出，逐项自检。",
+      "domain":"对照发布材料，逐项检查回退步骤。","variants":variants,
+      "adopted":"domain","rationale":"领域 · 对照材料补齐了基线漏掉的回退项。\n「记录回退步骤」"]
+    trial["status"] = "completed"
+    trial["authorizationStatus"] = "approved"
+    trial["proposalKind"] = "experience.append"
+    trial["proposalStatus"] = "pending"
+    trial["adopted"] = "domain"
+    trial["k"] = 2
+    trial["lesson"] = "整理发布清单时，从材料中逐项核对回退步骤。"
+    trial["summary"] = "模型对照 · 2 轮 · 采用领域"
+    trial["variants"] = variants
+    let firstRound = sample
+    sample["round"] = 2
+    sample["general"] = "按原始顺序复核全部材料，保留原句。"
+    trial["rounds"] = [firstRound,sample]
+    fixture["trials"] = [trial]
+    fixture["tickets"] = [live.raw]
+    model.receive("botInbox",fixture)
+    bots.send(model,"harness.getTrial",["trialId":"trial"])
+    model.receive("botResult",["requestId":bots.pending, "trial":trial])
+    precondition(bots.trial?.items("rounds").last?.items("variants").count == 4)
+    precondition(bots.trials[0].trialPublication == "经验提案 · 待审批")
+    render(HarnessSheet(model:model,bots:bots,botId:"b0",engine:.model),width:836,height:604,proof:"harness-model")
+    for (state, word) in [("reconfirm","需重审"),("applied","已生效"),("revoked","已撤销")] {
+      trial["proposalStatus"] = state
+      fixture["trials"] = [trial]
+      if state != "reconfirm" { fixture["tickets"] = [DeskObject]() }
+      model.receive("botInbox",fixture)
+      precondition(bots.trials[0].trialPublication.contains(word))
+      precondition(bots.needsAttention("coordinator") == (state == "reconfirm"))
+    }
+    precondition(ScopeView.frames == 0)
+    model.receive("botInbox",data)
+    print("PASS offline/model inputs, L3 consent, two round outputs, live proposal states and idle clocks")
     window.contentView = nil
     window.setVisibility(false)
     bots.comparing = false

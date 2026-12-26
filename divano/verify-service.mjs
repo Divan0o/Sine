@@ -10,6 +10,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
 import { unsafeLaunchCases, unsafeSettingCases, verifyTailnetHelper } from "./verify-tailnet.mjs";
 import { providerFixtures } from "./verify-providers.mjs";
+import { modelRequest, domain, lesson, patches } from "./harness-fixture.mjs";
 import { computerProbe } from "./verify-computer.mjs";
 import { collectThirdPartyLicenses } from "./macos/Packaging/licenses.mjs";
 
@@ -540,7 +541,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       );
     }
     if (both) {
-      const bot = async (method, fields) => {
+      const botResult = async (method, fields) => {
         const requestId = crypto.randomUUID();
         await act({ op: "bot", requestId, method, ...fields });
         const result = events.find(
@@ -548,8 +549,9 @@ async function verifyStartup(hasCodex, hasAgy) {
         )?.value;
         assert(result, method);
         assert.equal(result.issue, undefined, method + " failed");
-        return result.id;
+        return result;
       };
+      const bot = async (method, fields) => (await botResult(method, fields)).id;
       const inbox = () => events.findLast((e) => e.name === "botInbox")?.value;
       const botId = await bot("bots.create", {
         name: "离线助手",
@@ -746,7 +748,7 @@ async function verifyStartup(hasCodex, hasAgy) {
         "reference",
       );
       assert.equal(inbox().tickets.length, 0);
-      await bot("bots.setEvoEnabled", { ...owner, enabled: false });
+      await verifyModelTrial({ bot, botResult, owner, inbox, home, library });
       console.log(
         "PASS authenticated Harness RPC, read-only comparison, approved EXPERIENCE and no-repeat reuse",
       );
@@ -834,7 +836,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       console.log(
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
       );
-      await verifyBotCascade({ bot, home, repo, coder, botId, inbox });
+      await verifyBotCascade({ bot, home, repo, coder, inbox });
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));
@@ -972,9 +974,83 @@ async function verifyStartup(hasCodex, hasAgy) {
     }
   }
 }
+// Use the packaged WS service, real bridge, and ephemeral CLI protocol with a local text peer.
+async function verifyModelTrial({ bot, botResult, owner, inbox, home, library }) {
+  const trace = join(home, "harness-turns.log");
+  const opened = await bot("harness.startTrial", { ...modelRequest(owner), once: false });
+  const trial = () => inbox().trials.find((item) => item.id === opened);
+  const pending = () => inbox().tickets.find((item) => item.jobId === trial().rootJobId);
+  const approve = ({ id, ref }) =>
+    bot("approvals.decide", { ticketId: id, ref, decision: "approve" });
+  assert.equal(trial().engine, "model");
+  assert.equal(trial().authorizationStatus, "pending");
+  const consent = pending();
+  assert.equal(consent.kind, "harness.authorize");
+  assert.match(consent.prompt, /L3.*5–6/u);
+  assert.match(consent.prompt, /已审批经验/u);
+  assert(!Object.hasOwn(consent, "token"));
+  assert(!NodeFS.existsSync(trace));
+  const staged = (id) =>
+    NodeFS.existsSync(join(home, "sine-daemon", "offline", id, ".fixture-pid"));
+  const unopened = inbox().jobs.filter((job) => job.trialId === opened);
+  assert.equal(unopened.length, 5);
+  assert(unopened.every((job) => !staged(job.id)));
+  await approve(consent);
+  await until(() => ["completed", "failed"].includes(trial()?.status), "read-only model trial");
+  assert.equal(trial().status, "completed");
+  const turns = read(trace).trim().split("\n");
+  assert.equal(turns[0], "propose");
+  assert.deepEqual(turns.slice(1, 4).sort(), ["domain", "general", "reference"]);
+  assert.deepEqual(turns.slice(4), ["compose", "reflect"]);
+  const { trial: report } = await botResult("harness.getTrial", { trialId: opened });
+  assert.equal(report.authorizationStatus, "approved");
+  assert.equal(report.proposalStatus, "pending");
+  assert.equal(report.rounds[0].general, patches.general);
+  assert.equal(report.rounds[0].domain, patches.domain);
+  assert.equal(report.rounds[0].variants.at(-1).output, domain);
+  assert.equal(report.adopted, "domain");
+  assert.equal(report.lesson, lesson);
+  assert(!JSON.stringify(report).includes(home));
+  assert.equal(pending().kind, "experience.append");
+  assert.notEqual(pending().ref, consent.ref);
+  assert(!read(library).includes(lesson));
+  await approve(pending());
+  await until(() => trial()?.proposalStatus === "applied", "local proposal receipt");
+  assert(read(library).includes(lesson));
+  await bot("bots.setEvoEnabled", { ...owner, enabled: false });
+  const ordinary = await bot("jobs.dispatch", {
+    botId: owner.botId,
+    key: crypto.randomUUID(),
+    prompt: "复用已批准的经验",
+  });
+  const ticket = inbox().tickets.find((item) => item.jobId === ordinary);
+  assert.equal(ticket.kind, "provider.send");
+  assert(ticket.prompt.includes(lesson));
+  assert(!staged(ordinary));
+  await approve(ticket);
+  await until(
+    () => inbox().jobs.some((j) => j.id === ordinary && j.reply === "仅复用了已审批条目"),
+    "approved context in normal turn",
+  );
+  assert.equal(inbox().tickets.length, 0);
+  assert.equal(read(trace).trim().split("\n").length, 6);
+  console.log(
+    "PASS model trial via WS and stageText, zero pre-consent sends, 6 sandboxed fixture replies, separate write approval and ordinary reuse",
+  );
+}
+
 // Measure from a real desktop cancellation through the packaged RPC to
 // process exit, revoked child tickets and the final atomic inbox replacement.
-async function verifyBotCascade({ bot, home, repo, coder, botId, inbox }) {
+async function verifyBotCascade({ bot, home, repo, coder, inbox }) {
+  // The three-process rehearsal requires a worker without contextual data.
+  // Enriched prompts deliberately defer even staging until desktop approval.
+  const botId = await bot("bots.create", {
+    name: "文本助手",
+    slug: "worker",
+    provider: "codex",
+    model: "gpt-test",
+    files: true,
+  });
   const leaf = await bot("bots.create", {
     name: "复核助手",
     slug: "leaf",
@@ -994,7 +1070,7 @@ async function verifyBotCascade({ bot, home, repo, coder, botId, inbox }) {
     bot("jobs.handoff", { parentId, botId, key: crypto.randomUUID(), prompt: "等待确认" });
   const worker = await give(parent, botId),
     grandchild = await give(worker, leaf);
-  const files = [pid("builder", parent), pid("offline", worker), pid("leaf", grandchild)];
+  const files = [pid("builder", parent), pid("worker", worker), pid("leaf", grandchild)];
   await until(() => files.every((file) => NodeFS.existsSync(file)), "three staged workers");
   const pids = files.map((file) => Number(read(file)));
   const alive = (id) => {

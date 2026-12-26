@@ -206,3 +206,13 @@ CREATE INDEX trial_bot_recent ON harness_trials(bot_id,created_at DESC);
 CREATE INDEX trial_status ON harness_trials(status);
 PRAGMA user_version=2;
 `;
+
+// Existing proofs cover deterministic trials. Never infer consent from an old row.
+export const migrationV3 = `
+ALTER TABLE harness_trials ADD COLUMN engine TEXT NOT NULL DEFAULT 'deterministic'
+  CHECK (engine IN ('deterministic','model'));
+ALTER TABLE harness_trials ADD COLUMN authorization_ticket_id TEXT REFERENCES approval_tickets(ticket_id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS one_model_turn
+  ON action_executions(job_id,json_extract(payload_json,'$.phase')) WHERE action_kind='harness.model';
+PRAGMA user_version=3;
+`;

@@ -1,12 +1,8 @@
 import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
-import {
-  botIssues,
-  need,
-  sensitive,
-  validateLabelText,
-} from "../../../../divano/macos/native/botShared.mjs";
+import { botIssues, need } from "../../../../divano/macos/native/botShared.mjs";
 export {
   need,
+  botText as text,
   localError,
   safeIssue,
   assertSafeStoreFile,
@@ -33,23 +29,6 @@ export const [
 export const knownIssues: readonly string[] = botIssues;
 export const badFolder = "隔离目录或文件不安全，操作已停止。";
 
-export function text(value: unknown, max = 4096, multiline = false): string {
-  need(
-    typeof value === "string" &&
-      value.length <= max &&
-      value.trim().length > 0 &&
-      value.isWellFormed(),
-    unsafe,
-  );
-  need(
-    !sensitive(value) && !/(?:[a-z]+:\/\/|(?:^|\s)\/(?:[\w.-]+\/)+|\btoken\s*[:=])/iu.test(value),
-    unsafe,
-  );
-  for (const line of multiline ? value.split("\n") : [value]) {
-    need(!line || !validateLabelText(line, { max, name: "任务内容" }), unsafe);
-  }
-  return value;
-}
 export function directory(parent: string, ...parts: string[]) {
   need(
     NodePath.isAbsolute(parent) &&

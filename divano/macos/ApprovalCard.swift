@@ -206,7 +206,10 @@ struct BotApprovalCard: View {
       Label("需要批准 · " + ticket["name"], systemImage: "shield")
         .foregroundStyle(Ink.green)
       ReplyCardView.previewHeading(preview?.title ?? ticket["title"], scale: model.scale)
-      if ticket["kind"] == "experience.append" {
+      if ticket["kind"] == "harness.authorize" {
+        Label("L3 · 仅授权本次模型对照外发", systemImage: "lock.shield")
+          .foregroundStyle(Ink.warning)
+      } else if ticket["kind"] == "experience.append" {
         Label("实测经验 · EXPERIENCE.md", systemImage: "list.bullet.clipboard")
       } else if ticket["kind"] == "skill.draft" {
         Label("实测技能 · 仅在本机保存", systemImage: "doc.text")

@@ -171,8 +171,17 @@ export function delegable(value: Bot["autonomy_tier"]): Level {
 export function tier(s: BotStore, j: Job): Bot["autonomy_tier"] {
   return JSON.parse(j.scope_json).effective ?? botFor(s, j.bot_id).autonomy_tier;
 }
-export function authorized(s: BotStore, j: Job, provider: Provider) {
+// Pausing stops admission. In-flight work may finish, and SQL still
+// requires an active bot before accepting any pending decision.
+export function pinnedOwner(s: BotStore, j: Job) {
   const b = botFor(s, j.bot_id);
+  return (
+    (b.status === "active" || b.status === "paused") &&
+    b.auth_generation === j.auth_generation &&
+    sameBinding(j, b)
+  );
+}
+export function authorized(s: BotStore, j: Job, provider: Provider) {
   if (j.parent_job_id) {
     const parent = jobFor(s, j.parent_job_id);
     if (
@@ -183,12 +192,5 @@ export function authorized(s: BotStore, j: Job, provider: Provider) {
     )
       return false;
   }
-  return (
-    // Pausing stops admission. In-flight work may finish, and SQL still
-    // requires an active bot before accepting any pending decision.
-    (b.status === "active" || b.status === "paused") &&
-    b.auth_generation === j.auth_generation &&
-    sameBinding(j, b) &&
-    sameBinding(j, provider.binding(j.provider_id, j.model_id))
-  );
+  return pinnedOwner(s, j) && sameBinding(j, provider.binding(j.provider_id, j.model_id));
 }

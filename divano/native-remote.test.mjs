@@ -502,7 +502,7 @@ NodeTest.test(
     NodeAssert.equal(current.cursor_seq, e.trackSnapshot().cursor_seq);
     NodeAssert.equal(current.daemon_epoch, e.trackSnapshot().daemon_epoch);
     NodeAssert.equal(e.snapshot().tickets.length, 0);
-    NodeAssert.equal(e.s.get("PRAGMA user_version").user_version, 2);
+    NodeAssert.equal(e.s.get("PRAGMA user_version").user_version, 3);
     stream.close();
     const expired = await r.stream({ ...before, daemon_epoch: NodeCrypto.randomUUID() });
     NodeAssert.equal((await expired.next()).resync_required, true);

@@ -42,8 +42,13 @@ struct BotStudio: View {
         let root = group.first(where: { $0["variant"] == "coordinator" })
       else { return GroupedClip(job: job, children: []) }
       guard seen.insert(id).inserted else { return nil }
+      // Both rounds are reserved together. Move the entire row only when the next round starts.
+      let own = group.filter { $0["botId"] == root["botId"] }
+      let started = own.filter { !["queued", "cancelled"].contains($0["status"]) }
+      let round = started.map { $0.count("trialRound") }.max() ?? 0
+      let visible = round > 0 ? round : (own.contains { $0.count("trialRound") == 1 } ? 1 : 0)
       let clips = ["reference", "general", "domain"].compactMap { role in
-        group.first { $0["variant"] == role && $0["botId"] == root["botId"] }
+        own.first { $0["variant"] == role && $0.count("trialRound") == visible }
       }
       return GroupedClip(job: root, children: clips)
     }

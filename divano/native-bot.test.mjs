@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import * as NodeSqlite from "node:sqlite";
 import { migrationV1 } from "../apps/sine/src/bot/migration.ts";
+import { stageText } from "../apps/sine/src/bot/provider.ts";
 import { BotStore } from "../apps/sine/src/bot/store.ts";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { StableFiles } from "../apps/sine/src/bot/watcher.ts";
@@ -72,7 +73,7 @@ NodeTest.test(
     for (let turn = 0; turn < 2; turn++) {
       const s = new BotStore(home);
       try {
-        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 2);
+        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 3);
         NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
         NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
         NodeAssert.equal(s.get("SELECT evo_enabled FROM bots").evo_enabled, 0);
@@ -99,13 +100,13 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "empty v2 initializes all dependencies and directly dispatches a manual job",
+  "empty v3 initializes all dependencies and directly dispatches a manual job",
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
       s = e.s;
     const before = s.get("PRAGMA user_version");
-    NodeAssert.equal(before.user_version, 2);
+    NodeAssert.equal(before.user_version, 3);
     for (const [p, n] of Object.entries({
       foreign_keys: 1,
       busy_timeout: 4000,
@@ -2426,3 +2427,72 @@ for (const point of ["prepared", "published", "foreign"]) {
     },
   );
 }
+
+NodeTest.test(
+  "stageText rejects a tool event or a second thread even if followed by a successful text reply",
+  async (t) => {
+    const f = fixture(t);
+    for (const event of [
+      { type: "item.completed", item: { type: "command_execution" } },
+      { type: "thread.started", thread_id: "other" },
+      { type: "turn.completed" },
+      { type: "tool_call" },
+    ]) {
+      const stub = NodePath.join(f.home, "offline-text");
+      NodeFS.writeFileSync(
+        stub,
+        [
+          "#!/bin/zsh -f",
+          "cat >/dev/null",
+          ...[
+            { type: "thread.started", thread_id: "offline" },
+            event,
+            { type: "item.completed", item: { type: "agent_message", text: "不可信结果" } },
+            { type: "turn.completed" },
+          ].map((value) => "print -r -- '" + JSON.stringify(value) + "'"),
+        ].join("\n") + "\n",
+        { mode: 0o700 },
+      );
+      f.provider.prepare = (j) => stageText(stub, j);
+      const id = f.engine().dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+      await approveLive(f.engine(), id);
+      NodeAssert.equal(f.action(id).status, "outcome_unknown");
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      f.engine().verify(id, f.action(id).action_id, 1, "abort");
+    }
+  },
+);
+
+NodeTest.test(
+  "stageText interrupts an open stream on the first retry or tool frame without waiting for process exit",
+  { timeout: 4000 },
+  async (t) => {
+    const f = fixture(t);
+    const stub = NodePath.join(f.home, "interrupt-text");
+    f.provider.prepare = (j) => stageText(stub, j);
+    for (const bad of [
+      { type: "error", message: "reconnecting" },
+      { type: "item.completed", item: { type: "tool_call" } },
+    ]) {
+      NodeFS.writeFileSync(
+        stub,
+        [
+          "#!/bin/zsh -f",
+          "cat >/dev/null",
+          'print -r -- \'{"type":"thread.started","thread_id":"offline"}\'',
+          'print -r -- \'{"type":"turn.started"}\'',
+          "print -r -- '" + JSON.stringify(bad) + "'",
+          // Keep the pipe open. Only an active process-group kill can end it.
+          "kill -STOP $$",
+        ].join("\n") + "\n",
+        { mode: 0o700 },
+      );
+      const id = f.engine().dispatch({ ...f.input, key: NodeCrypto.randomUUID() });
+      await approveLive(f.engine(), id);
+      NodeAssert.equal(f.action(id).status, "outcome_unknown");
+      NodeAssert.equal(f.job(id).status, "needs_verification");
+      NodeAssert.equal(f.action(id).attempt_count, 1);
+      f.engine().verify(id, f.action(id).action_id, 1, "abort");
+    }
+  },
+);

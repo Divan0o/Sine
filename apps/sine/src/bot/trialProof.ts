@@ -1,10 +1,13 @@
-import type { Job } from "./domain.ts";
+import { jobFor, type Job } from "./domain.ts";
+import { modelState } from "./modelProof.ts";
+import type { Round } from "./modelProtocol.ts";
 import type { Variant } from "./contrast.ts";
 import type { BotStore } from "./store.ts";
 import { hash, need, protocolUUID, stale, text } from "./guards.ts";
 import { harnessText } from "./harnessInput.ts";
 
 type TrialRow = {
+  engine: "deterministic" | "model";
   bot_id: string;
   mode: string;
   budget_k: number;
@@ -25,7 +28,7 @@ type ChildRow = {
 
 // The parent workspace can be retired. Bind the report to durable receipts,
 // not live folders, and never make a mutable ticket status part of the proof.
-const TRIAL_SQL = `SELECT t.bot_id, mode, budget_k, ref_job_id, candidate_ids_json,
+const TRIAL_SQL = `SELECT t.bot_id, engine, mode, budget_k, ref_job_id, candidate_ids_json,
  contrast_summary_md, composed_md, adopted_variant
  FROM harness_trials t JOIN job_runs r ON t.root_job_id=r.job_id AND t.bot_id=r.bot_id
  WHERE trial_id=? AND t.root_job_id=? AND t.status='completed' AND r.depth=0
@@ -49,6 +52,8 @@ export function readTrialProof(
   variants: { id: Variant; output: string }[];
   digest: string;
   adopted: Variant;
+  rounds?: Round[];
+  lesson?: string;
 } {
   need(protocolUUID(trialId) && protocolUUID(rootId), stale);
   const trial = s.get<TrialRow>(TRIAL_SQL, trialId, rootId);
@@ -63,6 +68,45 @@ export function readTrialProof(
     generalId && domainId && new Set([rootId, trial.ref_job_id, generalId, domainId]).size === 4,
     stale,
   );
+  if (trial.engine === "model") {
+    const root = jobFor(s, rootId);
+    const { result, chain } = modelState(s, root);
+    const final = result?.rounds.at(-1);
+    const summary = text(trial.contrast_summary_md, 1200, true);
+    need(
+      result &&
+        final &&
+        result.adopted === trial.adopted_variant &&
+        result.composed === trial.composed_md &&
+        (summary === result.summary || summary.startsWith(result.summary + "\n")),
+      stale,
+    );
+    const variants: { id: Variant; output: string }[] = [
+      { id: "reference", output: final.answers.reference },
+      { id: "general", output: final.answers.general },
+      { id: "domain", output: final.answers.domain },
+      { id: "combined", output: final.composed },
+    ];
+    const digest = hash(
+      JSON.stringify({
+        v: 3,
+        trialId,
+        rootId,
+        chain,
+        summary,
+        result,
+        offer: JSON.parse(root.scope_json).offer,
+      }),
+    );
+    return {
+      summary,
+      variants,
+      digest,
+      adopted: result.adopted,
+      rounds: result.rounds,
+      lesson: result.instruction,
+    };
+  }
   const rows = s.all<ChildRow>(CHILDREN_SQL, rootId, trial.bot_id, trialId);
   need(rows.length === 3, stale);
   const byJob = new Map(rows.map((row) => [row.job_id, row]));

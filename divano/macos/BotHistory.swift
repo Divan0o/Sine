@@ -41,6 +41,9 @@ extension SineItem {
   }
   var verificationNotice: String {
     let prefix = "第 \(count("attempt")) 次执行未取得可靠回执。"
+    if self["actionKind"] == "harness.model" {
+      return prefix + "模型可能已接收输入。请核对服务商记录，本次对照只能中止，不会自动重发。"
+    }
     if !self["trialId"].isEmpty {
       return prefix + "请核对本机内容并保留独立修改。不会自动重写。"
     }
@@ -120,7 +123,8 @@ struct JobEvidence: View {
   private static let actions = [
     "worktree.merge":"合并工作树", "sandbox.run":"沙箱检查", "provider.send":"发送至模型",
     "handoff_escalation":"委派提权", "memory.append":"追加记忆",
-    "harness.probe":"只读行为对照", "experience.append":"追加实测经验",
+    "harness.authorize":"批准本次模型外发", "harness.model":"只读模型对照",
+    "harness.probe":"离线文本对照", "experience.append":"追加实测经验",
     "skill.draft":"保存实测技能", "routine.prompt":"更新例程提示词"
   ]
   private static let states = [

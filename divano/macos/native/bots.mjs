@@ -8,7 +8,7 @@ import {
   pairLifetime,
   privateOrigin,
 } from "./remotePolicy.mjs";
-import { botIssues } from "./botShared.mjs";
+import { botIssues, harnessText } from "./botShared.mjs";
 const messages = {
   ...botIssues,
   unavailable: "无法连接任务库，请核对本机服务。",
@@ -38,6 +38,71 @@ function existingRoom(c, job) {
   // An ambiguous match must not navigate to an unrelated room.
   return matching.length === 1 ? matching[0].id : undefined;
 }
+const pick = (row, keys) =>
+  Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
+const jobKeys = [
+  "id",
+  "prompt",
+  "botId",
+  "threadId",
+  "createdAt",
+  "updatedAt",
+  "routineId",
+  "trialId",
+  "trialRound",
+  "variant",
+  "artifact",
+  "depth",
+  "workspaceMode",
+  "effective",
+  "skip_seven_day_archive",
+  "source",
+  "name",
+  "model",
+  "status",
+  "reply",
+  "issue",
+  "actionId",
+  "actionKind",
+  "attempt",
+  "execution",
+  "receipt",
+];
+const ticketKeys = [
+  "id",
+  "jobId",
+  "title",
+  "rationale",
+  "kind",
+  "card",
+  "expires",
+  "prompt",
+  "model",
+  "name",
+];
+const variants = ["reference", "general", "domain", "combined"];
+const decisions = ["pending", "approved", "rejected", "expired", "revoked", "conflict", "modified"];
+const publications = [
+  ...decisions,
+  "applied",
+  "reconfirm",
+  "cancelled",
+  "failed",
+  "blocked",
+  "needs_verification",
+];
+const targets = ["experience.append", "skill.draft", "memory.append", "routine.prompt"];
+function readable(value, max) {
+  need(typeof value === "string", messages[0]);
+  return harnessText(value.toWellFormed(), max);
+}
+function displayOutputs(items) {
+  need(Array.isArray(items) && items.length === variants.length, messages[0]);
+  return items.map(({ id, output }, i) => {
+    need(id === variants[i], messages[0]);
+    return { id, output: readable(output, 8192) };
+  });
+}
 // Reports are read-only. Never forward the raw RPC object to the Swift pipe.
 function displayTrial(t) {
   need(
@@ -48,6 +113,25 @@ function displayTrial(t) {
       Array.isArray(t.candidateIds) &&
       t.candidateIds.length === 2 &&
       t.candidateIds.every(isUUID),
+    messages[0],
+  );
+  const {
+    engine = "deterministic",
+    authorizationStatus = null,
+    proposalKind = null,
+    proposalStatus = null,
+  } = t;
+  need(
+    ["model", "deterministic"].includes(engine) &&
+      (authorizationStatus === null || decisions.includes(authorizationStatus)) &&
+      (proposalKind === null || targets.includes(proposalKind)) &&
+      (proposalStatus === null || publications.includes(proposalStatus)) &&
+      (t.adopted === null || variants.includes(t.adopted)) &&
+      ["sequential", "parallel"].includes(t.mode) &&
+      [1, 2].includes(t.k) &&
+      ["queued", "running", "completed", "failed", "cancelled"].includes(t.status) &&
+      Number.isSafeInteger(t.createdAt) &&
+      Number.isSafeInteger(t.updatedAt),
     messages[0],
   );
   const {
@@ -64,6 +148,10 @@ function displayTrial(t) {
     updatedAt,
   } = t;
   return {
+    engine,
+    authorizationStatus,
+    proposalKind,
+    proposalStatus,
     id,
     botId,
     rootJobId,
@@ -77,12 +165,41 @@ function displayTrial(t) {
     updatedAt,
   };
 }
+function displayReport(report) {
+  const view = displayTrial(report);
+  if (view.status !== "completed")
+    return { ...view, variants: [], summary: null, rounds: [], lesson: null };
+  const rounds = report.rounds ?? [];
+  need(
+    Array.isArray(rounds) && rounds.length === (view.engine === "model" ? view.k : 0),
+    messages[0],
+  );
+  return {
+    ...view,
+    summary: readable(report.summary, 1200),
+    lesson: report.lesson ? readable(report.lesson, 400) : null,
+    variants: displayOutputs(report.variants),
+    rounds: rounds.map((r, i) => {
+      need(r.round === i + 1 && variants.includes(r.adopted), messages[0]);
+      return {
+        round: r.round,
+        adopted: r.adopted,
+        general: readable(r.general, 480),
+        domain: readable(r.domain, 480),
+        rationale: readable(r.rationale, 2400),
+        variants: displayOutputs(r.variants),
+      };
+    }),
+  };
+}
 const blockedReasons = new Map([
   ["routine_prompt", botIssues[5]],
   ["experience_capacity", botIssues[6]],
   ["library_capacity", botIssues[7]],
 ]);
-function displayJob({ providerThreadId: _thread, statusNote: _note, ...job }) {
+function displayJob(item) {
+  const job = pick(item, jobKeys);
+  if (job.trialId && job.reply) job.reply = readable(job.reply, 8192);
   const issue = job.status === "blocked" && blockedReasons.get(job.issue);
   return issue ? { ...job, statusNote: safeIssue(localError(issue)) } : job;
 }
@@ -141,7 +258,10 @@ class Inbox {
     const snapshot = result.data;
     const replace = reset || result.daemon_epoch !== this.cursor?.daemon_epoch;
     const next = new Map();
-    const tickets = snapshot.tickets.map(({ token, ...ticket }) => {
+    const tickets = snapshot.tickets.map((row) => {
+      const { token } = row;
+      const ticket = pick(row, ticketKeys);
+      if (ticket.kind === "harness.authorize") ticket.prompt = readable(ticket.prompt, 32768);
       need(isUUID(ticket.id) && isUUID(token));
       const old = replace ? null : this.tickets.get(ticket.id);
       const ref = old?.token === token ? old.ref : uuid();
@@ -156,7 +276,14 @@ class Inbox {
     this.c.loggedThreads = new Set([...this.linked, ...this.recent]);
     this.tickets = next;
     this.c.emit("botInbox", {
-      ...snapshot,
+      ...pick(snapshot, [
+        "loggedThreads",
+        "handoffs",
+        "routines",
+        "skills",
+        "bots",
+        "blockedCount",
+      ]),
       reset: replace,
       jobs: snapshot.jobs?.map(displayJob),
       trials: snapshot.trials?.map(displayTrial) ?? [],
@@ -269,13 +396,7 @@ class Inbox {
         need(isUUID(a.trialId), messages[0]);
         const report = await this.c.rpc.request(a.method, { trialId: a.trialId });
         need(report?.id === a.trialId && Array.isArray(report.variants), messages[0]);
-        return {
-          trial: {
-            ...displayTrial(report),
-            summary: report.summary,
-            variants: report.variants.map(({ id, output }) => ({ id, output })),
-          },
-        };
+        return { trial: displayReport(report) };
       }
       case "bots.setStatus":
         need(isUUID(a.botId) && ["active", "paused", "archived"].includes(a.status), messages[0]);
@@ -338,7 +459,9 @@ class Inbox {
         return {
           detail: {
             job: displayJob(detail.job),
-            actions: detail.actions,
+            actions: detail.actions.map((a) =>
+              pick(a, ["kind", "status", "attempt", "receipt", "preview"]),
+            ),
             roomId: existingRoom(this.c, detail.job),
           },
         };

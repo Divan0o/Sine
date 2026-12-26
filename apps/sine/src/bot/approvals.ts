@@ -1,3 +1,5 @@
+import { sameExperience, withExperience } from "./experience.ts";
+import { validAuthorization } from "./modelProof.ts";
 import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
@@ -22,6 +24,7 @@ export type LocalAction = {
   preview: string;
 };
 const titles = {
+  "harness.authorize": "批准将本轮对照输入和中间结果发送至指定模型？",
   "experience.append": "将本次实测经验追加到 EXPERIENCE.md？",
   "memory.append": "将本次实测经验追加到 MEMORY.md？",
   "skill.draft": "将本次实测步骤保存为技能？",
@@ -38,7 +41,9 @@ export function requestApproval(
   op?: LocalAction,
 ) {
   const id = NodeCrypto.randomUUID();
+  const send = !change && !op ? withExperience(j) : j;
   const payload = JSON.stringify({
+    ...(send !== j ? { scope: hash(j.scope_json), preview: send.objective_digest } : {}),
     ...(op
       ? { kind: op.kind, scope: hash(j.scope_json), preview: hash(text(op.preview, 65536, true)) }
       : {}),
@@ -71,21 +76,29 @@ export function requestApproval(
     id,
     j.job_id,
     j.bot_id,
-    op || change ? "L2" : "L3",
+    op?.kind === "harness.authorize" || (!op && !change) ? "L3" : "L2",
     op ? op.kind : change ? "memory.append" : "provider.send",
     title,
-    op
-      ? op.kind === "sandbox.run"
-        ? "当前不能静默执行。批准后仍须通过系统隔离检查。"
-        : "仅批准下方操作。本次授权不会改变助手的默认权限。"
-      : change
-        ? "只在本机写入。加号表示新增行。"
-        : "仅发送下方文字，可能消耗模型额度。",
+    op?.kind === "harness.authorize"
+      ? "仅授权本次模型对照，预计每轮消耗普通任务 3–4 倍额度。超出本轮须重新确认。"
+      : op
+        ? op.kind === "sandbox.run"
+          ? "当前不能静默执行。批准后仍须通过系统隔离检查。"
+          : "仅批准下方操作。本次授权不会改变助手的默认权限。"
+        : change
+          ? "只在本机写入。加号表示新增行。"
+          : "仅发送下方文字，可能消耗模型额度。",
     payload,
     hash(payload),
     change?.base ?? null,
     JSON.stringify(
-      op ? { diff: op.preview } : change ? { diff: change.diff } : { model: j.model_id },
+      op
+        ? { diff: op.preview }
+        : change
+          ? { diff: change.diff }
+          : send !== j
+            ? { model: j.model_id, diff: send.input_prompt }
+            : { model: j.model_id },
     ),
     JSON.stringify(card),
     JSON.stringify(options),
@@ -98,12 +111,15 @@ export function requestApproval(
   transition(s, j, "needs_approval", now);
   if (isTrialJob(j)) {
     const scope = JSON.parse(j.scope_json);
+    const grant = op?.kind === "harness.authorize";
     need(
       op &&
         scope.role === "coordinator" &&
-        scope.offer?.kind === op.kind &&
+        (grant ? scope.modelPlan : scope.offer?.kind === op.kind) &&
         s.run(
-          "UPDATE harness_trials SET proposal_ticket_id=?,updated_at=? WHERE root_job_id=? AND trial_id=? AND status='completed' AND adopted_variant!='reference'",
+          grant
+            ? "UPDATE harness_trials SET authorization_ticket_id=?,updated_at=? WHERE root_job_id=? AND trial_id=? AND engine='model' AND status='queued' AND authorization_ticket_id IS NULL"
+            : "UPDATE harness_trials SET proposal_ticket_id=?,updated_at=? WHERE root_job_id=? AND trial_id=? AND status='completed' AND adopted_variant!='reference'",
           id,
           now,
           j.job_id,
@@ -111,7 +127,7 @@ export function requestApproval(
         ) === 1,
       invalid,
     );
-    s.event("harness_trial", scope.harness, "proposal", now);
+    s.event("harness_trial", scope.harness, grant ? "authorization" : "proposal", now);
   }
   s.event("ticket", id, "pending", now);
 }
@@ -150,6 +166,11 @@ export function decide(
     const t = s.get<Ticket>("SELECT * FROM approval_tickets WHERE ticket_id=?", input.ticketId);
     need(t, stale);
     const j = jobFor(s, t.job_id);
+    const { experience, modelPlan } = JSON.parse(j.scope_json);
+    const grant = t.action_kind === "harness.authorize";
+    if (grant) need(modelPlan && isTrialJob(j), stale);
+    const enriched = t.action_kind === "provider.send" && !!experience;
+    if (enriched || modelPlan) need(typeof request !== "function", stale);
     if (!approved) {
       s.event("ticket", t.ticket_id, status, now);
       transition(s, j, "failed", now, "rejected");
@@ -158,7 +179,10 @@ export function decide(
     if (
       !authorized(s, j, provider) ||
       !validCheckpoint(s, j) ||
-      (isTrialJob(j) && !validTrialProof(s, j))
+      (enriched && !sameExperience(s, j.bot_id, experience)) ||
+      (grant
+        ? !validAuthorization(s, j, t.ticket_id) || !sameExperience(s, j.bot_id, modelPlan.prior)
+        : isTrialJob(j) && !validTrialProof(s, j))
     ) {
       s.run(
         "UPDATE approval_tickets SET status='revoked',decided_via='system_revoke',decided_option_id=NULL WHERE ticket_id=?",
@@ -174,7 +198,7 @@ export function decide(
     const locked =
       memory || t.action_kind === "experience.append" || t.action_kind === "routine.prompt";
     need(locked ? t.base_file_sha256 : local || t.action_kind === "provider.send", invalid);
-    if (trial)
+    if (trial && !grant)
       need(
         local &&
           JSON.parse(j.scope_json).offer?.kind === t.action_kind &&
@@ -187,9 +211,13 @@ export function decide(
         stale,
       );
     need(
-      t.payload_sha256 === hash(t.payload_json) &&
+      (!enriched || JSON.parse(t.preview_json).diff === withExperience(j).input_prompt) &&
+        t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
           JSON.stringify({
+            ...(enriched
+              ? { scope: hash(j.scope_json), preview: withExperience(j).objective_digest }
+              : {}),
             ...(local
               ? {
                   kind: t.action_kind,

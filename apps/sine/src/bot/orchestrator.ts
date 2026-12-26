@@ -1,4 +1,6 @@
 import { recoverTrials } from "./harness.ts";
+import { attachExperience } from "./experience.ts";
+import { runModel } from "./modelRun.ts";
 import { applyDraft } from "./reflection.ts";
 import { claimFolder, WorkspaceCleanup } from "./workspaces.ts";
 import { botViews, pending, recent } from "./projections.ts";
@@ -24,6 +26,7 @@ import {
   botFor,
   jobFor,
   isTrialJob,
+  pinnedOwner,
   sameBinding,
   tier as effectiveTier,
   transition,
@@ -321,12 +324,13 @@ export class BotEngine extends Executions {
         transition(s, j, "blocked", now, "binding");
         return;
       }
+      attachExperience(s, j);
       transition(s, j, "running", now);
       const running = jobFor(s, id);
       requestApproval(s, running, now);
       return running;
     });
-    if (staged) {
+    if (staged && !JSON.parse(staged.scope_json).experience) {
       try {
         this.prepare(staged);
       } catch {
@@ -501,6 +505,7 @@ export class BotEngine extends Executions {
     const trial = isTrialJob(job);
     if (trial || last?.action_kind === "memory.append") {
       if (job.status !== "running" || !last || (trial && job.depth !== 0)) return;
+      if (trial && last.action_kind === "harness.authorize") return runModel(this, last);
       const file = last.action_kind === "experience.append" || last.action_kind === "memory.append";
       need(
         last.ticket_id &&
@@ -629,8 +634,16 @@ export class BotEngine extends Executions {
     )) {
       if (j.status === "queued") this.begin(j.job_id);
       else if (j.status === "needs_approval") {
-        if (!authorized(this.s, j, this.provider) || !validCheckpoint(this.s, j))
-          this.block(j.job_id);
+        const awaitingConsent =
+          isTrialJob(j) &&
+          this.s.get(
+            "SELECT 1 FROM harness_trials WHERE root_job_id=? AND engine='model' AND status='queued'",
+            j.job_id,
+          );
+        const bound = awaitingConsent
+          ? pinnedOwner(this.s, j)
+          : authorized(this.s, j, this.provider);
+        if (!bound || !validCheckpoint(this.s, j)) this.block(j.job_id);
       } else this.schedule(j.job_id);
     }
   }
