@@ -23,9 +23,20 @@ const waves = ["sine", "square", "sawtooth", "noise"];
 
 // Never chmod or adopt an existing user directory. New paths are materialized
 // component by component after the parent has been checked, without symlinks.
+function checkRoot(e: BotEngine, root: string) {
+  const daemon = e.s.root;
+  need(
+    root !== NodeOS.homedir() &&
+      root !== daemon &&
+      !root.startsWith(daemon + "/") &&
+      !daemon.startsWith(root + "/"),
+    badFolder,
+  );
+}
 function rootFor(e: BotEngine) {
   const home = NodeOS.homedir();
   const configured = e.s.settings().bots_root;
+  if (configured) checkRoot(e, configured);
   const parts = configured
     ? [configured]
     : e.s.root === NodePath.join(home, "Library/Application Support/Divano Desk T3/sine-daemon")
@@ -128,11 +139,12 @@ export function setPreferences(e: BotEngine, prefs: { root: string }) {
   need(typeof root === "string" && root.length <= 1024 && !/[\x00-\x1f]/u.test(root), invalid);
   if (root) {
     need(NodePath.isAbsolute(root) && NodePath.resolve(root) === root, invalid);
-    privateDirectoryId(root);
-    need(
-      root !== NodeOS.homedir() && root !== e.s.root && !root.startsWith(e.s.root + "/"),
-      badFolder,
-    );
+    try {
+      privateDirectoryId(root);
+    } catch {
+      need(false, badFolder);
+    }
+    checkRoot(e, root);
     for (const row of e.s.all<{ bot_id: string; parent: string | null }>(
       "SELECT bot_id,parent FROM bots LEFT JOIN bot_folders USING(bot_id)",
     )) {
@@ -212,7 +224,7 @@ export function editLink(e: BotEngine, upstream: string, downstream: string, rem
   });
 }
 
-const thinkingLevels = ["low", "medium", "high", "xhigh"] as const;
+const thinkingLevels = ["default", "low", "medium", "high", "xhigh"] as const;
 type ThinkingLevel = (typeof thinkingLevels)[number];
 const numericTokenRe = /\p{N}+(?:[.,:/_-]\p{N}+)*[%‰]?/gu;
 const contextCaps = [
@@ -224,7 +236,7 @@ const contextCaps = [
 ] as const;
 
 type TurnContext = { shortId: string; message: string; reply: string };
-type LinkContext = { label: string; summary: string };
+type LinkContext = { shortId: string; label: string; summary: string };
 
 function isThinkingLevel(value: unknown): value is ThinkingLevel {
   return typeof value === "string" && (thinkingLevels as readonly string[]).includes(value);
@@ -280,9 +292,10 @@ function buildContextLines(
   ): string[] | null => {
     const lines: string[] = [];
     let omittedTurns = turns.length - turnSlice.length;
-    let omittedLinks = links.length - linkSlice.length;
+    let omittedLinks = 0;
     let truncated = 0;
     let keptItems = 0;
+    const linkStates: string[] = [];
     for (const turn of turnSlice) {
       const msg = truncateSafe(turn.message, caps.msg);
       if (!msg.text) {
@@ -304,19 +317,35 @@ function buildContextLines(
       lines.push(turn.shortId + " 提问 " + msg.text, replyLine);
       keptItems++;
     }
-    for (const link of linkSlice) {
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i]!;
+      if (i >= linkSlice.length) {
+        omittedLinks++;
+        linkStates.push(`${link.shortId} 略去（预算）`);
+        continue;
+      }
       const summary = truncateSafe(link.summary, caps.summary);
       if (!summary.text) {
         omittedLinks++;
+        linkStates.push(`${link.shortId} 略去（无法安全截断）`);
         continue;
       }
-      if (summary.truncated) truncated++;
+      if (summary.truncated) {
+        truncated++;
+        const reason = link.summary.length > contextCaps[0].summary ? "超长" : "预算";
+        linkStates.push(`${link.shortId} 裁剪（${reason}）`);
+      } else {
+        linkStates.push(`${link.shortId} 纳入`);
+      }
       lines.push(link.label + summary.text);
       keptItems++;
     }
     if (keptItems === 0) return null;
+    const headers: string[] = [];
     const note = omissionNote(omittedTurns, omittedLinks, truncated);
-    if (note) lines.unshift(note);
+    if (note) headers.push(note);
+    if (linkStates.length > 0) headers.push("上游：" + linkStates.join("，"));
+    if (headers.length > 0) lines.unshift(...headers);
     return lines.join("\n").length <= budget ? lines : null;
   };
 
@@ -365,7 +394,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
       bot_id: string;
       message: string;
       previous_id: string | null;
-      thinking_level: string;
+      thinking_level: string | null;
       body_only: number;
     }>(
       `SELECT j.job_id,j.bot_id,n.requested_effort thinking_level,n.message,n.previous_id,coalesce(n.body_only,0) body_only
@@ -439,8 +468,10 @@ export function sendTurn(e: BotEngine, p: Turn) {
               need(false, contextUnavailable);
             }
           })();
+          const shortId = "#T-" + String(link.number).padStart(3, "0");
           return {
-            label: "上游 #T-" + String(link.number).padStart(3, "0") + " 摘要 ",
+            shortId,
+            label: "上游 " + shortId + " 摘要 ",
             summary: text(prev.summary_md!, 32768, true),
           };
         });

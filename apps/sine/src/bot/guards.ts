@@ -26,9 +26,9 @@ export const [
   experienceFull,
   libraryFull,
   contextUnavailable,
+  badFolder,
 ] = botIssues;
 export const knownIssues: readonly string[] = botIssues;
-export const badFolder = "隔离目录或文件不安全，操作已停止。";
 
 export function directory(parent: string, ...parts: string[]) {
   need(

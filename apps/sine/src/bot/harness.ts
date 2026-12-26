@@ -320,7 +320,14 @@ export function startTrial(e: BotEngine, raw: unknown): string {
     }
     const trialId = NodeCrypto.randomUUID(),
       now = e.clock();
-    const rootId = e.enqueue({ botId: b.bot_id, key: p.key, prompt: "行为对照" });
+    const rootEffort = "default";
+    const rootId = e.enqueue({
+      botId: b.bot_id,
+      key: p.key,
+      prompt: "行为对照",
+      ...(model ? { thinking_level: rootEffort } : {}),
+    });
+    need(!model || jobFor(e.s, rootId).thinking_level === rootEffort, stale);
     const scope = {
       harness: trialId,
       role: "coordinator",
@@ -331,7 +338,12 @@ export function startTrial(e: BotEngine, raw: unknown): string {
       ...(!model && prior.length ? { experienceDigest: experience?.fileSha256 } : {}),
     };
     const child = (role: Role, title: string, proof: { round: number } | { plan: string }) => {
-      const id = e.enqueue({ botId: b.bot_id, key: NodeCrypto.randomUUID(), prompt: title });
+      const id = e.enqueue({
+        botId: b.bot_id,
+        key: NodeCrypto.randomUUID(),
+        prompt: title,
+        ...(model ? { thinking_level: rootEffort } : {}),
+      });
       e.s.run(
         "UPDATE job_runs SET scope_json=?,parent_job_id=?,root_job_id=?,depth=1 WHERE job_id=?",
         JSON.stringify({ harness: trialId, role, effective: "L0_READONLY", ...proof }),
@@ -340,7 +352,12 @@ export function startTrial(e: BotEngine, raw: unknown): string {
         id,
       );
       const j = jobFor(e.s, id);
-      need(model ? sameBinding(j, b) : authorized(e.s, j, e.provider), stale);
+      need(
+        model
+          ? sameBinding(j, b) && j.thinking_level === rootEffort
+          : authorized(e.s, j, e.provider),
+        stale,
+      );
       saveCheckpoint(e.s, j);
       return id;
     };

@@ -85,12 +85,22 @@ NodeTest.test(
     NodeAssert.equal(look.color, request.color);
     NodeAssert.equal(look.waveform, request.waveform);
     const dir = e.s.vault(original);
+    const exact = "🌊".repeat(30);
+    renameBot(e, { botId: a, name: exact });
+    NodeAssert.equal(botFor(e.s, a).display_name, exact);
+    NodeAssert.throws(() => renameBot(e, { botId: a, name: exact + "x" }));
+    NodeAssert.throws(() => createBot(e, creation({ name: exact + "x" })));
+    renameBot(e, { botId: a, name: request.name });
     NodeAssert.equal(NodeFS.statSync(dir).mode & 0o777, 0o700);
     const root = NodePath.join(f.home, "custom");
     NodeFS.mkdirSync(root, { mode: 0o700 });
     const link = NodePath.join(f.home, "alias");
     NodeFS.symlinkSync(root, link);
     NodeAssert.throws(() => setPreferences(e, { root: link }));
+    NodeAssert.throws(() => setPreferences(e, { root: NodePath.dirname(e.s.root) }));
+    NodeFS.chmodSync(root, 0o755);
+    NodeAssert.throws(() => setPreferences(e, { root }), /隔离目录或文件不安全/u);
+    NodeFS.chmodSync(root, 0o700);
     NodeAssert.throws(() => setPreferences(e, { root: dir }));
     setPreferences(e, { root });
     const b = createBot(e, creation({ name: "复核", color: "#C7A1FA", waveform: "noise" }));
@@ -282,7 +292,9 @@ NodeTest.test(
     NodeAssert.throws(() => editLink(e, a, b, false));
     const row = e.snapshot().jobs.find((j) => j.id === b);
     NodeAssert.equal(row.shortId, "#T-002");
-    NodeAssert.deepEqual(row.connections, [{ id: a, shortId: "#T-001", input: 1 }]);
+    NodeAssert.deepEqual(row.connections, [
+      { id: a, shortId: "#T-001", input: 1, sourceStatus: "available" },
+    ]);
     const req = turn(f, "继续", b);
     const c = sendTurn(e, req);
     NodeAssert.equal(sendTurn(e, req), c);

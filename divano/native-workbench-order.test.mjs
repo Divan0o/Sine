@@ -139,6 +139,14 @@ NodeTest.test(
     const revision = a.revision;
     const b = trackPage(e, { botId, limit: 1, afterId: a.afterId, revision });
     NodeAssert.deepEqual(ids(b), all);
+    const matches = searchTasks(e, b.jobs[1].shortId);
+    NodeAssert.deepEqual(
+      matches.map((item) => item.id),
+      all,
+    );
+    NodeAssert.ok(
+      matches.every((item) => item.trialId === trial && item.status && !("reply" in item)),
+    );
     const c = trackPage(e, { botId, limit: 1, afterId: b.afterId, revision });
     NodeAssert.deepEqual(ids(c), [last]);
     NodeAssert.equal(c.afterId, null);
@@ -185,6 +193,9 @@ NodeTest.test(
     const [hit] = searchTasks(e, "#T-4999");
     NodeAssert.equal(hit.id, lanes[18].at(-1));
     NodeAssert.equal(hit.botId, bots[18]);
+    NodeAssert.equal(hit.status, "completed");
+    NodeAssert.equal(hit.name, "历史标题");
+    NodeAssert.equal(Object.hasOwn(hit, "prompt"), false);
     const anchor = trackPage(e, { botId: hit.botId, anchorId: hit.id });
     NodeAssert.deepEqual(ids(anchor), [hit.id]);
     moveTask(e, {

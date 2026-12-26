@@ -2,6 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
 import { approveLive, fixture, settings } from "./bot-fixture.mjs";
+import { recent } from "../apps/sine/src/bot/projections.ts";
 import { editLink, historyOf, sendTurn } from "../apps/sine/src/bot/workbench.ts";
 
 const turn = (f, prompt, previous = "", botId = f.botId) => ({
@@ -204,5 +205,100 @@ NodeTest.test(
     NodeAssert.equal(f.ticket().prompt, p.prompt);
     NodeAssert.equal(historyOf(e, id).at(-1).message, p.prompt);
     NodeAssert.equal(f.sent.length, 2);
+  },
+);
+
+NodeTest.test(
+  "upstream links outside the recent snapshot keep authoritative sourceStatus without body",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const other = e.configure({ ...settings, slug: "peer", name: "其他" });
+    const src = await complete(f, turn(f, "来源", "", other), "离线来源正文");
+    for (let i = 0; i < 33; i++) await complete(f, turn(f, "填充" + i, "", other), "答" + i);
+    const dst = await complete(f, turn(f, "本轨原文"), "独立答复");
+    editLink(e, src, dst, false);
+    const after = await complete(f, turn(f, "下游任务"), "下游答复");
+    editLink(e, dst, after, false);
+
+    const check = () => {
+      const snap = recent(e.s);
+      NodeAssert.equal(
+        snap.jobs.some((j) => j.id === src),
+        false,
+      );
+      const dstView = snap.jobs.find((j) => j.id === dst);
+      NodeAssert.ok(dstView);
+      const inEdge = dstView.connections.find((c) => c.id === src);
+      const outEdge = dstView.connections.find((c) => c.id === after);
+      NodeAssert.ok(inEdge);
+      NodeAssert.ok(outEdge);
+      NodeAssert.deepEqual(Object.keys(inEdge).sort(), ["id", "input", "shortId", "sourceStatus"]);
+      NodeAssert.equal(Boolean(inEdge.input), true);
+      NodeAssert.equal(inEdge.shortId, "#T-001");
+      NodeAssert.equal(Boolean(outEdge.input), false);
+      NodeAssert.equal(Object.hasOwn(outEdge, "sourceStatus"), false);
+      return inEdge.sourceStatus;
+    };
+
+    NodeAssert.equal(check(), "available");
+    e.s.run("UPDATE job_runs SET summary_md='被改写' WHERE job_id=?", src);
+    NodeAssert.equal(check(), "unverified");
+    e.s.run("UPDATE job_runs SET summary_md='离线来源正文' WHERE job_id=?", src);
+    NodeAssert.equal(check(), "available");
+    e.setStatus({ botId: other, generation: 1, status: "archived" });
+    NodeAssert.equal(check(), "stale");
+  },
+);
+
+NodeTest.test(
+  "assembled prompt lists each upstream shortId as included, truncated, or omitted with reason",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const s1 = await complete(f, turn(f, "来源一"), "甲短");
+    const s2 = await complete(f, turn(f, "来源二"), "乙".repeat(420));
+    const s3 = await complete(f, turn(f, "来源三"), "丙".repeat(150));
+    const s4 = await complete(f, turn(f, "来源四"), "a" + "\u0301".repeat(400));
+    const parent = await complete(f, turn(f, "上问"), "上答");
+    for (const src of [s1, s2, s3, s4]) editLink(e, src, parent, false);
+
+    const normalId = sendTurn(e, turn(f, "核对审批", parent));
+    const normal = e.snapshot().tickets.find((ticket) => ticket.jobId === normalId).prompt;
+    NodeAssert.equal(normal, f.job(normalId).input_prompt);
+    NodeAssert.ok(normal.length <= 4096);
+    NodeAssert.ok(normal.isWellFormed());
+    NodeAssert.ok(normal.endsWith("核对审批"));
+    NodeAssert.ok(
+      normal.includes(
+        "上游：#T-001 纳入，#T-002 裁剪（超长），#T-003 纳入，#T-004 略去（无法安全截断）",
+      ),
+    );
+
+    const midMsg = "中".repeat(3760);
+    const midId = sendTurn(e, turn(f, midMsg, parent));
+    const mid = e.snapshot().tickets.find((ticket) => ticket.jobId === midId).prompt;
+    NodeAssert.equal(mid, f.job(midId).input_prompt);
+    NodeAssert.ok(mid.length <= 4096);
+    NodeAssert.ok(mid.isWellFormed());
+    NodeAssert.ok(mid.endsWith(midMsg));
+    NodeAssert.ok(
+      mid.includes(
+        "上游：#T-001 纳入，#T-002 裁剪（超长），#T-003 裁剪（预算），#T-004 略去（无法安全截断）",
+      ),
+    );
+
+    const tightMsg = "紧".repeat(3860);
+    const tightId = sendTurn(e, turn(f, tightMsg, parent));
+    const tight = e.snapshot().tickets.find((ticket) => ticket.jobId === tightId).prompt;
+    NodeAssert.equal(tight, f.job(tightId).input_prompt);
+    NodeAssert.ok(tight.length <= 4096);
+    NodeAssert.ok(tight.isWellFormed());
+    NodeAssert.ok(tight.endsWith(tightMsg));
+    NodeAssert.ok(
+      tight.includes(
+        "上游：#T-001 纳入，#T-002 裁剪（超长），#T-003 略去（预算），#T-004 略去（预算）",
+      ),
+    );
   },
 );

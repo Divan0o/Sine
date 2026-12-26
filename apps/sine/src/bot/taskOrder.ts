@@ -55,6 +55,10 @@ export type TaskSearchHit = {
   botId: string;
   shortId: string;
   name: string;
+  status: string;
+  trialId: string | null;
+  variant: string | null;
+  trialRound: number | null;
 };
 
 type OrderRow = {
@@ -353,11 +357,23 @@ export function searchTasks(e: BotEngine, query: string): TaskSearchHit[] {
 
   const number = /^#?t-(\d+)$/iu.exec(q)?.[1];
   return e.s.all<TaskSearchHit>(
-    `SELECT j.job_id id,j.bot_id botId,printf('#T-%03d',n.number) shortId,j.title name
-     FROM job_runs j JOIN task_numbers n USING(job_id) JOIN bots b USING(bot_id)
-     WHERE n.number=? OR instr(lower(printf('#T-%03d',n.number)),lower(?))
-       OR instr(lower(j.title),lower(?)) OR instr(lower(b.display_name),lower(?))
-     ORDER BY n.number DESC LIMIT 32`,
+    `WITH hits AS (
+       SELECT j.job_id, j.root_job_id, n.number, json_extract(j.scope_json,'$.harness') trial
+       FROM job_runs j JOIN task_numbers n USING(job_id) JOIN bots b USING(bot_id)
+       WHERE n.number=? OR instr(lower(printf('#T-%03d',n.number)),lower(?))
+         OR instr(lower(j.title),lower(?)) OR instr(lower(b.display_name),lower(?))
+       ORDER BY n.number DESC LIMIT 32
+     ), members AS (
+       SELECT job_id, number FROM hits UNION ALL
+       SELECT j.job_id, h.number FROM hits h JOIN job_runs j ON j.root_job_id=h.root_job_id
+         AND json_extract(j.scope_json,'$.harness')=h.trial WHERE h.trial IS NOT NULL
+     )
+     SELECT j.job_id id, j.bot_id botId,printf('#T-%03d',n.number) shortId, j.title name, j.status,
+       json_extract(j.scope_json,'$.harness') trialId, json_extract(j.scope_json,'$.role') variant,
+       json_extract(j.scope_json,'$.round') trialRound
+     FROM (SELECT job_id,max(number) rank FROM members GROUP BY job_id) m
+     JOIN job_runs j USING(job_id) JOIN task_numbers n USING(job_id)
+     ORDER BY m.rank DESC,n.number`,
     number ?? null,
     q,
     q,

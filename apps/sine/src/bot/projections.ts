@@ -100,23 +100,68 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.thinking_level,j.depth,j.
    FROM job_runs j JOIN task_numbers n ON j.job_id=n.job_id LEFT JOIN action_executions a ON a.rowid=(
      SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
 
+type SourceStatus = Exclude<JobView["sourceStatus"], null | undefined>;
+type RawConnection = JobView["connections"][number];
+
+function verifiedSourceStatus(
+  state: JobView["sourceStatus"],
+  reply: string | null,
+): JobView["sourceStatus"] {
+  if (state !== "available") return state;
+  try {
+    harnessText(reply, trialLimits.input);
+    return "available";
+  } catch {
+    return "unverified";
+  }
+}
+
 export function jobs(s: BotStore, query: string, ...args: (string | number)[]) {
-  return s.all<JobView>(jobSelect + " " + query, ...args).map((j) => {
-    let sourceStatus = j.sourceStatus;
-    if (sourceStatus === "available") {
-      try {
-        harnessText(j.reply, trialLimits.input);
-      } catch {
-        sourceStatus = "unverified";
+  const rows = s.all<JobView>(jobSelect + " " + query, ...args).map((j) => ({
+    row: j,
+    connections: JSON.parse(String(j.connections)) as RawConnection[],
+  }));
+  const upstreamIds = [
+    ...new Set(
+      rows.flatMap(({ connections }) =>
+        connections.filter((c) => Boolean(c.input)).map((c) => c.id),
+      ),
+    ),
+  ];
+  const upstreamStatus = new Map<string, SourceStatus>();
+  if (upstreamIds.length > 0) {
+    for (const src of s.all<{
+      id: string;
+      state: JobView["sourceStatus"];
+      reply: string | null;
+      archived: number;
+    }>(
+      `SELECT j.job_id id,${sourceStatusSql} state,j.summary_md reply,
+         EXISTS(SELECT 1 FROM bots b WHERE b.bot_id=j.bot_id AND b.status='archived') archived
+       FROM job_runs j
+       WHERE j.job_id IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(upstreamIds),
+    )) {
+      // Links use the continuation's text policy, not Harness's shorter input limit.
+      let state: SourceStatus = src.archived ? "stale" : (src.state ?? "unverified");
+      if (state === "available") {
+        try {
+          text(src.reply, 32768, true);
+        } catch {
+          state = "unverified";
+        }
       }
+      upstreamStatus.set(src.id, state);
     }
-    return {
-      ...j,
-      connections: JSON.parse(String(j.connections)),
-      sourceStatus,
-      providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
-    };
-  });
+  }
+  return rows.map(({ row: j, connections }) => ({
+    ...j,
+    connections: connections.map((c) =>
+      c.input ? { ...c, sourceStatus: upstreamStatus.get(c.id) ?? "unverified" } : c,
+    ),
+    sourceStatus: verifiedSourceStatus(j.sourceStatus, j.reply),
+    providerThreadId: protocolUUID(j.providerThreadId) ? j.providerThreadId : null,
+  }));
 }
 function logged(items: readonly JobView[]) {
   return [

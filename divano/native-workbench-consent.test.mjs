@@ -229,6 +229,7 @@ NodeTest.test(
     await approveLive(e, root);
     await Promise.all(e.active.values());
     NodeAssert.equal(f.job(root).status, "completed");
+    NodeAssert.equal(f.job(root).thinking_level, "default");
     NodeAssert.deepEqual(
       calls,
       Array.from({ length: 5 }, () => [
@@ -507,7 +508,7 @@ NodeTest.test(
       ].join("\n") + "\n",
       { mode: 0o700 },
     );
-    for (const level of ["high", "low", undefined]) {
+    for (const level of ["high", "low", "default", undefined]) {
       const p = turn(f, level);
       const id = sendTurn(e, p);
       const dir = f.job(id).workspace_path;
@@ -518,7 +519,10 @@ NodeTest.test(
       assertTextCommand(args, f.binding.model_id);
       NodeAssert.ok(!args.includes(p.prompt));
       const flags = args.filter((value) => value.startsWith("model_reasoning_effort="));
-      NodeAssert.deepEqual(flags, level ? ["model_reasoning_effort=" + JSON.stringify(level)] : []);
+      NodeAssert.deepEqual(
+        flags,
+        level && level !== "default" ? ["model_reasoning_effort=" + JSON.stringify(level)] : [],
+      );
       NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "input"), "utf8"), p.prompt);
       NodeAssert.equal(f.job(id).summary_md, "已整理");
       NodeAssert.deepEqual(previews.at(-1), [id, "处理中"]);
@@ -532,7 +536,7 @@ NodeTest.test(
     NodeAssert.equal(f.action(missing).receipt_json, null);
     await f.restart();
     NodeAssert.equal(f.job(missing).status, "failed");
-    NodeAssert.equal(previews.length, 3);
+    NodeAssert.equal(previews.length, 4);
   },
 );
 
@@ -605,3 +609,68 @@ NodeTest.test(
     NodeAssert.equal(f.sent.length, 0);
   },
 );
+
+NodeTest.test(
+  "explicit default is distinct from legacy null and unsupported efforts never silently downgrade",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const legacyInput = turn(f, undefined);
+    const legacyId = sendTurn(e, legacyInput);
+    NodeAssert.equal(f.job(legacyId).thinking_level, "medium");
+    NodeAssert.equal(
+      e.s.get("SELECT requested_effort FROM task_numbers WHERE job_id=?", legacyId)
+        .requested_effort,
+      null,
+    );
+    NodeAssert.equal(sendTurn(e, legacyInput), legacyId);
+    NodeAssert.throws(() => sendTurn(e, { ...legacyInput, thinking_level: "default" }));
+    NodeAssert.throws(() => sendTurn(e, { ...legacyInput, thinking_level: "medium" }));
+
+    f.provider.efforts = () => ["low", "high"];
+    const defaultInput = turn(f, "default");
+    const defaultId = sendTurn(e, defaultInput);
+    NodeAssert.equal(f.job(defaultId).thinking_level, "default");
+    NodeAssert.equal(
+      e.s.get("SELECT requested_effort FROM task_numbers WHERE job_id=?", defaultId)
+        .requested_effort,
+      "default",
+    );
+    NodeAssert.equal(JSON.parse(ticketFor(e.s, defaultId).payload_json).thinking_level, "default");
+    NodeAssert.equal(sendTurn(e, defaultInput), defaultId);
+    NodeAssert.throws(() => sendTurn(e, { ...defaultInput, thinking_level: undefined }));
+    NodeAssert.throws(() => sendTurn(e, { ...defaultInput, thinking_level: "low" }));
+    NodeAssert.ok(validCheckpoint(e.s, f.job(defaultId)));
+
+    // Omission remains the v4 protocol. New UI always sends "default" explicitly.
+    NodeAssert.throws(() => sendTurn(e, turn(f, "medium")));
+    f.provider.efforts = () => [];
+    NodeAssert.throws(() => sendTurn(e, turn(f, "low")));
+    const emptyCatalogDefault = sendTurn(e, turn(f, "default"));
+    NodeAssert.equal(f.job(emptyCatalogDefault).thinking_level, "default");
+  },
+);
+
+for (const [label, efforts] of [
+  ["cold catalog", undefined],
+  ["warm catalog", () => ["low", "high"]],
+  ["empty catalog", () => []],
+]) {
+  NodeTest.test(`model trial freezes explicit default on ${label} and children match root`, (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    f.provider.efforts = efforts;
+    const trial = startTrial(e, modelRequest(f, { botId: f.botId }));
+    const root = e.s.get(
+      "SELECT root_job_id FROM harness_trials WHERE trial_id=?",
+      trial,
+    ).root_job_id;
+    const rows = e.s.all("SELECT job_id, thinking_level FROM job_runs WHERE root_job_id=?", root);
+    NodeAssert.ok(rows.length > 1);
+    NodeAssert.equal(f.job(root).thinking_level, "default");
+    for (const row of rows) {
+      NodeAssert.equal(row.thinking_level, "default");
+      NodeAssert.ok(validCheckpoint(e.s, f.job(row.job_id)));
+    }
+  });
+}

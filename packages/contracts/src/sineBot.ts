@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import { Rpc, RpcGroup } from "effect/rpc";
 
 // Deliberately separate from the general server and remote RPC catalog.
+const levels = ["low", "medium", "high", "xhigh"] as const;
+const sourceStatus = Schema.Literals(["available", "stale", "unverified"]);
 const settings = {
   name: Schema.String,
   slug: Schema.String,
@@ -11,7 +13,7 @@ const settings = {
   files: Schema.Boolean,
   sandbox: Schema.optional(Schema.Boolean),
   controlled: Schema.optional(Schema.Boolean),
-  thinking_level: Schema.optional(Schema.Literals(["low", "medium", "high", "xhigh"])),
+  thinking_level: Schema.optional(Schema.Literals(levels)),
   fanout: Schema.optional(Schema.Int),
 };
 const result = Schema.Struct({
@@ -92,7 +94,12 @@ const jobView = Schema.Struct({
   previousId: optionalText,
   message: optionalText,
   connections: Schema.Array(
-    Schema.Struct({ id: Schema.String, shortId: Schema.String, input: Schema.Int }),
+    Schema.Struct({
+      id: Schema.String,
+      shortId: Schema.String,
+      input: Schema.Int,
+      sourceStatus: Schema.optional(sourceStatus),
+    }),
   ),
   prompt: Schema.String,
   botId: Schema.String,
@@ -117,9 +124,7 @@ const jobView = Schema.Struct({
   issue: optionalText,
   actionId: optionalText,
   actionKind: optionalText,
-  sourceStatus: Schema.optional(
-    Schema.NullOr(Schema.Literals(["available", "stale", "unverified"])),
-  ),
+  sourceStatus: Schema.optional(Schema.NullOr(sourceStatus)),
   providerThreadId: optionalText,
   attempt: Schema.NullOr(Schema.Number),
   execution: optionalText,
@@ -280,6 +285,10 @@ export const SineBotRpcGroup = RpcGroup.make(
           botId: Schema.String,
           shortId: Schema.String,
           name: Schema.String,
+          status: Schema.String,
+          trialId: optionalText,
+          variant: optionalText,
+          trialRound: Schema.NullOr(Schema.Int),
         }),
       ),
     ),
@@ -305,7 +314,7 @@ export const SineBotRpcGroup = RpcGroup.make(
     payload: Schema.Struct({
       ...owner,
       previous: Schema.String,
-      thinking_level: settings.thinking_level,
+      thinking_level: Schema.optional(Schema.Literals(["default", ...levels])),
       bodyOnly: Schema.optional(Schema.Boolean),
       prompt: Schema.String,
       key: Schema.String,
