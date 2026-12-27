@@ -113,7 +113,6 @@ struct BotCreation: View {
   @SineState private var color = ""
   @SineState private var lastPayload: CreatePayload?
   @SineState private var requestKey = ""
-  @SineState private var didStartCreating = false
 
 
   private struct CreatePayload: Equatable {
@@ -245,16 +244,6 @@ struct BotCreation: View {
     .onChange(of: provider) { oldValue, newValue in
       if oldValue != newValue {
         selectedModel = ""
-      }
-    }
-    .onChange(of: bots.busy) { wasCreating, isCreating in
-      if isCreating {
-        didStartCreating = true
-      } else if wasCreating && didStartCreating {
-        didStartCreating = false
-        if bots.issue.isEmpty && model.online && !model.isAwaitingReconnectState {
-          dismiss()
-        }
       }
     }
   }

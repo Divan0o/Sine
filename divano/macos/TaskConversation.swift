@@ -20,7 +20,6 @@ struct TaskConversation: View {
   @SineState private var rename = false
   @SineState private var name = ""
   @SineState private var readingTurn: SineItem?
-  @SineState private var bodyOnlyMirror: [String: Bool] = [:]
   @SineState private var pendingAnchor = ""
   @SineState private var pendingCount = 0
 
@@ -35,20 +34,38 @@ struct TaskConversation: View {
   private var rawTargetJob: SineItem? {
     guard !bots.target.isEmpty else { return nil }
     if let live = bots.cachedJob(bots.target) {
+      let hasProgress = live["status"] == "running" && !progress.text.isEmpty
+      if !hasProgress && bots.history.isEmpty { return live }
       var row = live.raw
-      if let turn = bots.history.last, turn.id == live.id {
+      let execId = actualJobId
+      if let turn = bots.history.last, let execId, turn.id == execId {
         for key in ["message","reply"] where !turn[key].isEmpty { row[key] = turn[key] }
       }
-      if live["status"] == "running" && !progress.text.isEmpty { row["partial"] = progress.text }
+      if hasProgress { row["partial"] = progress.text }
       return SineItem(row)
     }
-    if let detailJob = bots.detail?.child("job"), detailJob.id == bots.target { return detailJob }
+    if let detailJob = bots.detail?.child("job"), !detailJob.id.isEmpty {
+      if detailJob.id == bots.target
+        || (!detailJob["cardId"].isEmpty && detailJob["cardId"] == bots.target)
+        || (bots.executionId(for: bots.target) == detailJob.id) {
+        return detailJob
+      }
+    }
     return nil
   }
 
   private var job: SineItem? {
     guard let item = rawTargetJob, item["botId"] == bot.id else { return nil }
     return item
+  }
+
+  private var actualJobId: String? { bots.executionId(for: bots.target) }
+
+  private func executionItem(for job: SineItem, id: String) -> SineItem {
+    guard job.id != id else { return job }
+    var raw = job.raw
+    raw["id"] = id
+    return SineItem(raw)
   }
 
   private var targetMismatch: Bool {
@@ -61,8 +78,13 @@ struct TaskConversation: View {
     return job["status"] == "waiting"
   }
 
+  private var isEmptyCard: Bool {
+    guard !isExplicitNew, let job else { return false }
+    return job["status"] == "waiting" || actualJobId == nil
+  }
+
   private var canContinue: Bool {
-    guard !isWorker, let job else { return false }
+    guard !isWorker, let job, actualJobId != nil else { return false }
     return job["status"] == "completed" && job["trialId"].isEmpty
   }
 
@@ -79,17 +101,9 @@ struct TaskConversation: View {
     return Binding(
       get: { bots.composer.isBodyOnly(key) },
       set: { enabled in
-        if bots.composer.setBodyOnly(enabled, for: key) {
-          bodyOnlyMirror[key] = enabled
-        } else {
-          bodyOnlyMirror[key] = bots.composer.isBodyOnly(key)
-        }
+        _ = bots.composer.setBodyOnly(enabled, for: key)
       }
     )
-  }
-
-  private var bodyOnlyValue: Bool {
-    bodyOnlyMirror[draftKey] ?? bots.composer.isBodyOnly(draftKey)
   }
 
   private var matchedModel: SineItem? {
@@ -107,10 +121,15 @@ struct TaskConversation: View {
   private var turns: [SineItem] {
     var seen = Set<String>()
     var rows = [SineItem]()
-    for item in bots.history where item["botId"] == bot.id && item.id != job?.id {
+    let currentExecId = actualJobId ?? ""
+    let job = self.job
+    for item in bots.history where item["botId"] == bot.id && item.id != job?.id && item.id != currentExecId {
       if seen.insert(item.id).inserted { rows.append(item) }
     }
-    if let job, seen.insert(job.id).inserted { rows.append(job) }
+    if let job {
+      let key = currentExecId.isEmpty ? job.id : currentExecId
+      if seen.insert(key).inserted { rows.append(job) }
+    }
     return rows
   }
 
@@ -134,21 +153,25 @@ struct TaskConversation: View {
           detail: nil
         )
       } else if isWorker {
-        if let job, job["status"] == "completed", job["reply"].contains("diff --git ") {
-          WorkerPatchButton(model: model, bots: bots, jobId: job.id).id(job.id)
-        } else if let job, job["status"] == "completed" {
+        if let job, let execId = actualJobId, job["status"] == "completed", job["reply"].contains("diff --git ") {
+          WorkerPatchButton(model: model, bots: bots, jobId: execId).id(execId)
+        } else if let job, job["status"] == "completed", actualJobId != nil {
           Text("仅建议 · 未检测到可核对的 Git 补丁").font(.caption).foregroundStyle(Ink.sub)
+        } else if job != nil, actualJobId == nil {
+          Text("空任务卡 · 暂无执行记录").font(.caption).foregroundStyle(Ink.sub)
         }
         readOnlyFooter(
           icon: "person.badge.shield.checkmark",
           title: "Worker · 接收委派与已授权表单",
           detail: "Worker Bot 不支持直派新任务或续聊。"
         )
-      } else if isWaitingReceiver {
+      } else if isWaitingReceiver || isEmptyCard {
         readOnlyFooter(
-          icon: "tray.and.arrow.down",
-          title: "等待接收中 · 仅查看",
-          detail: "当前空接收卡处于等待状态，暂不支持直派或续聊。"
+          icon: isWaitingReceiver ? "tray.and.arrow.down" : "doc",
+          title: isWaitingReceiver ? "等待接收中 · 仅查看" : "空任务卡 · 暂无执行记录",
+          detail: isWaitingReceiver
+            ? "当前空接收卡处于等待状态，暂不支持直派或续聊。"
+            : "此任务卡尚无实际执行记录，相关操作已禁用。"
         )
       } else {
         TaskComposer(
@@ -162,6 +185,7 @@ struct TaskConversation: View {
           targetLoaded: job != nil,
           targetMismatch: targetMismatch,
           targetJob: job,
+          targetExecId: actualJobId,
           hasUpstreamLinks: !upstreamEdges.isEmpty,
           validUpstreamCount: validUpstreamCount,
           supportedProvider: BotChoice.providers.contains(bot["provider"]),
@@ -175,9 +199,6 @@ struct TaskConversation: View {
     }
     .frame(minWidth: 216, maxWidth: .infinity, maxHeight: .infinity)
     .background(Ink.page)
-    .onChange(of: draftKey, initial: true) { _, key in
-      bodyOnlyMirror[key] = bots.composer.isBodyOnly(key)
-    }
     .onChange(of: bot.id) { _, _ in
       rename = false
       name = ""
@@ -265,9 +286,13 @@ struct TaskConversation: View {
                 ForEach(saved, id: \.self) { id in
                   let snippet = String((bots.drafts[id] ?? "").prefix(28))
                   let attachCount = bots.composer.attachmentList(id).count
+                  let hasExpired = bots.composer.hasExpiredAttachments(id)
+                  let attachSuffix = attachCount > 0
+                    ? (hasExpired ? " (\(attachCount)附件·已过期)" : " (\(attachCount)附件)")
+                    : ""
                   let label = !snippet.isEmpty
-                    ? (attachCount > 0 ? "\(snippet) (\(attachCount)附件)" : snippet)
-                    : "附件草稿 (\(attachCount))"
+                    ? snippet + attachSuffix
+                    : (hasExpired ? "附件草稿 (\(attachCount)·已过期)" : "附件草稿 (\(attachCount))")
                   Button(label) {
                     bots.composer.selectDraft(id, for: bot.id)
                     bots.clearReader()
@@ -429,9 +454,10 @@ struct TaskConversation: View {
           if !isExplicitNew && !targetMismatch {
           if bots.canLoadOlder {
             Button {
+              guard let execId = actualJobId, let first = bots.history.first else { return }
               pendingAnchor = turns.first?.id ?? ""
               pendingCount = turns.count
-              bots.older(model)
+              bots.send(model, "workbench.history", ["jobId": execId, "beforeId": first.id])
             } label: {
               HStack(spacing: 6) {
                 if bots.busy && !pendingAnchor.isEmpty {
@@ -442,7 +468,7 @@ struct TaskConversation: View {
               .frame(maxWidth: .infinity)
             }
             .buttonStyle(QuietButton(hot: true))
-            .disabled(bots.busy || !model.online)
+            .disabled(bots.busy || !model.online || actualJobId == nil || bots.history.isEmpty)
           }
           if let job {
             TaskLinks(
@@ -450,7 +476,7 @@ struct TaskConversation: View {
               bots: bots,
               job: job,
               canContinue: canContinue,
-              bodyOnly: bodyOnlyValue,
+              drafts: bots.composer, draftKey: draftKey,
               validUpstreamCount: validUpstreamCount
             ).disabled(readOnly)
           } else {
@@ -537,7 +563,13 @@ struct TaskConversation: View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
         if bots.busy { ProgressView().controlSize(.mini) }
-        Text(bots.busy ? "正在读取任务详情…" : "尚未取得此任务详情，草稿仍保持在当前任务。")
+        Text(
+          bots.busy
+            ? "正在读取任务详情…"
+            : (actualJobId == nil
+              ? "此任务卡暂无实际执行记录，无法读取详情。"
+              : "尚未取得此任务详情，草稿仍保持在当前任务。")
+        )
           .font(.system(size: 12))
           .foregroundStyle(Ink.sub)
       }
@@ -559,11 +591,11 @@ struct TaskConversation: View {
 
   private var reloadTargetButton: some View {
     Button("重新读取") {
-      guard !bots.target.isEmpty else { return }
-      bots.send(model, "jobs.get", ["jobId": bots.target])
+      guard let execId = actualJobId else { return }
+      bots.send(model, "jobs.get", ["jobId": execId])
     }
     .buttonStyle(QuietButton(pad: 6))
-    .disabled(bots.busy || !model.online || bots.target.isEmpty)
+    .disabled(bots.busy || !model.online || actualJobId == nil)
   }
 
   private var newTaskButton: some View {
@@ -652,8 +684,11 @@ struct TaskConversation: View {
         }
       }
       if ["completed", "failed", "needs_verification"].contains(job["status"]) {
-        JobEvidenceSection(model: model, bots: bots, job: job)
-          .id(job.verificationKey)
+        if let execId = actualJobId {
+          let execJob = executionItem(for: job, id: execId)
+          JobEvidenceSection(model: model, bots: bots, job: execJob)
+            .id(execJob.verificationKey)
+        }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -666,19 +701,23 @@ struct TaskConversation: View {
         .buttonStyle(QuietButton(hot: true, pad: 6))
     }
     if ["running", "queued", "needs_approval", "blocked"].contains(job["status"]) && job["trialId"].isEmpty {
+      let execId = actualJobId
       Button("取消任务") {
-        bots.send(model, "jobs.cancel", ["jobId": job.id])
+        guard let execId else { return }
+        bots.send(model, "jobs.cancel", ["jobId": execId])
       }
       .buttonStyle(QuietButton(pad: 6))
-      .disabled(bots.jobBusy(job.id) || !model.online)
+      .disabled(execId == nil || bots.jobBusy(execId ?? "") || !model.online)
     }
   }
 
   @ViewBuilder
   private func trialButtons(_ job: SineItem) -> some View {
     if job.canImprove(with:bot) {
+      let execId = actualJobId
       Button("改进回答…") {
-        var fields = HarnessEngine.model.input("", jobId: job.id, adopt: "auto")
+        guard let execId else { return }
+        var fields = HarnessEngine.model.input("", jobId: execId, adopt: "auto")
         fields.merge(bot.ownerFields) { _, value in value }
         fields["once"] = true
         fields["target"] = "EXPERIENCE.md"
@@ -687,7 +726,7 @@ struct TaskConversation: View {
         bots.send(model, "harness.startTrial", fields)
       }
       .help(HarnessEngine.model.cost(1, readOnly: bot.trackGate == .read))
-      .disabled(bots.jobBusy(job.id) || !model.online)
+      .disabled(execId == nil || bots.jobBusy(execId ?? "") || !model.online)
     }
     Button("对照记录") {
       bots.comparing = true
@@ -737,6 +776,7 @@ private struct TaskComposer: View {
   let targetLoaded: Bool
   let targetMismatch: Bool
   let targetJob: SineItem?
+  let targetExecId: String?
   let hasUpstreamLinks: Bool
   let validUpstreamCount: Int
   let supportedProvider: Bool
@@ -762,6 +802,7 @@ private struct TaskComposer: View {
   private var committedAttachments: [DraftAttachment] { composer.attachmentList(draftKey) }
   private var pendingItems: [PendingDraftAttachment] { composer.pendingList(draftKey) }
   private var hasAnyAttachments: Bool { !committedAttachments.isEmpty || !pendingItems.isEmpty }
+  private var hasExpiredAttachments: Bool { composer.hasExpiredAttachments(draftKey) }
   private var hasActiveAttachments: Bool {
     !committedAttachments.isEmpty || composer.hasActivePendingAttachments(draftKey)
   }
@@ -776,11 +817,18 @@ private struct TaskComposer: View {
     effortLevels.contains(where: { $0.id == storedEffort }) ? storedEffort : ""
   }
 
+  private var isAntigravity: Bool { bot["provider"] == "antigravity" }
   private var inactive: Bool { bot["status"] != "active" }
   private var modelOffline: Bool { !online || matchedModel == nil }
+  private var isEmptyTargetCard: Bool {
+    guard !isExplicitNew, let targetJob else { return false }
+    return targetJob["status"] == "waiting" || (targetExecId?.isEmpty != false)
+  }
   private var canContinueTarget: Bool {
-    guard let targetJob else { return false }
-    return targetJob["status"] == "completed" && targetJob["trialId"].isEmpty && bots.history.last?.id == targetJob.id
+    guard let targetJob, let targetExecId, !targetExecId.isEmpty else { return false }
+    return targetJob["status"] == "completed"
+      && targetJob["trialId"].isEmpty
+      && (bots.history.last?.id == targetJob.id || bots.history.last?.id == targetExecId)
   }
   private var canSendTarget: Bool { isExplicitNew || canContinueTarget }
   private var canLinkExistingTask: Bool {
@@ -790,15 +838,20 @@ private struct TaskComposer: View {
   private var canAddAttachments: Bool {
     supportedProvider && !bodyOnly && attachmentCount < DraftAttachmentLimits.maxCount
   }
+  private var canAddImages: Bool {
+    canAddAttachments && !isAntigravity
+  }
 
   private var sendDisabled: Bool {
     !supportedProvider
       || inactive
       || (!storedEffort.isEmpty && effectiveEffort.isEmpty)
       || modelOffline
+      || isEmptyTargetCard
       || !canSendTarget
       || busy
       || isStagingAttachments
+      || hasExpiredAttachments
       || (bodyOnly && !committedAttachments.isEmpty)
       || currentText.trimmed.isEmpty
       || currentText.utf16.count > 4096
@@ -813,6 +866,7 @@ private struct TaskComposer: View {
   }
 
   private func submit() {
+    guard !composer.refreshExpiredAttachmentIssues(for: draftKey) else { return }
     guard !sendDisabled else { return }
     bots.sendTurn(
       model,
@@ -833,22 +887,63 @@ private struct TaskComposer: View {
       && !model.isAuthorizingOrConfirming
   }
 
-  private func enqueueURLs(_ urls: [URL]) {
+  private func isImageURL(_ url: URL) -> Bool {
+    if DraftAttachmentSanitizer.isLikelyImageURL(url) { return true }
+    if !url.pathExtension.isEmpty,
+      let type = UTType(filenameExtension: url.pathExtension),
+      type.conforms(to: .image)
+    {
+      return true
+    }
+    return false
+  }
+
+  private func enqueueURLs(_ urls: [URL], for key: String? = nil) {
     guard !urls.isEmpty else { return }
     guard supportedProvider else { return }
-    composer.enqueueAttachmentURLs(urls, for: draftKey, canSend: canDispatchStage) { prepared in
+    let targetKey = key ?? draftKey
+    let acceptedURLs: [URL]
+    let rejectedImage: Bool
+    if isAntigravity {
+      acceptedURLs = urls.filter { !isImageURL($0) }
+      rejectedImage = acceptedURLs.count != urls.count
+      if acceptedURLs.isEmpty {
+        composer.attachmentIssues[targetKey] = WorkbenchDrafts.antigravityImageUnsupportedMessage
+        return
+      }
+    } else {
+      acceptedURLs = urls
+      rejectedImage = false
+    }
+    composer.enqueueAttachmentURLs(
+      acceptedURLs,
+      for: targetKey,
+      allowImages: !isAntigravity,
+      canSend: canDispatchStage
+    ) { prepared in
       bots.send(model, "workbench.stageAttachment", prepared.rpcFields())
+    }
+    if rejectedImage {
+      composer.attachmentIssues[targetKey] = WorkbenchDrafts.antigravityImageUnsupportedMessage
     }
   }
 
   private func enqueuePastedImage(_ data: Data, mime: String) {
     guard supportedProvider else { return }
+    if isAntigravity {
+      composer.attachmentIssues[draftKey] = WorkbenchDrafts.antigravityImageUnsupportedMessage
+      return
+    }
     composer.enqueuePastedImage(data, mime: mime, for: draftKey, canSend: canDispatchStage) { prepared in
       bots.send(model, "workbench.stageAttachment", prepared.rpcFields())
     }
   }
 
   private func openAttachmentPanel(imagesOnly: Bool) {
+    if imagesOnly && isAntigravity {
+      composer.attachmentIssues[draftKey] = WorkbenchDrafts.antigravityImageUnsupportedMessage
+      return
+    }
     guard canAddAttachments else { return }
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
@@ -859,14 +954,15 @@ private struct TaskComposer: View {
     panel.prompt = "添加"
     panel.message = imagesOnly
       ? "选择单帧 PNG 或 JPEG 图片（≤12MP，单件 ≤8 MiB）"
-      : "选择 PNG/JPEG 图片或 UTF-8 文本（最多 6 件，总 ≤16 MiB）"
+      : (isAntigravity
+        ? "Antigravity 暂不支持图片附件，请选择 UTF-8 文本（最多 6 件，总 ≤16 MiB）"
+        : "选择 PNG/JPEG 图片或 UTF-8 文本（最多 6 件，总 ≤16 MiB）")
     if imagesOnly {
       panel.allowedContentTypes = [.png, .jpeg]
     } else {
-      var types: [UTType] = [
-        .png, .jpeg, .utf8PlainText, .plainText, .text, .sourceCode,
-        .json, .commaSeparatedText, .xml,
-      ]
+      var types: [UTType] = isAntigravity
+        ? [.utf8PlainText, .plainText, .text, .sourceCode, .json, .commaSeparatedText, .xml]
+        : [.png, .jpeg, .utf8PlainText, .plainText, .text, .sourceCode, .json, .commaSeparatedText, .xml]
       if let yaml = UTType(filenameExtension: "yaml") { types.append(yaml) }
       if let yml = UTType(filenameExtension: "yml") { types.append(yml) }
       if let log = UTType(filenameExtension: "log") { types.append(log) }
@@ -889,7 +985,13 @@ private struct TaskComposer: View {
     let fileProviders = providers.filter {
       $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
     }
-    guard !fileProviders.isEmpty else { return false }
+    if fileProviders.isEmpty {
+      if isAntigravity && providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
+        composer.attachmentIssues[draftKey] = WorkbenchDrafts.antigravityImageUnsupportedMessage
+        return true
+      }
+      return false
+    }
 
     let key = draftKey
     let group = DispatchGroup()
@@ -921,9 +1023,7 @@ private struct TaskComposer: View {
     group.notify(queue: .main) {
       let urls = collector.urls
       guard !urls.isEmpty else { return }
-      composer.enqueueAttachmentURLs(urls, for: key, canSend: canDispatchStage) { prepared in
-        bots.send(model, "workbench.stageAttachment", prepared.rpcFields())
-      }
+      enqueueURLs(urls, for: key)
     }
     return true
   }
@@ -941,6 +1041,7 @@ private struct TaskComposer: View {
   private var statusHint: String {
     if !supportedProvider { return "来源已停用 · 仅查看" }
     if !composer.issue.isEmpty { return composer.issue }
+    if hasExpiredAttachments { return WorkbenchDrafts.expiredAttachmentMessage }
     if !attachmentIssue.isEmpty { return attachmentIssue }
     if bodyOnly && !committedAttachments.isEmpty { return "仅发正文与附件互斥，请移除附件或关闭仅发正文" }
     if !storedEffort.isEmpty && effectiveEffort.isEmpty { return "原思考强度不可用，请重新选择。" }
@@ -984,6 +1085,7 @@ private struct TaskComposer: View {
 
   private var statusIsWarning: Bool {
     !attachmentIssue.isEmpty
+      || hasExpiredAttachments
       || !composer.issue.isEmpty
       || (bodyOnly && !committedAttachments.isEmpty)
       || currentText.utf16.count > 4096
@@ -1045,7 +1147,7 @@ private struct TaskComposer: View {
           placeholder: placeholder,
           composer: composer,
           submit: submit,
-          onPasteFiles: enqueueURLs,
+          onPasteFiles: { enqueueURLs($0) },
           onPasteImage: enqueuePastedImage,
           onDragHover: { hovering in isTextDropHovered = hovering }
         )
@@ -1066,7 +1168,7 @@ private struct TaskComposer: View {
             lineWidth: dropHighlighted ? 1.5 : 1
           )
       )
-      .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
+      .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted, perform: handleDrop)
 
       HStack(spacing: 4) {
         if isStagingAttachments {
@@ -1084,13 +1186,20 @@ private struct TaskComposer: View {
     .padding(.horizontal, 8)
     .padding(.bottom, 8)
     .padding(.top, 4)
+    .onAppear {
+      _ = composer.refreshExpiredAttachmentIssues(for: draftKey)
+    }
     .onChange(of: online) { _, isOnline in
       composer.handleOnlineChanged(isOnline)
+      if isOnline {
+        _ = composer.refreshExpiredAttachmentIssues(for: draftKey)
+      }
     }
-    .onChange(of: draftKey) { _, _ in
+    .onChange(of: draftKey) { _, newKey in
       isDropTargeted = false
       isTextDropHovered = false
       linkingFromMenu = false
+      _ = composer.refreshExpiredAttachmentIssues(for: newKey)
     }
   }
 
@@ -1103,14 +1212,30 @@ private struct TaskComposer: View {
         ForEach(pendingItems) { item in
           pendingChip(item)
         }
+        if hasExpiredAttachments {
+          Button("移除过期附件") {
+            composer.removeExpiredAttachments(for: draftKey)
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 10.5, weight: .medium))
+          .foregroundStyle(Ink.warning)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 4)
+          .background(Ink.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
       }
       .padding(.vertical, 1)
     }
   }
 
   private func committedChip(_ item: DraftAttachment) -> some View {
-    HStack(spacing: 4) {
-      if let thumb = composer.attachmentThumbnails[item.id], let nsImage = NSImage(data: thumb) {
+    let expired = composer.isAttachmentExpired(item.id)
+    return HStack(spacing: 4) {
+      if expired {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 10.5))
+          .foregroundStyle(Ink.warning)
+      } else if let thumb = composer.attachmentThumbnails[item.id], let nsImage = NSImage(data: thumb) {
         Image(nsImage: nsImage)
           .resizable()
           .scaledToFill()
@@ -1123,9 +1248,15 @@ private struct TaskComposer: View {
       }
       Text(verbatim: item.name)
         .font(.system(size: 10.5, weight: .medium))
+        .foregroundStyle(expired ? Ink.warning : Ink.text)
         .lineLimit(1)
         .truncationMode(.middle)
         .frame(maxWidth: 96, alignment: .leading)
+      if expired {
+        Text("已过期")
+          .font(.system(size: 9.5, weight: .semibold))
+          .foregroundStyle(Ink.warning)
+      }
       Button {
         composer.removeAttachment(item.id, for: draftKey)
       } label: {
@@ -1139,12 +1270,15 @@ private struct TaskComposer: View {
     }
     .padding(.horizontal, 6)
     .padding(.vertical, 4)
-    .background(Ink.chip, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .background(
+      expired ? Ink.warning.opacity(0.1) : Ink.chip,
+      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .stroke(Ink.hairline, lineWidth: 1)
+        .stroke(expired ? Ink.warning.opacity(0.45) : Ink.hairline, lineWidth: 1)
     )
-    .help("\(item.name) · \(item.sizeLabel)")
+    .help(expired ? "\(item.name) · 已超过 30 分钟失效，请移除后重新添加" : "\(item.name) · \(item.sizeLabel)")
   }
 
   private func pendingChip(_ item: PendingDraftAttachment) -> some View {
@@ -1212,9 +1346,9 @@ private struct TaskComposer: View {
         Button {
           openAttachmentPanel(imagesOnly: true)
         } label: {
-          Label("图片…", systemImage: "photo")
+          Label(isAntigravity ? "图片…（Antigravity 暂不支持）" : "图片…", systemImage: "photo")
         }
-        .disabled(!canAddAttachments)
+        .disabled(!canAddImages)
 
         Button {
           DispatchQueue.main.async { linkingFromMenu = true }
@@ -1405,7 +1539,8 @@ private struct TaskLinks: View {
   @ObservedObject var bots: BotSlice
   let job: SineItem
   let canContinue: Bool
-  let bodyOnly: Bool
+  @ObservedObject var drafts: WorkbenchDrafts
+  let draftKey: String
   let validUpstreamCount: Int
 
   private func edit(_ a: String, _ b: String, _ remove: Bool) {
@@ -1460,7 +1595,7 @@ private struct TaskLinks: View {
       }
       if !edges.isEmpty {
         let note: String = {
-          if bodyOnly && validUpstreamCount > 0 {
+          if validUpstreamCount > 0 && drafts.isBodyOnly(draftKey) {
             return "已勾选仅发正文，下次发送不附带上游摘要。"
           }
           if canContinue && validUpstreamCount > 0 {

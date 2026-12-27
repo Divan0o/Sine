@@ -40,6 +40,10 @@ import UniformTypeIdentifiers
   @Published private(set) var issue = ""
   @Published private(set) var hasUnsaved = false
 
+  static let stagedAttachmentTTL: TimeInterval = 30 * 60
+  static let expiredAttachmentMessage = "暂存附件已超过 30 分钟并失效，请移除旧附件或重新添加后再发送。"
+  static let antigravityImageUnsupportedMessage = "Antigravity 暂不支持图片附件，请改用 UTF-8 文本文件。"
+
   private nonisolated static let coalesceInterval: TimeInterval = 0.4
   private nonisolated static let fileName = "drafts.json"
   private nonisolated static let maxFileBytes = 2 * 1024 * 1024
@@ -58,6 +62,7 @@ import UniformTypeIdentifiers
     var submissions: [String: String]?
     var bodyOnly: [String: Bool]?
     var attachments: [String: [DraftAttachment]]?
+    var attachmentStagedAt: [String: TimeInterval]?
   }
 
   private struct Snapshot: Sendable {
@@ -72,7 +77,7 @@ import UniformTypeIdentifiers
   }
 
   private enum LoadOutcome: Sendable {
-    case loaded(Payload)
+    case loaded(Payload, modifiedAt: TimeInterval)
     case missing
     case failed(String)
   }
@@ -122,9 +127,9 @@ import UniformTypeIdentifiers
       }
       defer { close(dirFD) }
       switch Self.inspectAndRead(dirFD: dirFD) {
-      case .success(let (payload, identity)):
+      case .success(let (payload, identity, modifiedAt)):
         lastIdentity = identity
-        return .loaded(payload)
+        return .loaded(payload, modifiedAt: modifiedAt)
       case .failure(let failure):
         if failure.missing { return .missing }
         if failure.permanent {
@@ -233,7 +238,7 @@ import UniformTypeIdentifiers
       // Retrying an unsafe target must never adopt another writer's file as
       // our own baseline. Check the content as well as the inode before rename.
       switch Self.inspectAndRead(dirFD: dirFD) {
-      case .success(let (_, identity)) where identity == lastIdentity: return nil
+      case .success(let (_, identity, _)) where identity == lastIdentity: return nil
       case .failure(let failure) where failure.missing && lastIdentity == nil: return nil
       case .failure(let failure) where !failure.missing: return failure
       default: return Failure(message: "草稿文件已被修改，已保留现有文件及内存草稿。", permanent: true)
@@ -435,7 +440,7 @@ import UniformTypeIdentifiers
       return .success(fd)
     }
 
-    private static func inspectAndRead(dirFD: Int32) -> Result<(Payload, FileIdentity), Failure> {
+    private static func inspectAndRead(dirFD: Int32) -> Result<(Payload, FileIdentity, TimeInterval), Failure> {
       var pre = stat()
       if fstatat(dirFD, WorkbenchDrafts.fileName, &pre, AT_SYMLINK_NOFOLLOW) != 0 {
         if errno == ENOENT {
@@ -472,7 +477,14 @@ import UniformTypeIdentifiers
       else {
         return .failure(Failure(message: WorkbenchDrafts.malformedIssue, permanent: true))
       }
-      return .success((payload, FileIdentity(dev: post.st_dev, ino: post.st_ino, digest: SHA256.hash(data: data))))
+      let modifiedAt =
+        TimeInterval(post.st_mtimespec.tv_sec)
+        + TimeInterval(post.st_mtimespec.tv_nsec) / 1_000_000_000
+      return .success((
+        payload,
+        FileIdentity(dev: post.st_dev, ino: post.st_ino, digest: SHA256.hash(data: data)),
+        modifiedAt
+      ))
     }
 
     private static func decodePayload(_ data: Data) -> Payload? {
@@ -481,6 +493,7 @@ import UniformTypeIdentifiers
       }
       let allowedKeys: Set<String> = [
         "version", "newTasks", "texts", "efforts", "submissions", "bodyOnly", "attachments",
+        "attachmentStagedAt",
       ]
       guard object.keys.allSatisfy({ allowedKeys.contains($0) }),
         let versionNumber = object["version"] as? NSNumber,
@@ -492,7 +505,8 @@ import UniformTypeIdentifiers
         let efforts = stringDictionary(object["efforts"], requireUUID: false),
         let submissions = stringDictionary(object["submissions"] ?? [:], requireUUID: true),
         let bodyOnly = boolDictionary(object["bodyOnly"] ?? [:]),
-        let attachments = attachmentDictionary(object["attachments"] ?? [:])
+        let attachments = attachmentDictionary(object["attachments"] ?? [:]),
+        let attachmentStagedAt = timestampDictionary(object["attachmentStagedAt"] ?? [:])
       else { return nil }
       // Reject conflicting bodyOnly + attachments entries on disk.
       for (key, items) in attachments where !items.isEmpty && bodyOnly[key] == true {
@@ -505,8 +519,26 @@ import UniformTypeIdentifiers
         efforts: efforts,
         submissions: submissions,
         bodyOnly: bodyOnly.isEmpty ? nil : bodyOnly,
-        attachments: attachments.isEmpty ? nil : attachments
+        attachments: attachments.isEmpty ? nil : attachments,
+        attachmentStagedAt: attachmentStagedAt.isEmpty ? nil : attachmentStagedAt
       )
+    }
+
+    private static func timestampDictionary(_ value: Any?) -> [String: TimeInterval]? {
+      guard let dict = value as? [String: Any] else { return nil }
+      var result: [String: TimeInterval] = [:]
+      result.reserveCapacity(dict.count)
+      for (key, raw) in dict {
+        guard !key.isEmpty,
+          UUID(uuidString: key) != nil,
+          let num = raw as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID()
+        else { return nil }
+        let ts = num.doubleValue
+        guard ts.isFinite, ts > 0 else { return nil }
+        result[key] = ts
+      }
+      return result
     }
 
     private static func boolDictionary(_ value: Any?) -> [String: Bool]? {
@@ -624,6 +656,9 @@ import UniformTypeIdentifiers
   private var uploadQueue: [String] = []
   private var preparedUploads: [String: PreparedDraftAttachment] = [:]
   private var cancelledUploadKeys = Set<String>()
+  private var sanitizingUploadKeys = Set<String>()
+  private var disallowedImageUploadKeys = Set<String>()
+  private var attachmentStagedAt: [String: TimeInterval] = [:]
   private var activeUploadKey: String?
   private var activeStageDispatch: ((PreparedDraftAttachment) -> Void)?
   private var activeCanSend: (() -> Bool)?
@@ -649,7 +684,7 @@ import UniformTypeIdentifiers
       self.store = store
       let outcome = ioQueue.sync { store.load() }
       switch outcome {
-      case .loaded(let payload):
+      case .loaded(let payload, let modifiedAt):
         loading = true
         newTaskIds = payload.newTasks
         texts = payload.texts
@@ -657,6 +692,26 @@ import UniformTypeIdentifiers
         submissions = payload.submissions ?? [:]
         bodyOnlyModes = payload.bodyOnly ?? [:]
         attachments = payload.attachments ?? [:]
+        let now = Date()
+        let fallbackTime = modifiedAt.isFinite && modifiedAt > 0 ? modifiedAt : 0
+        let savedTimes = payload.attachmentStagedAt ?? [:]
+        for (key, list) in attachments {
+          var hasExpired = false
+          for item in list {
+            let stagedAt = savedTimes[item.id] ?? fallbackTime
+            attachmentStagedAt[item.id] = stagedAt
+            if stagedAt <= 0
+              || !stagedAt.isFinite
+              || now.timeIntervalSince1970 - stagedAt >= Self.stagedAttachmentTTL
+            {
+              hasExpired = true
+            }
+          }
+          if hasExpired {
+            attachmentIssues[key] = Self.expiredAttachmentMessage
+            submissions.removeValue(forKey: key)
+          }
+        }
         loading = false
       case .missing:
         break
@@ -735,6 +790,57 @@ import UniformTypeIdentifiers
     (attachments[key] ?? []).reduce(0) { $0 + $1.size }
   }
 
+  func isAttachmentExpired(_ attachmentId: String, at now: Date = Date()) -> Bool {
+    guard let stagedAt = attachmentStagedAt[attachmentId] else { return false }
+    guard stagedAt.isFinite, stagedAt > 0 else { return true }
+    return now.timeIntervalSince1970 - stagedAt >= Self.stagedAttachmentTTL
+  }
+
+  func expiredAttachments(for key: String, at now: Date = Date()) -> [DraftAttachment] {
+    (attachments[key] ?? []).filter { isAttachmentExpired($0.id, at: now) }
+  }
+
+  func hasExpiredAttachments(_ key: String, at now: Date = Date()) -> Bool {
+    (attachments[key] ?? []).contains { isAttachmentExpired($0.id, at: now) }
+  }
+
+  @discardableResult
+  func refreshExpiredAttachmentIssues(for key: String, at now: Date = Date()) -> Bool {
+    if hasExpiredAttachments(key, at: now) {
+      if attachmentIssues[key] != Self.expiredAttachmentMessage {
+        attachmentIssues[key] = Self.expiredAttachmentMessage
+      }
+      if submissions[key] != nil {
+        submissions.removeValue(forKey: key)
+        markDirty()
+      }
+      return true
+    }
+    if attachmentIssues[key] == Self.expiredAttachmentMessage {
+      attachmentIssues[key] = nil
+    }
+    return false
+  }
+
+  func removeExpiredAttachments(for key: String, at now: Date = Date()) {
+    guard var list = attachments[key] else { return }
+    let expiredIDs = Set(list.filter { isAttachmentExpired($0.id, at: now) }.map(\.id))
+    guard !expiredIDs.isEmpty else { return }
+    list.removeAll { expiredIDs.contains($0.id) }
+    if list.isEmpty {
+      attachments.removeValue(forKey: key)
+    } else {
+      attachments[key] = list
+    }
+    for id in expiredIDs {
+      attachmentThumbnails.removeValue(forKey: id)
+      attachmentStagedAt.removeValue(forKey: id)
+    }
+    if attachmentIssues[key] == Self.expiredAttachmentMessage {
+      attachmentIssues[key] = nil
+    }
+  }
+
   func pendingList(_ key: String) -> [PendingDraftAttachment] { pendingAttachments[key] ?? [] }
 
   func hasActivePendingAttachments(_ key: String) -> Bool {
@@ -787,11 +893,18 @@ import UniformTypeIdentifiers
       attachments[key] = list
     }
     attachmentThumbnails.removeValue(forKey: attachmentId)
-    attachmentIssues[key] = nil
+    attachmentStagedAt.removeValue(forKey: attachmentId)
+    attachmentIssues[key] = hasExpiredAttachments(key) ? Self.expiredAttachmentMessage : nil
   }
 
   func removePendingAttachment(_ uploadKey: String, for draftKey: String) {
-    cancelledUploadKeys.insert(uploadKey)
+    let isSanitizing = sanitizingUploadKeys.contains(uploadKey)
+    if isSanitizing {
+      cancelledUploadKeys.insert(uploadKey)
+    } else {
+      cancelledUploadKeys.remove(uploadKey)
+      disallowedImageUploadKeys.remove(uploadKey)
+    }
     preparedUploads.removeValue(forKey: uploadKey)
     uploadQueue.removeAll { $0 == uploadKey }
     if var list = pendingAttachments[draftKey] {
@@ -806,7 +919,7 @@ import UniformTypeIdentifiers
       activeUploadKey = nil
       pumpUploadQueue()
     }
-    attachmentIssues[draftKey] = nil
+    attachmentIssues[draftKey] = hasExpiredAttachments(draftKey) ? Self.expiredAttachmentMessage : nil
   }
 
   private static let attachmentQueue = DispatchQueue(label:"sine.drafts.sanitize", qos:.userInitiated)
@@ -814,6 +927,7 @@ import UniformTypeIdentifiers
   func enqueueAttachmentURLs(
     _ urls: [URL],
     for draftKey: String,
+    allowImages: Bool = true,
     canSend: @escaping () -> Bool,
     stage: @escaping (PreparedDraftAttachment) -> Void
   ) {
@@ -824,7 +938,7 @@ import UniformTypeIdentifiers
     }
     activeCanSend = canSend
     activeStageDispatch = stage
-    attachmentIssues[draftKey] = nil
+    attachmentIssues[draftKey] = hasExpiredAttachments(draftKey) ? Self.expiredAttachmentMessage : nil
 
     let remaining = DraftAttachmentLimits.maxCount
       - attachmentList(draftKey).count
@@ -850,6 +964,10 @@ import UniformTypeIdentifiers
         estimatedSize: 0,
         status: .sanitizing
       )
+      sanitizingUploadKeys.insert(uploadKey)
+      if !allowImages {
+        disallowedImageUploadKeys.insert(uploadKey)
+      }
       pendingAttachments[draftKey, default: []].append(item)
       Self.attachmentQueue.async { [weak self] in
         let result = DraftAttachmentSanitizer.sanitizeFileURL(url, draftKey: draftKey, key: uploadKey)
@@ -874,7 +992,7 @@ import UniformTypeIdentifiers
     }
     activeCanSend = canSend
     activeStageDispatch = stage
-    attachmentIssues[draftKey] = nil
+    attachmentIssues[draftKey] = hasExpiredAttachments(draftKey) ? Self.expiredAttachmentMessage : nil
 
     let remaining = DraftAttachmentLimits.maxCount
       - attachmentList(draftKey).count
@@ -898,6 +1016,7 @@ import UniformTypeIdentifiers
       estimatedSize: 0,
       status: .sanitizing
     )
+    sanitizingUploadKeys.insert(uploadKey)
     pendingAttachments[draftKey, default: []].append(item)
 
     let declaredType: UTType? = mime == DraftAttachmentMime.imageJPEG ? .jpeg : .png
@@ -920,11 +1039,21 @@ import UniformTypeIdentifiers
     uploadKey: String,
     draftKey: String
   ) {
+    sanitizingUploadKeys.remove(uploadKey)
+    let disallowImages = disallowedImageUploadKeys.remove(uploadKey) != nil
     if cancelledUploadKeys.remove(uploadKey) != nil { return }
     switch result {
     case .failure(let error):
       markPendingFailed(uploadKey, draftKey: draftKey, message: error.localizedDescription)
     case .success(let prepared):
+      if disallowImages && prepared.isImage {
+        markPendingFailed(
+          uploadKey,
+          draftKey: draftKey,
+          message: Self.antigravityImageUnsupportedMessage
+        )
+        return
+      }
       if isBodyOnly(draftKey) {
         markPendingFailed(
           uploadKey,
@@ -964,6 +1093,7 @@ import UniformTypeIdentifiers
       let nextKey = uploadQueue.removeFirst()
       guard let prepared = preparedUploads[nextKey], !cancelledUploadKeys.contains(nextKey) else {
         preparedUploads.removeValue(forKey: nextKey)
+        cancelledUploadKeys.remove(nextKey)
         continue
       }
       guard activeCanSend?() == true else {
@@ -987,21 +1117,9 @@ import UniformTypeIdentifiers
 
   @discardableResult
   func completeActiveStaging(response: SineItem) -> Bool {
-    let hintedKey = response["key"]
-    let uploadKey = (!hintedKey.isEmpty && preparedUploads[hintedKey] != nil)
-      ? hintedKey
-      : activeUploadKey
-    guard let uploadKey else { return false }
-    if activeUploadKey == uploadKey { activeUploadKey = nil }
+    let uploadKey = response["key"]
+    guard let prepared = takeActiveUpload(uploadKey) else { return false }
     defer { pumpUploadQueue() }
-
-    guard let prepared = preparedUploads.removeValue(forKey: uploadKey) else {
-      cancelledUploadKeys.remove(uploadKey)
-      return false
-    }
-    if cancelledUploadKeys.remove(uploadKey) != nil {
-      return true
-    }
     guard let attachment = DraftAttachmentSanitizer.validateStagedReceipt(response, against: prepared) else {
       markPendingFailed(
         uploadKey,
@@ -1046,6 +1164,7 @@ import UniformTypeIdentifiers
       }
     }
     if !current.contains(where: { $0.id == attachment.id }) {
+      attachmentStagedAt[attachment.id] = Date().timeIntervalSince1970
       attachments[prepared.draftKey, default: []].append(attachment)
       if let thumb = prepared.thumbnailData {
         attachmentThumbnails[attachment.id] = thumb
@@ -1055,26 +1174,27 @@ import UniformTypeIdentifiers
         }
       }
     }
-    attachmentIssues[prepared.draftKey] = nil
+    attachmentIssues[prepared.draftKey] = hasExpiredAttachments(prepared.draftKey)
+      ? Self.expiredAttachmentMessage
+      : nil
     return true
+  }
+
+  // Only the dispatched key can consume a prepared payload. Cancelling it releases
+  // its bytes immediately, so a late reply cannot dequeue a different draft.
+  private func takeActiveUpload(_ key: String) -> PreparedDraftAttachment? {
+    guard !key.isEmpty, key == activeUploadKey, let item = preparedUploads.removeValue(forKey: key)
+      else { return nil }
+    activeUploadKey = nil
+    return item
   }
 
   @discardableResult
   func failActiveStaging(key: String, message: String) -> Bool {
-    let uploadKey = (!key.isEmpty && preparedUploads[key] != nil) ? key : activeUploadKey
-    guard let uploadKey else { return false }
-    if activeUploadKey == uploadKey { activeUploadKey = nil }
+    guard let prepared = takeActiveUpload(key) else { return false }
     defer { pumpUploadQueue() }
-
-    guard let prepared = preparedUploads.removeValue(forKey: uploadKey) else {
-      cancelledUploadKeys.remove(uploadKey)
-      return false
-    }
-    if cancelledUploadKeys.remove(uploadKey) != nil {
-      return true
-    }
     markPendingFailed(
-      uploadKey,
+      key,
       draftKey: prepared.draftKey,
       message: message.isEmpty ? "附件暂存失败，请移除后重试。" : message
     )
@@ -1096,6 +1216,15 @@ import UniformTypeIdentifiers
         markPendingFailed(uploadKey, draftKey: prepared.draftKey, message: "连接已断开，附件未上传。")
       }
     }
+    if !preparedUploads.isEmpty {
+      let leftovers = preparedUploads
+      preparedUploads.removeAll()
+      for (uploadKey, prepared) in leftovers {
+        markPendingFailed(uploadKey, draftKey: prepared.draftKey, message: "连接已断开，附件未上传。")
+      }
+    }
+    // Retain cancel markers only for sanitizations still running in the background.
+    cancelledUploadKeys.formIntersection(sanitizingUploadKeys)
   }
 
   private func updatePending(
@@ -1119,6 +1248,7 @@ import UniformTypeIdentifiers
   }
 
   func submissionKey(_ key: String, fields: Data) -> String? {
+    if refreshExpiredAttachmentIssues(for: key) { return nil }
     if submissions[key] == nil {
       submissions[key] = UUID().uuidString.lowercased()
       markDirty()
@@ -1157,7 +1287,10 @@ import UniformTypeIdentifiers
     if efforts[key] != nil { efforts.removeValue(forKey: key) }
     if attachments[key] != nil {
       if let removed = attachments.removeValue(forKey: key) {
-        for item in removed { attachmentThumbnails.removeValue(forKey: item.id) }
+        for item in removed {
+          attachmentThumbnails.removeValue(forKey: item.id)
+          attachmentStagedAt.removeValue(forKey: item.id)
+        }
       }
     }
     if bodyOnlyModes[key] != nil { bodyOnlyModes.removeValue(forKey: key) }
@@ -1203,6 +1336,10 @@ import UniformTypeIdentifiers
     let compactTasks = newTaskIds.filter { !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }
     let compactBodyOnly = bodyOnlyModes.filter { !$0.key.isEmpty && $0.value }
     let compactAttachments = attachments.filter { !$0.key.isEmpty && !$0.value.isEmpty }
+    let activeAttachmentIDs = Set(compactAttachments.values.flatMap { $0.map(\.id) })
+    let compactStagedAt = attachmentStagedAt.filter {
+      activeAttachmentIDs.contains($0.key) && $0.value.isFinite && $0.value > 0
+    }
     let compactSubmissions = submissions.filter {
       compactTexts[$0.key] != nil || compactAttachments[$0.key] != nil
     }
@@ -1215,7 +1352,8 @@ import UniformTypeIdentifiers
         efforts: compactEfforts,
         submissions: compactSubmissions.isEmpty ? nil : compactSubmissions,
         bodyOnly: compactBodyOnly.isEmpty ? nil : compactBodyOnly,
-        attachments: compactAttachments.isEmpty ? nil : compactAttachments
+        attachments: compactAttachments.isEmpty ? nil : compactAttachments,
+        attachmentStagedAt: compactStagedAt.isEmpty ? nil : compactStagedAt
       ))
   }
 

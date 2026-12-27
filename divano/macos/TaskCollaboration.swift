@@ -83,6 +83,15 @@ struct TaskCollaboration: View {
   @SineState private var formConstraints = ""
   @SineState private var includeResult = true
   @SineState private var newWork = false
+  @SineState private var project: URL?
+  @SineState private var projectBase = ""
+  @SineState private var projectPaths = ""
+  private var allowedPaths: [String] {
+    projectPaths.split(whereSeparator: \.isNewline).map { String($0).trimmed }
+  }
+  private var developerTargets: Bool {
+    !selectedEdges.isEmpty && selectedEdges.allSatisfy { botById($0["targetBot"])?["role"] == "worker" }
+  }
 
   // Inbox & rounds
   @SineState private var inboxFilter: InboxFilter = .all
@@ -98,6 +107,7 @@ struct TaskCollaboration: View {
   @SineState private var activeSubmitSlot = ""
   @SineState private var activeRetrySlot = ""
   @SineState private var receiptBaseline = ""
+  @SineState private var awaitingPostReceiptSync = false
 
   private var availableBots: [SineItem] {
     bots.tracks(solo: "")
@@ -212,6 +222,9 @@ struct TaskCollaboration: View {
   private var canConfigureTrigger: Bool {
     guard onlineReady, !bots.busy, !sourceCardId.isEmpty else { return false }
     if !editingEdgeId.isEmpty {
+      guard let editing = bots.routes.first(where: { $0.id == editingEdgeId }),
+        editing["mode"] != "reference", editing["status"] != "removed"
+      else { return false }
       return !targetCardId.isEmpty || !targetBotId.isEmpty
     }
     if useNewCard {
@@ -220,9 +233,17 @@ struct TaskCollaboration: View {
     return !targetCardId.isEmpty && targetCardId != sourceCardId
   }
 
+  private var routeVersions: String {
+    bots.routes.map { "\($0.id)@\($0.count("revision")):\($0["status"]):\($0["mode"])" }.joined(separator: ",")
+  }
+
   private var canSubmitForm: Bool {
     guard onlineReady, !bots.busy, !isSourceWorker, !sourceDeliveryJobId.isEmpty else { return false }
     guard !selectedEdges.isEmpty else { return false }
+    if project != nil {
+      guard developerTargets, !newWork, [40,64].contains(projectBase.trimmed.count),
+            projectBase.trimmed.allSatisfy(\.isHexDigit), (1...8).contains(allowedPaths.count) else { return false }
+    }
     if formTitle.trimmed.isEmpty || formGoal.trimmed.isEmpty { return false }
     return true
   }
@@ -263,6 +284,9 @@ struct TaskCollaboration: View {
     .onChange(of: bots.formTarget) { _, _ in syncExternalPrefill() }
     .onChange(of: bots.formBot) { _, _ in syncExternalPrefill() }
     .onChange(of: sourceCardId) { _, _ in
+      project = nil
+      projectPaths = ""
+      projectBase = ""
       if isSourceWorker { newWork = false }
       let valid = Set(sourceRoutes.map(\.id))
       selectedEdgeIds = selectedEdgeIds.intersection(valid)
@@ -270,16 +294,25 @@ struct TaskCollaboration: View {
         selectedEdgeIds.insert(first.id)
       }
     }
-    .onChange(of: bots.formReceipt) { _, newReceipt in
-      handleReceiptChange(newReceipt)
+    .onChange(of: bots.formReceiptSeq) { _, _ in
+      handleReceiptChange(bots.formReceipt, method: bots.formReceiptMethod)
     }
-    .onChange(of: bots.formRows.map(\.id)) { _, _ in
+    .onChange(of: routeVersions) { _, _ in
+      handleRoutesChanged()
+    }
+    .onChange(of: bots.formRows.map(\.roundRowKey)) { _, _ in
       seedExpandedRoundsIfNeeded()
     }
-    .onChange(of: inspectCardId) { _, _ in
-      expandedRounds.removeAll()
-      expandedBodies.removeAll()
-      expandedReplies.removeAll()
+    .onChange(of: inspectCardId) { oldId, newId in
+      guard oldId != newId else { return }
+      if !expandedRounds.isEmpty { expandedRounds.removeAll() }
+      if !expandedBodies.isEmpty { expandedBodies.removeAll() }
+      if !expandedReplies.isEmpty { expandedReplies.removeAll() }
+      if resolveConfirm != nil { resolveConfirm = nil }
+      if retryConfirm != nil { retryConfirm = nil }
+      if bots.formRoundsCardId != newId {
+        bots.clearRounds(cardId: newId)
+      }
     }
     .confirmationDialog(
       triggerConfirm?.isRemove == true ? "移除触发连线？" : "确认触发与自动提交设置？",
@@ -372,7 +405,7 @@ struct TaskCollaboration: View {
         let badge = item == .inbox ? pendingInboxCount : (item == .triggers ? activeRoutes.count : 0)
         Button {
           tab = item
-          if item == .inbox && bots.formRows.isEmpty && !inspectCardId.isEmpty {
+          if item == .inbox && !inspectCardId.isEmpty && (bots.formRoundsCardId != inspectCardId || bots.formRows.isEmpty) {
             loadRounds(cardId: inspectCardId, offset: 0)
           }
         } label: {
@@ -508,7 +541,7 @@ struct TaskCollaboration: View {
 
         if !sourceCardId.isEmpty {
           HStack(spacing: 6) {
-            Text(verbatim: "投递 jobId：" + shortIdTail(sourceDeliveryJobId, limit: 18))
+            Text(verbatim: sourceDeliveryJobId.isEmpty ? "投递 jobId：暂无可执行作业" : "投递 jobId：" + shortIdTail(sourceDeliveryJobId, limit: 18))
               .font(.system(size: 11, design: .monospaced))
               .foregroundStyle(Ink.sub)
               .lineLimit(1)
@@ -733,9 +766,10 @@ struct TaskCollaboration: View {
   }
 
   private func routeRow(_ route: SineItem) -> some View {
-    let autoSub = route.count("autoSubmit") == 1 || route.flag("autoSubmit")
-    let pending = route.count("pending") > 0 ? route.count("pending") : (Int(route["pending"]) ?? 0)
-    let isEditing = editingEdgeId == route.id
+    let isReference = route["mode"] == "reference"
+    let autoSub = !isReference && (route.count("autoSubmit") == 1 || route.flag("autoSubmit"))
+    let pending = isReference ? 0 : (route.count("pending") > 0 ? route.count("pending") : (Int(route["pending"]) ?? 0))
+    let isEditing = !isReference && editingEdgeId == route.id
     let targetBot = botById(route["targetBot"])
     let targetArmed = targetBot?.count("armed") == 1
 
@@ -754,7 +788,10 @@ struct TaskCollaboration: View {
         .font(StudioInk.label)
         .lineLimit(1)
         Spacer(minLength: 4)
-        statusBadge(route["mode"] == "auto" ? "自动触发" : "手动接收", tint: route["mode"] == "auto" ? StudioInk.accent : Ink.sub)
+        statusBadge(
+          isReference ? "摘要引用" : (route["mode"] == "auto" ? "自动触发" : "手动接收"),
+          tint: !isReference && route["mode"] == "auto" ? StudioInk.accent : Ink.sub
+        )
         if autoSub {
           statusBadge("自动提交", tint: Ink.warning)
         }
@@ -764,47 +801,54 @@ struct TaskCollaboration: View {
       }
 
       HStack(spacing: 8) {
-        Text(
-          verbatim: [
-            "rev \(route.count("revision"))",
-            routeStatusLabel(route["status"]),
-            targetBot != nil ? (targetArmed ? "目标ARM开" : "目标ARM关") : "",
-          ].filter { !$0.isEmpty }.joined(separator: " · ")
-        )
-        .font(.system(size: 11))
-        .foregroundStyle(Ink.sub)
-        Spacer(minLength: 4)
-        Button("编辑") { loadRouteForEdit(route) }
-          .buttonStyle(QuietButton(hot: isEditing, pad: 5))
-          .disabled(bots.busy)
-        if route["status"] != "removed" {
-          Button("去提交") {
-            sourceCardId = route["sourceId"]
-            selectedEdgeIds = [route.id]
-            tab = .submit
-          }
-          .buttonStyle(QuietButton(pad: 5))
-          Button("移除…") {
-            var payload: DeskObject = [
-              "sourceId": route["sourceId"],
-              "mode": "remove",
-              "autoSubmit": false,
-              "edgeId": route.id,
-              "revision": route.count("revision"),
-            ]
-            if !route["targetId"].isEmpty {
-              payload["targetId"] = route["targetId"]
-            } else if !route["targetBot"].isEmpty {
-              payload["botId"] = route["targetBot"]
+        if isReference {
+          Text("仅引用摘要 · 不可作为触发边编辑")
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.sub)
+          Spacer(minLength: 4)
+        } else {
+          Text(
+            verbatim: [
+              "rev \(route.count("revision"))",
+              routeStatusLabel(route["status"]),
+              targetBot != nil ? (targetArmed ? "目标ARM开" : "目标ARM关") : "",
+            ].filter { !$0.isEmpty }.joined(separator: " · ")
+          )
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
+          Spacer(minLength: 4)
+          if route["status"] != "removed" {
+            Button("编辑") { loadRouteForEdit(route) }
+              .buttonStyle(QuietButton(hot: isEditing, pad: 5))
+              .disabled(bots.busy)
+            Button("去提交") {
+              sourceCardId = route["sourceId"]
+              selectedEdgeIds = [route.id]
+              tab = .submit
             }
-            triggerConfirm = TriggerConfirm(
-              payload: payload,
-              summary: "将移除 \(route["sourceShort"].or(shortIdTail(route["sourceId"]))) → \(route["targetShort"].or(shortIdTail(route["targetId"])))（rev \(route.count("revision"))）。",
-              isRemove: true
-            )
+            .buttonStyle(QuietButton(pad: 5))
+            Button("移除…") {
+              var payload: DeskObject = [
+                "sourceId": route["sourceId"],
+                "mode": "remove",
+                "autoSubmit": false,
+                "edgeId": route.id,
+                "revision": route.count("revision"),
+              ]
+              if !route["targetId"].isEmpty {
+                payload["targetId"] = route["targetId"]
+              } else if !route["targetBot"].isEmpty {
+                payload["botId"] = route["targetBot"]
+              }
+              triggerConfirm = TriggerConfirm(
+                payload: payload,
+                summary: "将移除 \(route["sourceShort"].or(shortIdTail(route["sourceId"]))) → \(route["targetShort"].or(shortIdTail(route["targetId"])))（rev \(route.count("revision"))）。",
+                isRemove: true
+              )
+            }
+            .buttonStyle(QuietButton(pad: 5))
+            .disabled(!onlineReady || bots.busy)
           }
-          .buttonStyle(QuietButton(pad: 5))
-          .disabled(!onlineReady || bots.busy)
         }
       }
     }
@@ -834,7 +878,7 @@ struct TaskCollaboration: View {
 
         if !sourceCardId.isEmpty {
           HStack(spacing: 8) {
-            Text(verbatim: "实际投递 jobId：" + sourceDeliveryJobId)
+            Text(verbatim: sourceDeliveryJobId.isEmpty ? "实际投递 jobId：暂无可执行作业" : "实际投递 jobId：" + sourceDeliveryJobId)
               .font(.system(size: 11, design: .monospaced))
               .foregroundStyle(Ink.sub)
               .lineLimit(1)
@@ -967,10 +1011,14 @@ struct TaskCollaboration: View {
         }
 
         VStack(alignment: .leading, spacing: 6) {
+          if developerTargets || project != nil { materialFields }
           Toggle("附带源任务结果摘要", isOn: $includeResult)
             .toggleStyle(.checkbox)
             .controlSize(.small)
             .font(.system(size: 12))
+          if includeResult {
+            Text("长终稿仅附节选与原文标识。超长补丁只附引用，不会截取执行。").font(.caption).foregroundStyle(Ink.sub)
+          }
           Toggle("独立发起新任务（单独计算委派额度）", isOn: Binding(
             get: { isSourceWorker ? false : newWork },
             set: { if !isSourceWorker { newWork = $0 } }
@@ -1052,18 +1100,26 @@ struct TaskCollaboration: View {
         }
       }
 
+      let latestAttempts = latestAttemptMap(for: bots.formRows)
       if groupedRounds.isEmpty {
         VStack(spacing: 8) {
-          Image(systemName: "tray")
-            .font(.system(size: 20))
-            .foregroundStyle(Ink.sub)
-          Text(bots.formRows.isEmpty ? "暂无收件或轮次记录" : "当前筛选下无记录")
-            .font(.system(size: 12.5))
-            .foregroundStyle(Ink.sub)
-          if !inspectCardId.isEmpty && bots.formRows.isEmpty {
-            Button("读取轮次") { loadRounds(cardId: inspectCardId, offset: 0) }
-              .buttonStyle(QuietButton(pad: 8))
-              .disabled(!onlineReady || bots.busy)
+          if bots.formRoundsLoading && bots.formRows.isEmpty {
+            ProgressView().controlSize(.small)
+            Text("正在载入收件与轮次…")
+              .font(.system(size: 12.5))
+              .foregroundStyle(Ink.sub)
+          } else {
+            Image(systemName: "tray")
+              .font(.system(size: 20))
+              .foregroundStyle(Ink.sub)
+            Text(bots.formRows.isEmpty ? "暂无收件或轮次记录" : "当前筛选下无记录")
+              .font(.system(size: 12.5))
+              .foregroundStyle(Ink.sub)
+            if !inspectCardId.isEmpty && bots.formRows.isEmpty {
+              Button("读取轮次") { loadRounds(cardId: inspectCardId, offset: 0) }
+                .buttonStyle(QuietButton(pad: 8))
+                .disabled(!onlineReady)
+            }
           }
         }
         .frame(maxWidth: .infinity)
@@ -1071,7 +1127,7 @@ struct TaskCollaboration: View {
         .background(Ink.chip.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
       } else {
         ForEach(groupedRounds, id: \.roundNo) { group in
-          roundGroupView(roundNo: group.roundNo, rows: group.rows)
+          roundGroupView(roundNo: group.roundNo, rows: group.rows, latestAttempts: latestAttempts)
         }
       }
 
@@ -1085,12 +1141,12 @@ struct TaskCollaboration: View {
             loadRounds(cardId: inspectCardId, offset: bots.formRows.count)
           } label: {
             HStack(spacing: 5) {
-              if bots.busy { ProgressView().controlSize(.mini) }
+              if bots.formRoundsLoading { ProgressView().controlSize(.mini) }
               Text("加载更多")
             }
           }
           .buttonStyle(QuietButton(hot: true, pad: 10))
-          .disabled(!onlineReady || bots.busy || inspectCardId.isEmpty)
+          .disabled(!onlineReady || bots.formRoundsLoading || inspectCardId.isEmpty)
         }
       }
     }
@@ -1109,16 +1165,17 @@ struct TaskCollaboration: View {
 
   private var refreshRoundsButton: some View {
     Button {
+      syncEditingRevision(allowResetIfRemoved: true)
       loadRounds(cardId: inspectCardId, offset: 0)
     } label: {
       Label("刷新", systemImage: "arrow.clockwise")
         .font(.system(size: 12))
     }
     .buttonStyle(QuietButton(pad: 8))
-    .disabled(!onlineReady || bots.busy || inspectCardId.isEmpty)
+    .disabled(!onlineReady || inspectCardId.isEmpty)
   }
 
-  private func roundGroupView(roundNo: Int, rows: [SineItem]) -> some View {
+  private func roundGroupView(roundNo: Int, rows: [SineItem], latestAttempts: [String: Int]) -> some View {
     let isExpanded = Binding<Bool>(
       get: { expandedRounds.contains(roundNo) },
       set: { open in
@@ -1132,8 +1189,8 @@ struct TaskCollaboration: View {
 
     return DisclosureGroup(isExpanded: isExpanded) {
       VStack(spacing: 8) {
-        ForEach(rows) { row in
-          deliveryRowCard(row)
+        ForEach(rows, id: \.roundRowKey) { row in
+          deliveryRowCard(row, latestAttempts: latestAttempts)
         }
       }
       .padding(.top, 8)
@@ -1161,21 +1218,22 @@ struct TaskCollaboration: View {
     )
   }
 
-  private func deliveryRowCard(_ row: SineItem) -> some View {
+  private func deliveryRowCard(_ row: SineItem, latestAttempts: [String: Int]) -> some View {
+    let rowKey = row.roundRowKey
     let state = row["state"]
     let attempt = row.count("attempt")
     let jobId = row["jobId"]
+    let effectiveStatus = effectiveRowStatus(row)
+    let isUnknown = effectiveStatus == "needs_verification"
     let bodyText = row["body"]
     let replyText = row["reply"]
     let reason = row["reason"]
     let tickets = row["tickets"]
     let bodyLong = bodyText.count > 180 || bodyText.filter { $0 == "\n" }.count > 4
     let replyLong = replyText.count > 180 || replyText.filter { $0 == "\n" }.count > 4
-    let bodyExpanded = expandedBodies.contains(row.id)
-    let replyExpanded = expandedReplies.contains(row.id)
-    let retryable = !jobId.isEmpty && (
-      state == "blocked" || ["failed", "blocked", "cancelled", "expired", "needs_verification"].contains(row["status"])
-    )
+    let bodyExpanded = expandedBodies.contains(rowKey)
+    let replyExpanded = expandedReplies.contains(rowKey)
+    let retryable = isRowRetryable(row, effectiveStatus: effectiveStatus, latestAttempts: latestAttempts)
     let retryKey = jobId.isEmpty ? nil : CollabKeyStore.load(bucket: CollabKeyStore.retryBucket, slot: jobId)
 
     return VStack(alignment: .leading, spacing: 7) {
@@ -1188,15 +1246,51 @@ struct TaskCollaboration: View {
             .font(.system(size: 10.5, design: .monospaced))
             .foregroundStyle(Ink.sub)
         }
-        if !row["status"].isEmpty {
-          Text(verbatim: jobStatusText(row["status"]))
+        if !effectiveStatus.isEmpty {
+          Text(verbatim: jobStatusText(effectiveStatus))
             .font(.system(size: 10.5))
-            .foregroundStyle(Ink.sub)
+            .foregroundStyle(isUnknown ? Ink.warning : Ink.sub)
         }
         Spacer(minLength: 4)
         Text(verbatim: shortIdTail(row.id, limit: 10))
           .font(.system(size: 10, design: .monospaced))
           .foregroundStyle(Ink.sub.opacity(0.8))
+      }
+
+      if !row["budget"].isEmpty {
+        Text(verbatim: row["budget"]).font(.caption).foregroundStyle(Ink.sub)
+      }
+      if !row["proofSummary"].isEmpty {
+        Text(verbatim: row["proofSummary"]).font(.caption).textSelection(.enabled)
+        if !row["proofJobId"].isEmpty {
+          let edges = activeRoutes.filter {
+            $0["sourceId"] == inspectCardId && $0["mode"] == "manual" &&
+              botById($0["targetBot"])?["role"] == "worker"
+          }
+          if edges.isEmpty {
+            Text("合并前可沿手动接收线递交给测试 Worker 复验。").font(.caption).foregroundStyle(Ink.sub)
+          } else {
+            Menu("递交同版复验…") {
+              ForEach(edges) { edge in
+                Button("递交给 " + edge["targetShort"] + " · 待手动接收") {
+                  sendVerification(row, edge: edge)
+                }
+              }
+            }.disabled(!onlineReady || bots.busy)
+            Text("使用独立副本，应用和检查分别审批，不调用模型、不合并。请在复验完成后再合并开发版本。")
+              .font(.caption).foregroundStyle(Ink.sub)
+          }
+        }
+      }
+      if isUnknown {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+          Image(systemName: "exclamationmark.triangle")
+            .font(.system(size: 11))
+          Text("执行结果未知，请先核对后再决定是否重试。")
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(Ink.warning)
       }
 
       if !reason.isEmpty {
@@ -1223,8 +1317,8 @@ struct TaskCollaboration: View {
             .frame(maxWidth: .infinity, alignment: .leading)
           if bodyLong {
             Button(bodyExpanded ? "收起内容" : "展开全文") {
-              if bodyExpanded { expandedBodies.remove(row.id) }
-              else { expandedBodies.insert(row.id) }
+              if bodyExpanded { expandedBodies.remove(rowKey) }
+              else { expandedBodies.insert(rowKey) }
             }
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
@@ -1247,8 +1341,8 @@ struct TaskCollaboration: View {
             .frame(maxWidth: .infinity, alignment: .leading)
           if replyLong {
             Button(replyExpanded ? "收起回复" : "展开回复") {
-              if replyExpanded { expandedReplies.remove(row.id) }
-              else { expandedReplies.insert(row.id) }
+              if replyExpanded { expandedReplies.remove(rowKey) }
+              else { expandedReplies.insert(rowKey) }
             }
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
@@ -1274,11 +1368,17 @@ struct TaskCollaboration: View {
 
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 6) {
-          rowActionButtons(row: row, state: state, jobId: jobId, retryable: retryable, retryKey: retryKey)
+          rowActionButtons(
+            row: row, state: state, jobId: jobId, effectiveStatus: effectiveStatus,
+            isUnknown: isUnknown, retryable: retryable, retryKey: retryKey
+          )
           Spacer(minLength: 0)
         }
         VStack(alignment: .leading, spacing: 6) {
-          rowActionButtons(row: row, state: state, jobId: jobId, retryable: retryable, retryKey: retryKey)
+          rowActionButtons(
+            row: row, state: state, jobId: jobId, effectiveStatus: effectiveStatus,
+            isUnknown: isUnknown, retryable: retryable, retryKey: retryKey
+          )
         }
       }
     }
@@ -1287,7 +1387,7 @@ struct TaskCollaboration: View {
     .background(Ink.page, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .stroke(state == "pending" ? Ink.warning.opacity(0.55) : Ink.hairline, lineWidth: 1)
+        .stroke(state == "pending" || isUnknown ? Ink.warning.opacity(0.55) : Ink.hairline, lineWidth: 1)
     )
   }
 
@@ -1296,6 +1396,8 @@ struct TaskCollaboration: View {
     row: SineItem,
     state: String,
     jobId: String,
+    effectiveStatus: String,
+    isUnknown: Bool,
     retryable: Bool,
     retryKey: String?
   ) -> some View {
@@ -1313,16 +1415,22 @@ struct TaskCollaboration: View {
       .disabled(!onlineReady || bots.busy)
     }
 
-    if retryable {
+    if isUnknown && !jobId.isEmpty {
+      Button("先核对结果") {
+        bots.openFormJob(model, jobId: jobId)
+        dismiss()
+      }
+      .buttonStyle(QuietButton(hot: true, pad: 8))
+    } else if retryable {
       Button(retryKey != nil ? "用原键重试…" : "重试…") {
         retryConfirm = RetryConfirm(jobId: jobId)
       }
       .buttonStyle(QuietButton(hot: true, pad: 8))
-      .disabled(!onlineReady || bots.busy)
+      .disabled(!onlineReady || bots.busy || bots.jobBusy(jobId))
     }
 
     if !jobId.isEmpty {
-      if row["status"] == "completed", row["reply"].contains("diff --git "),
+      if row.flag("canProposePatch"), row["proofJobId"].isEmpty, effectiveStatus == "completed", row["reply"].contains("diff --git "),
         botById(inspectTask?["botId"] ?? "")?["role"] == "worker" {
         WorkerPatchButton(model: model, bots: bots, jobId: jobId).id(jobId)
       }
@@ -1481,31 +1589,36 @@ struct TaskCollaboration: View {
   }
 
   private func syncExternalPrefill() {
-    let incomingSource = !bots.formSource.isEmpty || !bots.formTarget.isEmpty ? bots.formSource : bots.target
-    if !incomingSource.isEmpty {
+    let rawIncoming = !bots.formSource.isEmpty || !bots.formTarget.isEmpty ? bots.formSource : bots.target
+    let incomingSource = bots.canonicalCardId(rawIncoming)
+    if !incomingSource.isEmpty && sourceCardId != incomingSource {
       sourceCardId = incomingSource
     }
-    if !bots.formTarget.isEmpty {
-      targetCardId = bots.formTarget
-      useNewCard = false
-      if let owner = findTask(bots.formTarget)?["botId"], !owner.isEmpty {
+    let resolvedTarget = bots.canonicalCardId(bots.formTarget)
+    if !resolvedTarget.isEmpty {
+      if targetCardId != resolvedTarget { targetCardId = resolvedTarget }
+      if useNewCard { useNewCard = false }
+      if let owner = findTask(resolvedTarget)?["botId"], !owner.isEmpty, targetBotId != owner {
         targetBotId = owner
       }
     }
     if !bots.formBot.isEmpty {
-      targetBotId = bots.formBot
-      if bots.formTarget.isEmpty {
+      if targetBotId != bots.formBot { targetBotId = bots.formBot }
+      if resolvedTarget.isEmpty && !useNewCard {
         useNewCard = true
       }
     }
-    if isSourceWorker {
+    if isSourceWorker && newWork {
       newWork = false
     }
-    let nextInspect = !bots.formTarget.isEmpty
-      ? bots.formTarget
+    let nextInspect = !resolvedTarget.isEmpty
+      ? resolvedTarget
       : (!incomingSource.isEmpty ? incomingSource : inspectCardId)
-    if !nextInspect.isEmpty {
+    if !nextInspect.isEmpty && inspectCardId != nextInspect {
       inspectCardId = nextInspect
+      if didInit && tab == .inbox {
+        loadRounds(cardId: nextInspect, offset: 0)
+      }
     }
     if selectedEdgeIds.isEmpty, let first = sourceRoutes.first {
       selectedEdgeIds.insert(first.id)
@@ -1513,6 +1626,7 @@ struct TaskCollaboration: View {
   }
 
   private func loadRouteForEdit(_ route: SineItem) {
+    guard route["mode"] != "reference", route["status"] != "removed" else { return }
     editingEdgeId = route.id
     editingRevision = route.count("revision")
     sourceCardId = route["sourceId"]
@@ -1585,6 +1699,33 @@ struct TaskCollaboration: View {
     }
   }
 
+  @ViewBuilder private var materialFields: some View {
+    HStack {
+      Button(project?.lastPathComponent ?? "指定开发材料…") {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK {
+          project = panel.url
+          projectBase = ""
+          projectPaths = ""
+          newWork = false
+        }
+      }
+      if project != nil {
+        Button("移除") { project = nil; projectPaths = ""; projectBase = "" }
+      }
+    }
+    if project != nil {
+      TextField("当前基线完整提交 SHA", text: $projectBase).sineField()
+      TextField("相对文件名，每行一个", text: $projectPaths, axis: .vertical)
+        .lineLimit(2...5).sineField()
+      Text("仅限普通根任务发给开发 Worker。最多 8 个短文本文件，合计约 2,400 字。仅从指定提交读取，过长会拒绝。提交后请核对外发审批里的完整输入。")
+        .font(.caption).foregroundStyle(Ink.sub).fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
   private func submitForm() {
     guard canSubmitForm, !isSourceWorker else { return }
     let jobId = sourceDeliveryJobId
@@ -1611,7 +1752,7 @@ struct TaskCollaboration: View {
     let targetItems: [DeskObject] = selectedEdges.map { edge in
       ["edgeId": edge.id, "revision": edge.count("revision")]
     }
-    bots.send(model, "workbench.submitForm", [
+    var fields: DeskObject = [
       "jobId": jobId,
       "key": key,
       "targets": targetItems,
@@ -1621,11 +1762,33 @@ struct TaskCollaboration: View {
       "constraints": constraints,
       "includeResult": includeResult,
       "newWork": allowNewWork,
+    ]
+    if let project {
+      fields["selection"] = ["repo": project.path, "base": projectBase.trimmed.lowercased(), "allowed": allowedPaths] as DeskObject
+    }
+    bots.send(model, "workbench.submitForm", fields)
+  }
+
+  private func sendVerification(_ row: SineItem, edge: SineItem) {
+    guard !row["proofJobId"].isEmpty, bots.formRoundsCardId == inspectCardId,
+          edge["sourceId"] == inspectCardId, edge["mode"] == "manual" else { return }
+    let slot = row["proofJobId"] + "/" + edge.id + "/" + edge["revision"]
+    let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot)
+    activeSubmitSlot = slot
+    pendingOp = .submit
+    receiptBaseline = bots.formReceipt
+    bots.send(model,"workbench.submitForm",[
+      "key": key, "jobId":row["jobId"], "proofJobId":row["proofJobId"],
+      "targets":[["edgeId":edge.id,"revision":edge.count("revision")] as DeskObject],
+      "title":"同版复验","goal":"在独立副本中复验获准补丁。","checks":"","constraints":"",
+      "includeResult":false,"newWork":false
     ])
   }
 
   private func sendResolve(id: String, accept: Bool) {
-    guard onlineReady, !bots.busy, !id.isEmpty else { return }
+    guard onlineReady, !bots.busy, !id.isEmpty,
+      bots.formRows.contains(where: { $0.id == id && $0["state"] == "pending" })
+    else { return }
     pendingOp = .resolve
     receiptBaseline = bots.formReceipt
     bots.send(model, "workbench.resolveForm", [
@@ -1635,7 +1798,12 @@ struct TaskCollaboration: View {
   }
 
   private func sendRetry(jobId: String) {
-    guard onlineReady, !bots.busy, !jobId.isEmpty else { return }
+    let latestMap = latestAttemptMap(for: bots.formRows)
+    guard onlineReady, !bots.busy, !bots.jobBusy(jobId), !jobId.isEmpty,
+      bots.formRows.contains(where: {
+        $0["jobId"] == jobId && isRowRetryable($0, effectiveStatus: effectiveRowStatus($0), latestAttempts: latestMap)
+      })
+    else { return }
     let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.retryBucket, slot: jobId)
     activeRetrySlot = jobId
     pendingOp = .retry
@@ -1648,14 +1816,10 @@ struct TaskCollaboration: View {
 
   private func loadRounds(cardId: String, offset: Int) {
     guard onlineReady, !cardId.isEmpty else { return }
-    bots.send(model, "workbench.listRounds", [
-      "cardId": cardId,
-      "offset": max(0, offset),
-    ])
+    bots.loadRounds(model, cardId: cardId, offset: max(0, offset))
   }
 
-  private func handleReceiptChange(_ newReceipt: String) {
-    guard !newReceipt.isEmpty, newReceipt != receiptBaseline else { return }
+  private func handleReceiptChange(_ newReceipt: String, method: String) {
     switch pendingOp {
     case .submit:
       CollabKeyStore.clear(bucket: CollabKeyStore.submitBucket, slot: activeSubmitSlot)
@@ -1668,6 +1832,71 @@ struct TaskCollaboration: View {
     }
     pendingOp = .none
     receiptBaseline = newReceipt
+    awaitingPostReceiptSync = true
+    syncEditingRevision(allowResetIfRemoved: true)
+    if !inspectCardId.isEmpty {
+      if ["workbench.submitForm", "workbench.resolveForm", "workbench.retryForm"].contains(method) || tab == .inbox {
+        loadRounds(cardId: inspectCardId, offset: 0)
+      }
+    }
+  }
+
+  private func handleRoutesChanged() {
+    syncEditingRevision(allowResetIfRemoved: true, onlyIfAwaiting: !awaitingPostReceiptSync)
+    if awaitingPostReceiptSync {
+      awaitingPostReceiptSync = false
+      if !inspectCardId.isEmpty && tab == .inbox {
+        loadRounds(cardId: inspectCardId, offset: 0)
+      }
+    }
+  }
+
+  private func syncEditingRevision(allowResetIfRemoved: Bool, onlyIfAwaiting: Bool = false) {
+    guard !editingEdgeId.isEmpty else { return }
+    guard let latest = bots.routes.first(where: { $0.id == editingEdgeId }),
+      latest["mode"] != "reference", latest["status"] != "removed"
+    else {
+      if allowResetIfRemoved { resetTriggerEditor() }
+      return
+    }
+    if !onlyIfAwaiting {
+      let nextRev = latest.count("revision")
+      if editingRevision != nextRev { editingRevision = nextRev }
+    }
+  }
+
+  private func latestAttemptMap(for rows: [SineItem]) -> [String: Int] {
+    var map = [String: Int]()
+    for row in rows {
+      let roundNo = row.count("roundNo")
+      guard roundNo > 0 else { continue }
+      let key = "\(row.id)|\(roundNo)"
+      let attempt = row.count("attempt")
+      if attempt > (map[key] ?? 0) { map[key] = attempt }
+    }
+    return map
+  }
+
+  private func effectiveRowStatus(_ row: SineItem) -> String {
+    let jobId = row["jobId"]
+    if !jobId.isEmpty, let live = bots.jobs.first(where: { $0.id == jobId }) {
+      return live["status"]
+    }
+    return row["status"]
+  }
+
+  private func isRowRetryable(_ row: SineItem, effectiveStatus: String, latestAttempts: [String: Int]) -> Bool {
+    if row.raw["retryable"] != nil && !row.flag("retryable") { return false }
+    let jobId = row["jobId"]
+    let roundNo = row.count("roundNo")
+    let attempt = row.count("attempt")
+    guard !jobId.isEmpty,
+      row["state"] == "accepted",
+      roundNo > 0,
+      attempt > 0,
+      attempt == (latestAttempts["\(row.id)|\(roundNo)"] ?? 0)
+    else { return false }
+    return ["failed", "cancelled", "expired"].contains(effectiveStatus)
   }
 
   private func seedExpandedRoundsIfNeeded() {
@@ -1700,16 +1929,7 @@ struct TaskCollaboration: View {
   }
 
   private func resolvedDeliveryJobId(for cardId: String) -> String {
-    guard !cardId.isEmpty else { return "" }
-    if let task = findTask(cardId) {
-      let latest = task["latestJobId"]
-      return latest.isEmpty ? task.id : latest
-    }
-    if let live = bots.cachedJob(cardId) {
-      let latest = live["latestJobId"]
-      return latest.isEmpty ? live.id : latest
-    }
-    return cardId
+    bots.executionId(for: cardId) ?? ""
   }
 
   private func taskLabel(_ task: SineItem?, fallbackId: String, botName: String) -> String {
@@ -1815,6 +2035,7 @@ struct TaskCollaboration: View {
       constraints,
       includeResult ? "1" : "0",
       newWork ? "1" : "0",
+      project?.path ?? "", projectBase.trimmed.lowercased(), allowedPaths.joined(separator: "\n"),
     ].joined(separator: "\u{1f}")
     let digest = SHA256.hash(data: Data(raw.utf8))
     return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -1874,7 +2095,7 @@ private struct CollabTaskPicker: View {
     guard !trimmedQuery.isEmpty else { return pool }
     return pool.filter { item in
       let owner = botNames[item["botId"]] ?? ""
-      let haystack = [item["shortId"], item["name"], item["prompt"], item["id"], owner]
+      let haystack = [item["shortId"], item["name"], item["prompt"], item["instruction"], item["id"], owner]
         .joined(separator: " ")
       return haystack.localizedCaseInsensitiveContains(trimmedQuery)
     }
@@ -1953,7 +2174,7 @@ private struct CollabTaskPicker: View {
           LazyVStack(alignment: .leading, spacing: 5) {
             ForEach(items) { item in
               let ownerName = botNames[item["botId"]] ?? ""
-              let latest = item["latestJobId"]
+              let latest = bots.executionId(for: item.id) ?? item["latestJobId"]
               Button {
                 choose(item)
               } label: {
@@ -1975,7 +2196,9 @@ private struct CollabTaskPicker: View {
                     if !item["status"].isEmpty {
                       Text(verbatim: BotPanel.statusLabel(item))
                     }
-                    if !latest.isEmpty && latest != item.id {
+                    if latest.isEmpty && item["status"] == "waiting" {
+                      Text("空接收卡")
+                    } else if !latest.isEmpty && latest != item.id {
                       Text(verbatim: "投递→" + String(latest.suffix(6)))
                     }
                   }
