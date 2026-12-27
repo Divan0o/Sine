@@ -387,12 +387,13 @@ private final class CheckWorkbench: NSObject {
   func track(_ index: Int) -> Element? {
     root.find { baseline ? $0.value == "Track-\(index)" : $0.id == "bot-B\(index)" }
   }
+  private func startInactive() {
+    NSApp.deactivate()
+    if !wait(for: { !self.window.isKeyWindow }) { misses += 1 }
+    add("startsInactive", window.isKeyWindow ? 0 : 1)
+  }
   func selection(_ scenario: String, bot: Bool = false) {
-    if bot && args.contains("--inactive-title") {
-      NSApp.deactivate()
-      if !wait(for: { !self.window.isKeyWindow }) { misses += 1 }
-      add("startsInactive", window.isKeyWindow ? 0 : 1)
-    }
+    if bot && args.contains("--inactive-title") { startInactive() }
     let slow = scenario == "slow"
     let stream = scenario == "stream"
     if stream {
@@ -837,6 +838,7 @@ private final class CheckWorkbench: NSObject {
   }
 
   func gesture(_ name: String) {
+    if name == "order" && args.contains("--inactive-order") { startInactive() }
     for step in 0..<n {
       let even = step.isMultiple(of: 2)
       var action: () -> Void

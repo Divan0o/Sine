@@ -657,6 +657,8 @@ struct TrackReorderHandle: NSViewRepresentable {
     private var lastAxOrderIds: [String] = []
 
     override var acceptsFirstResponder: Bool { true }
+    // A transient menu can leave the visible workbench without keyboard focus.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
