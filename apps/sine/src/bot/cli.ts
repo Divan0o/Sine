@@ -1,6 +1,6 @@
 import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodePath } from "./platform.ts";
 import { privateDirectoryId } from "./files.ts";
-import { authorized, isTrialJob, jobFor } from "./domain.ts";
+import { botFor, authorized, isTrialJob, jobFor } from "./domain.ts";
 import { validCheckpoint } from "./checkpoint.ts";
 import { recordId, invalid, need, localError, safeIssue, assertSafeStoreFile } from "./guards.ts";
 import { delegate } from "./handoff.ts";
@@ -115,7 +115,7 @@ export class JobCli {
     const { s, provider } = this.e;
     const j = jobFor(s, id);
     need(
-      !isTrialJob(j) &&
+      botFor(s, j.bot_id).role !== "worker" && !isTrialJob(j) &&
         ["needs_approval", "running"].includes(j.status) &&
         authorized(s, j, provider) &&
         validCheckpoint(s, j),

@@ -1,3 +1,5 @@
+import { jobFor as attachmentJob } from "./domain.ts";
+import { stageAttachment, verifiedImages } from "./attachments.ts";
 import {
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
@@ -21,6 +23,8 @@ import { botViews, listJobs, jobDetail, pending, listTrials, getTrial } from "./
 import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
+import { proposeWorkerPatch } from "./workerPatch.ts";
+import { configureTrigger, submitForm, resolveForm, retryForm, listRounds } from "./forms.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import {
@@ -146,6 +150,8 @@ export function botHandlers(
     session.scopes.includes(AuthOrchestrationOperateScope) &&
     session.scopes.includes(AuthFilesystemWriteScope);
   const engine = allowed ? service?.engine : undefined;
+  const requireDesktop = () =>
+    need(allowed && session.scopes.includes(AuthAccessWriteScope), stale);
   const manage = (method: Parameters<RemoteApproval["manage"]>[0]) => (input: unknown) =>
     service && allowed && localTransport && session.scopes.includes(AuthAccessWriteScope)
       ? Effect.tryPromise({
@@ -154,7 +160,7 @@ export function botHandlers(
         }).pipe(Effect.orElseSucceed(() => ({ ok: false, issue: "unavailable" })))
       : Effect.succeed({ ok: false, issue: "unavailable" });
   const run = Effect.fn("BotService.run")(function* (
-    fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void>,
+    fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void | string>,
     check = true,
   ) {
     if (!engine || !service) return { ok: false, issue: "unavailable" };
@@ -179,6 +185,56 @@ export function botHandlers(
       "remote.createPairSession": manage("createPairSession"),
       "remote.listDevices": manage("listDevices"),
       "remote.revokeDevice": manage("revokeDevice"),
+      "workbench.previewImage": (p) =>
+        read((e) => {
+          requireDesktop();
+          const ticket = pending(e.s, e.clock()).find(
+            (t) => t.id === p.ticketId && t.kind === "provider.send",
+          );
+          need(ticket, stale);
+          const item = verifiedImages(e.s, attachmentJob(e.s, ticket.jobId))[p.index];
+          need(item, stale);
+          return {
+            name: item.name,
+            digest: item.digest,
+            base64: Buffer.from(item.data).toString("base64"),
+          };
+        }),
+      "workbench.stageAttachment": (p) =>
+        read((e) => {
+          requireDesktop();
+          return stageAttachment(e.s, p, e.clock());
+        }),
+      "workbench.proposePatch": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return proposeWorkerPatch(e, p, signal);
+        }),
+      "workbench.configureTrigger": (p) =>
+        run((e) => {
+          requireDesktop();
+          return configureTrigger(e, p);
+        }),
+      "workbench.submitForm": (p) =>
+        run((e) => {
+          requireDesktop();
+          return submitForm(e, p);
+        }),
+      "workbench.resolveForm": (p) =>
+        run((e) => {
+          requireDesktop();
+          return resolveForm(e, p);
+        }),
+      "workbench.retryForm": (p) =>
+        run((e) => {
+          requireDesktop();
+          return retryForm(e, p);
+        }),
+      "workbench.listRounds": (p) =>
+        read((e) => {
+          requireDesktop();
+          return listRounds(e.s, p.cardId, p.offset);
+        }),
       "workbench.create": (p) =>
         run((e) => {
           need(localTransport, stale);
@@ -199,7 +255,7 @@ export function botHandlers(
       "workbench.reorder": (p) =>
         run((e) => {
           need(localTransport, stale);
-          reorder(e, p.ids);
+          reorder(e, p.ids, p.expected_order);
         }, false),
       "workbench.link": (p) =>
         run((e) => {

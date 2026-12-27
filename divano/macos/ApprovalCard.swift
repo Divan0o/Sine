@@ -233,7 +233,7 @@ struct BotApprovalCard: View {
         Label("例程 · 仅更新提示词", systemImage: "text.append")
       } else if ticket["kind"] == "memory.append" {
         Label("本机记忆 · MEMORY.md", systemImage: "doc.text")
-      } else if ticket["kind"] == "worktree.merge" {
+      } else if ticket["kind"] == "worktree.merge" || ticket["kind"] == "worktree.apply" {
         Label("本机分支 · 完整改动", systemImage: "arrow.triangle.merge")
       } else if ticket["kind"] == "sandbox.run" {
         Label("隔离工作树 · 禁止联网", systemImage: "lock")
@@ -256,6 +256,19 @@ struct BotApprovalCard: View {
       Text("有效期至 \(ticket.date("expires").formatted(date: .omitted, time: .standard))")
         .font(.callout).foregroundStyle(Ink.sub)
       }
+      if ticket.count("imageCount") > 0 {
+        HStack {
+          ForEach(0..<ticket.count("imageCount"), id: \.self) { index in
+            Button("图 \(index + 1)") {
+              bots.send(model, "workbench.previewImage", ["ticketId": ticket.id, "index": index])
+            }
+          }
+          Text("核对净化后的图片").font(.caption)
+        }
+        if let item = bots.ticketImage, item["ticketId"] == ticket.id {
+          TicketImagePreview(item: item).id(item["digest"])
+        }
+      }
       ApprovalButtons {
         Button(preview?.items.first ?? "批准一次") { bots.decide(model, ticket, "approve") }
           .buttonStyle(QuietButton(prominent: true, pad: 12))
@@ -263,5 +276,21 @@ struct BotApprovalCard: View {
           .buttonStyle(QuietButton())
       }.disabled(!bots.isAvailable(ticket) || !model.online)
     }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
+  }
+}
+
+private struct TicketImagePreview: View {
+  let item: SineItem
+  @SineState private var image: NSImage?
+  var body: some View {
+    VStack {
+      Text(verbatim: item["name"] + " · " + String(item["digest"].prefix(12))).font(.caption)
+      if let image { Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 260) }
+    }
+    .task {
+      let encoded = item["base64"]
+      let bytes = await Task.detached { Data(base64Encoded: encoded) }.value
+      if !Task.isCancelled, let bytes { image = NSImage(data: bytes) }
+    }
   }
 }

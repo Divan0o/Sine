@@ -25,7 +25,7 @@ export function botViews(s: BotStore, id?: string) {
   if (id !== undefined) botFor(s, id);
   return s
     .all<Omit<BotView, "ui_synth_json"> & { ui_synth_json: string }>(
-      `SELECT bot_id id,(SELECT revision FROM task_order_revisions r WHERE r.bot_id=bots.bot_id) orderRevision,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
+      `SELECT bot_id id,role,(SELECT revision FROM task_order_revisions r WHERE r.bot_id=bots.bot_id) orderRevision,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
       auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,evo_enabled,coalesce(json_extract(budget_json,'$.fanout'),4) fanout
      FROM bots WHERE (? IS NULL OR bot_id=?) ORDER BY created_at,rowid`,
       id ?? null,
@@ -62,7 +62,8 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
   >(
     `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,
        t.payload_sha256 binding,j.thinking_level,
-       (json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL OR json_type(j.scope_json,'$.conversation') IS NOT NULL) localOnly,
+       (SELECT count(*) FROM job_attachments ja WHERE ja.job_id=j.job_id AND ja.mime<>'text/plain') imageCount,
+       (json_type(j.scope_json,'$.workerPatch') IS NOT NULL OR json_type(j.scope_json,'$.delivery') IS NOT NULL OR json_type(j.scope_json,'$.attachments') IS NOT NULL OR json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL OR json_type(j.scope_json,'$.conversation') IS NOT NULL) localOnly,
        EXISTS(SELECT 1 FROM approval_tickets old WHERE old.job_id=t.job_id AND old.status='conflict') conflict,
        CASE WHEN t.action_kind='experience.append' THEN json_extract(j.scope_json,'$.offer.addition') END addition,
        t.risk_level risk, b.status='active' active, coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.provider_id provider,j.title name
@@ -78,7 +79,10 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
 
 const receipt = `CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop'
     THEN CASE WHEN json_extract(a.receipt_json,'$.id')='manual' THEN 'manual' ELSE 'local' END ELSE 'provider' END`;
-const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.thinking_level,j.depth,j.provider_id provider,printf('#T-%03d',n.number) shortId,n.previous_id previousId,n.message message,
+const jobSelect = `SELECT j.job_id id,
+   ca.card_id cardId,tc.short_id cardShort,tc.label cardName,
+   coalesce(CAST(ca.round_no AS TEXT),'') roundNo,
+   (SELECT j2.job_id FROM card_attempts j2 WHERE j2.card_id=ca.card_id ORDER BY round_no DESC,attempt_no DESC LIMIT 1) cardLatest,j.bot_id botId,j.thinking_level,j.depth,j.provider_id provider,printf('#T-%03d',n.number) shortId,n.previous_id previousId,n.message message,
   (SELECT json_group_array(json_object('id',other.job_id,'shortId',printf('#T-%03d',other.number),'input',l.downstream=j.job_id))
     FROM task_links l JOIN task_numbers other ON other.job_id=CASE WHEN l.downstream=j.job_id THEN l.upstream ELSE l.downstream END
     WHERE l.upstream=j.job_id OR l.downstream=j.job_id) connections,j.workspace_mode workspaceMode,
@@ -97,7 +101,10 @@ const jobSelect = `SELECT j.job_id id,j.bot_id botId,j.thinking_level,j.depth,j.
    a.action_id actionId,a.action_kind actionKind,a.attempt_count attempt,a.status execution,${receipt} receipt,
    CASE WHEN a.action_kind='provider.send' AND a.status='confirmed_success' AND json_extract(a.receipt_json,'$.via') IS NULL
      THEN json_extract(a.receipt_json,'$.id') END providerThreadId
-   FROM job_runs j JOIN task_numbers n ON j.job_id=n.job_id LEFT JOIN action_executions a ON a.rowid=(
+   FROM job_runs j JOIN task_numbers n ON j.job_id=n.job_id
+   LEFT JOIN card_attempts ca ON ca.job_id=j.job_id
+   LEFT JOIN task_cards tc ON tc.card_id=ca.card_id
+   LEFT JOIN action_executions a ON a.rowid=(
      SELECT rowid FROM action_executions WHERE job_id=j.job_id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
 
 type SourceStatus = Exclude<JobView["sourceStatus"], null | undefined>;
@@ -185,10 +192,16 @@ export function recent(s: BotStore, live?: ReadonlyMap<string, { text: string }>
       UNION SELECT rowid FROM (SELECT rowid FROM job_runs ORDER BY updated_at DESC,rowid DESC LIMIT 32)
       )
       SELECT pos FROM visible
+      UNION SELECT j3.rowid FROM job_runs j3 WHERE j3.job_id IN (
+        SELECT (SELECT latest.job_id FROM card_attempts latest WHERE latest.card_id=old.card_id
+          ORDER BY round_no DESC,attempt_no DESC LIMIT 1)
+        FROM card_attempts old JOIN job_runs origin ON origin.job_id=old.job_id
+        WHERE origin.status IN ('running','queued','needs_approval','needs_verification')
+      )
       UNION SELECT rowid FROM job_runs WHERE root_job_id IN (
         SELECT root_job_id FROM job_runs WHERE rowid IN (SELECT pos FROM visible) AND json_extract(scope_json,'$.harness') IS NOT NULL
       )
-    ) ORDER BY j.updated_at DESC,j.rowid DESC`,
+    ) AND json_extract(j.scope_json,'$.formSource') IS NULL ORDER BY j.updated_at DESC,j.rowid DESC`,
   );
   return {
     jobs: items.map((j) =>
@@ -234,7 +247,7 @@ export function listJobs(s: BotStore, p: List) {
   }
   const limit = p.limit ?? 32;
   need(Number.isSafeInteger(limit) && limit > 0 && limit <= 64, invalid);
-  const where: string[] = [],
+  const where: string[] = ["json_extract(j.scope_json,'$.formSource') IS NULL"],
     args: (string | number)[] = [];
   if (p.botId !== undefined) {
     botFor(s, p.botId);
@@ -288,7 +301,10 @@ export function jobDetail(s: BotStore, id: string) {
     .map(({ payload, digest, preview, ...view }) => {
       if (
         preview !== null &&
-        (["worktree.merge", "sandbox.run", "handoff_escalation"].includes(view.kind) || job.trialId)
+        (["worktree.merge", "worktree.apply", "sandbox.run", "handoff_escalation"].includes(
+          view.kind,
+        ) ||
+          job.trialId)
       ) {
         need(
           hash(payload) === digest &&

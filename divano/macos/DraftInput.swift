@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DraftInput: NSViewRepresentable {
   @Binding var text: String
@@ -7,6 +8,10 @@ struct DraftInput: NSViewRepresentable {
   let placeholder: String
   let composer: WorkbenchDrafts
   let submit: () -> Void
+  var onPasteFiles: (([URL]) -> Void)? = nil
+  var onPasteImage: ((Data, String) -> Void)? = nil
+  var onDragHover: ((Bool) -> Void)? = nil
+  var onEscape: (() -> Bool)? = nil
 
   func makeCoordinator() -> Coordinator {
     Coordinator(parent: self, composer: composer, identity: identity)
@@ -43,6 +48,7 @@ struct DraftInput: NSViewRepresentable {
       guard let coordinator, let textView else { return }
       coordinator.handleMarkedTextChange(textView)
     }
+    coordinator.applyAttachmentCallbacks(to: textView)
 
     scrollView.updateContentHeight()
     return scrollView
@@ -54,6 +60,7 @@ struct DraftInput: NSViewRepresentable {
 
     coordinator.parent = self
     coordinator.composer = composer
+    coordinator.applyAttachmentCallbacks(to: textView)
 
     if textView.placeholder != placeholder {
       textView.placeholder = placeholder
@@ -122,6 +129,9 @@ struct DraftInput: NSViewRepresentable {
     nsView.onLayout = nil
     textView.onCommitText = nil
     textView.onMarkedTextChange = nil
+    textView.onPasteFiles = nil
+    textView.onPasteImage = nil
+    textView.onDragHover = nil
   }
 
   @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
@@ -156,7 +166,35 @@ struct DraftInput: NSViewRepresentable {
         textView.selectedRange(), length: length)
     }
 
+    func applyAttachmentCallbacks(to textView: DraftTextView) {
+      if parent.onPasteFiles != nil {
+        textView.onPasteFiles = { [weak self] urls in
+          self?.parent.onPasteFiles?(urls)
+        }
+      } else {
+        textView.onPasteFiles = nil
+      }
+      if parent.onPasteImage != nil {
+        textView.onPasteImage = { [weak self] data, mime in
+          self?.parent.onPasteImage?(data, mime)
+        }
+      } else {
+        textView.onPasteImage = nil
+      }
+      if parent.onDragHover != nil {
+        textView.onDragHover = { [weak self] hovering in
+          self?.parent.onDragHover?(hovering)
+        }
+      } else {
+        textView.onDragHover = nil
+      }
+    }
+
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+      if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+        if textView.hasMarkedText() { return false }
+        return parent.onEscape?() ?? false
+      }
       if commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
         return false
       }
@@ -341,7 +379,7 @@ final class DraftScrollView: NSScrollView {
       ?? metricLineHeight
     let verticalInset = textView.textContainerInset.height * 2
     let minHeight = ceil(lineHeight * 2 + verticalInset)
-    let maxHeight = ceil(lineHeight * 5 + verticalInset)
+    let maxHeight = ceil(lineHeight * 6 + verticalInset)
 
     let containerWidth = max(width - textView.textContainerInset.width * 2, 1)
     let contentHeight: CGFloat
@@ -397,6 +435,24 @@ final class DraftTextView: NSTextView {
   var placeholder = ""
   var onCommitText: (() -> Void)?
   var onMarkedTextChange: (() -> Void)?
+  var onPasteFiles: (([URL]) -> Void)? {
+    didSet { updateDraggedTypes() }
+  }
+  var onPasteImage: ((Data, String) -> Void)?
+  var onDragHover: ((Bool) -> Void)?
+  private var registeredFileDrag = false
+
+  private static let jpegPasteboardType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+
+  private func updateDraggedTypes() {
+    if onPasteFiles != nil && !registeredFileDrag {
+      registerForDraggedTypes([.fileURL])
+      registeredFileDrag = true
+    } else if onPasteFiles == nil && registeredFileDrag {
+      unregisterDraggedTypes()
+      registeredFileDrag = false
+    }
+  }
 
   var plainTypingAttributes: [NSAttributedString.Key: Any] {
     [
@@ -444,11 +500,84 @@ final class DraftTextView: NSTextView {
   }
 
   override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
-    [.string]
+    var types: [NSPasteboard.PasteboardType] = [.string]
+    if onPasteImage != nil {
+      types.insert(.png, at: 0)
+      types.insert(Self.jpegPasteboardType, at: 1)
+    }
+    if onPasteFiles != nil {
+      types.insert(.fileURL, at: 0)
+    }
+    return types
   }
 
   override func paste(_ sender: Any?) {
+    let pb = NSPasteboard.general
+    if let onPasteFiles,
+      let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+      !urls.isEmpty
+    {
+      onPasteFiles(urls)
+      return
+    }
+    if let onPasteImage {
+      let plain = pb.string(forType: .string) ?? ""
+      if plain.isEmpty {
+        if let png = pb.data(forType: .png), !png.isEmpty {
+          onPasteImage(png, DraftAttachmentMime.imagePNG)
+          return
+        }
+        if let jpg = pb.data(forType: Self.jpegPasteboardType), !jpg.isEmpty {
+          onPasteImage(jpg, DraftAttachmentMime.imageJPEG)
+          return
+        }
+      }
+    }
     pasteAsPlainText(sender)
+  }
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if onPasteFiles != nil, hasDraggedFileURLs(sender.draggingPasteboard) {
+      onDragHover?(true)
+      return .copy
+    }
+    return super.draggingEntered(sender)
+  }
+
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if onPasteFiles != nil, hasDraggedFileURLs(sender.draggingPasteboard) {
+      return .copy
+    }
+    return super.draggingUpdated(sender)
+  }
+
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    onDragHover?(false)
+    super.draggingExited(sender)
+  }
+
+  override func draggingEnded(_ sender: NSDraggingInfo) {
+    onDragHover?(false)
+    super.draggingEnded(sender)
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    onDragHover?(false)
+    if let onPasteFiles,
+      let urls = sender.draggingPasteboard.readObjects(
+        forClasses: [NSURL.self],
+        options: [.urlReadingFileURLsOnly: true]
+      ) as? [URL],
+      !urls.isEmpty
+    {
+      onPasteFiles(urls)
+      return true
+    }
+    return super.performDragOperation(sender)
+  }
+
+  private func hasDraggedFileURLs(_ pasteboard: NSPasteboard) -> Bool {
+    pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
   }
 
   override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {

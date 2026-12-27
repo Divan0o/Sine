@@ -1,17 +1,28 @@
-import { NodeChildProcess, NodeFS, NodePath, NodeOS } from "./platform.ts";
+import { NodeCrypto, NodeChildProcess, NodeFS, NodePath, NodeOS } from "./platform.ts";
 import { documentPattern } from "./protected.ts";
 import { probeText, type ProbePlan } from "./contrast.ts";
 import { invalid, need } from "./guards.ts";
 
 export type Check = "test" | "build" | "lint";
-const commands = { test: ["test.mjs"], build: ["build.mjs"], lint: ["--check", "index.js"] };
+const commands = {
+  test: ["test.mjs"],
+  build: ["build.mjs"],
+  lint: ["--check", "index.js"],
+} as const;
+export const protectedCheckEntries: readonly string[] = Object.freeze(
+  Object.values(commands).map(args => args.at(-1)!)
+);
+export function isProtectedCheckPath(path: string): boolean {
+  return path.normalize("NFKC").toLowerCase().split(/[\\/]/u)
+    .some(segment => protectedCheckEntries.includes(segment.replace(/\.+$/u,"")));
+}
 const launcher = "/usr/bin/sandbox-exec";
 const runtime = process.execPath;
 const denied = "隔离检查未通过，请核对后重试。";
 
 // No profile interpolation of user paths. Only the pinned Node binary can
 // exec. The loader's system library rules do not grant general file access.
-function profile(dir: string, args: string[], readOnly: boolean) {
+function profile(dir: string, args: string[], readOnly: boolean, frozen: boolean) {
   const parents: string[] = [];
   let parent = NodePath.dirname(dir);
   while (parent !== "/") {
@@ -30,7 +41,9 @@ function profile(dir: string, args: string[], readOnly: boolean) {
     '(allow file-map-executable (literal (param "NODE")) (subpath "/System/Library") (subpath "/usr/lib"))',
     readOnly
       ? '(allow file-read-metadata (literal (param "ROOT")))'
-      : '(allow file-read* file-write* (subpath (param "ROOT")))',
+      : frozen
+        ? '(allow file-read* (subpath (param "ROOT")))(allow file-read* file-write* (subpath (param "OUTPUT")))'
+        : '(allow file-read* file-write* (subpath (param "ROOT")))',
     `(deny file-read* file-write* (subpath (param "GIT")) (regex #"/(?i:\\.git|${documentPattern})(/|$)"))`,
     "(deny network*)",
     '(allow file-read-metadata (literal "/") (literal "/dev") (literal "/usr") (literal "/System") ' +
@@ -39,7 +52,7 @@ function profile(dir: string, args: string[], readOnly: boolean) {
     "(allow sysctl-read)",
   ].join("\n");
 }
-function invocation(root: string, argv: string[], readOnly: boolean) {
+function invocation(root: string, argv: readonly string[], readOnly: boolean, output?: string) {
   need(
     NodeOS.platform() === "darwin" &&
       NodeFS.realpathSync.native(root) === root &&
@@ -50,7 +63,8 @@ function invocation(root: string, argv: string[], readOnly: boolean) {
   const st = NodeFS.lstatSync(root);
   need(st.isDirectory() && (st.mode & 0o777) === 0o700 && st.uid === process.getuid?.(), denied);
   const flags = ["-DROOT=" + root, "-DNODE=" + runtime, "-DGIT=" + NodePath.join(root, ".git")];
-  const policy = profile(root, flags, readOnly);
+  if(output) flags.push("-DOUTPUT=" + output);
+  const policy = profile(root, flags, readOnly,!!output);
   return [...flags, "-p", policy, runtime, ...argv];
 }
 const env = { PATH: "/nonexistent" };
@@ -71,6 +85,7 @@ const c=require("node:net").connect(9,"127.0.0.1");
 c.on("connect",()=>process.exit(45));
 c.on("error",e=>{if(e.code!=="EPERM"&&e.code!=="EACCES")process.exit(46);process.stdout.write("ok")});
 `;
+export type CheckReport = { exitCode: number | null; outputDigest: string };
 export class Seatbelt {
   private running = new Map<string, () => void>();
   async available(root: string, id: string) {
@@ -80,12 +95,21 @@ export class Seatbelt {
       return false;
     }
   }
-  async run(root: string, id: string, check: Check) {
+  async run(root: string, id: string, check: Check, frozen = false, report?: (result: CheckReport) => void) {
     need(Object.hasOwn(commands, check), invalid);
     const args = commands[check];
     const st = NodeFS.lstatSync(NodePath.join(root, args.at(-1)!));
     need(st.isFile() && st.nlink === 1, denied);
-    return (await this.launch(root, id, args, "check")) !== undefined;
+    if (!frozen) return (await this.launch(root, id, args, "check")) !== undefined;
+    // Worker reviews test a fixed tree. Only disposable output is writable.
+    const output = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync.native(NodeOS.tmpdir()),"sine-check-"));
+    try {
+      NodeFS.chmodSync(output, 0o700);
+      need(!output.startsWith(root+"/") && !root.startsWith(output+"/"),denied);
+      return (await this.launch(root,id,args,"check",undefined,output,report))!==undefined;
+    } finally {
+      NodeFS.rmSync(output,{recursive:true,force:true});
+    }
   }
   async contrast(root: string, id: string, plan: ProbePlan) {
     // Only the bundled transform is executable. No user text on argv,
@@ -113,15 +137,17 @@ export class Seatbelt {
   private launch(
     root: string,
     id: string,
-    argv: string[],
+    argv: readonly string[],
     mode: "test" | "check" | "contrast",
     input?: string,
+    output?: string,
+    report?: (result: CheckReport) => void,
   ): Promise<string | undefined> {
     need(!this.running.has(id), invalid);
-    const flags = invocation(root, argv, mode === "contrast");
+    const flags = invocation(root, argv, mode === "contrast",output);
     const child = NodeChildProcess.spawn(launcher, flags, {
       cwd: root,
-      env,
+      env: output ? {...env, TMPDIR:output} : env,
       shell: false,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
@@ -146,7 +172,13 @@ export class Seatbelt {
       child.stdin.end(input);
       const timer = AbortSignal.timeout(mode === "check" ? 60000 : 6000);
       timer.addEventListener("abort", cancel, { once: true });
-      child.stdout.setEncoding("utf8");
+      // Never retain raw output from an untrusted project.
+      const digest = report ? NodeCrypto.createHash("sha256") : null;
+      if (digest) {
+        child.stdout.on("data", (chunk: Buffer) => digest.update(chunk));
+        child.stderr.on("data", (chunk: Buffer) => digest.update(chunk));
+      }
+      if (mode !== "check") child.stdout.setEncoding("utf8");
       child.stdout.on("data", (buf: string) => {
         if (mode === "check" || cancelled) return;
         if (result.length + buf.length > 8192) cancel();
@@ -160,6 +192,7 @@ export class Seatbelt {
       child.once("close", (code) => {
         timer.removeEventListener("abort", cancel);
         this.running.delete(id);
+        if (digest && report) report({exitCode: cancelled ? null : code,outputDigest:digest.digest("hex")});
         resolve(!cancelled && code === 0 ? result : undefined);
       });
     });

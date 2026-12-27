@@ -87,6 +87,7 @@ private final class CheckWorkbench: NSObject {
   var tracks = [DeskObject]()
   var root: Element { Element(node: window.contentView!, window: window) }
   var trackPageReads = 0
+  var orderCommits = 0
   var outstanding = 0
   var slowPending = false
   var finished = 0.0
@@ -113,6 +114,17 @@ private final class CheckWorkbench: NSObject {
     }
     model.post = { [unowned self] payload in
       let request = SineItem(payload)
+      if request["method"] == "workbench.reorder" {
+        let input = tracks.compactMap { $0["id"] as? String }
+        let output = request.strings("ids")
+        guard request.strings("expected_order") == input,
+          output == BotDrop.movedStep(input, id: input[0], delta: 1) else { misses += 1; return false }
+        tracks.swapAt(0,1)
+        orderCommits += 1
+        model.receive("botResult",["requestId":request["requestId"]])
+        refresh()
+        return true
+      }
       if request["method"] == "workbench.info" {
         slowPending = true
         let start = now()
@@ -171,7 +183,16 @@ private final class CheckWorkbench: NSObject {
   var recent: Bool { args.contains("--recent") }
   func refresh() {
     let projected = recent ? Array(records.prefix(32)) : records
-    bots.receive("botInbox", SineItem(["jobs": projected, "bots": tracks]), model: model)
+    var routes = [DeskObject]()
+    if args.contains("--wires") {
+      for i in 0..<(min(records.count,500) - 1) {
+        routes.append(["id":"wire-\(i)", "sourceId":"J\(i)", "targetId":"J\(i+1)",
+          "sourceBot":"B\(i % count)", "targetBot":"B\((i+1) % count)",
+          "status":records[i]["status"] as? String ?? "idle", "mode":i % 2 == 0 ? "auto" : "manual",
+          "pending":0, "revision":1])
+      }
+    }
+    bots.receive("botInbox", SineItem(["jobs": projected, "bots": tracks, "routes":routes]), model: model)
   }
   func pump(until limit: Date) {
     repeat {
@@ -206,15 +227,18 @@ private final class CheckWorkbench: NSObject {
     func observe(_ name: String, _ condition: () -> Bool) {
       pump(until: Date().addingTimeInterval(1))
       ScopeView.frames = 0
+      TaskWireController.frames = 0
+      let cpuStart = clock()
       let start = now()
       var invalid = 0
       repeat {
         if !condition() { invalid += 1 }
         pump(until: Date().addingTimeInterval(0.1))
       } while now() - start < duration * 1000
-      if invalid != 0 || ScopeView.frames != 0 { failures += 1 }
+      if invalid != 0 || ScopeView.frames != 0 || TaskWireController.frames != 0 { failures += 1 }
       print(
-        name, "ms", now() - start, "frames", ScopeView.frames, "invalid", invalid,
+        name, "ms", now() - start, "frames", ScopeView.frames, "wireFrames", TaskWireController.frames,
+        "cpuPercent", Double(clock() - cpuStart) * 100000 / Double(CLOCKS_PER_SEC) / (now() - start), "invalid", invalid,
         window.occlusionState.rawValue, window.isVisible, window.isMiniaturized, bots.active.count)
       fflush(stdout)
     }
@@ -224,7 +248,8 @@ private final class CheckWorkbench: NSObject {
     refresh()
     ScopeView.frames = 0
     pump(until: Date().addingTimeInterval(1))
-    print("running.frames", ScopeView.frames)
+    print("running.frames", ScopeView.frames, "wireFrames",TaskWireController.frames)
+    if args.contains("--wires") && TaskWireController.frames == 0 { failures += 1 }
     if ScopeView.frames == 0 { failures += 1 }
     window.miniaturize(nil)
     observe("miniaturized") { window.isMiniaturized }
@@ -306,7 +331,7 @@ private final class CheckWorkbench: NSObject {
     }
     if scenario == "collapsed" { check("collapsedSwitch", 50) }
     if scenario == "dense" { check("denseHistory", 100) }
-    if ["scroll", "zoom", "drag"].contains(scenario) {
+    if ["scroll", "zoom", "drag", "height", "order"].contains(scenario) {
       check("displayInterval", 16.7)
       if over100 > 0 { exceeded.append("mainOver100") }
     }
@@ -362,7 +387,13 @@ private final class CheckWorkbench: NSObject {
   func track(_ index: Int) -> Element? {
     root.find { baseline ? $0.value == "Track-\(index)" : $0.id == "bot-B\(index)" }
   }
+  private func startInactive() {
+    NSApp.deactivate()
+    if !wait(for: { !self.window.isKeyWindow }) { misses += 1 }
+    add("startsInactive", window.isKeyWindow ? 0 : 1)
+  }
   func selection(_ scenario: String, bot: Bool = false) {
+    if bot && args.contains("--inactive-title") { startInactive() }
     let slow = scenario == "slow"
     let stream = scenario == "stream"
     if stream {
@@ -738,12 +769,94 @@ private final class CheckWorkbench: NSObject {
     for child in view.subviews { if let found = scroll(child) { return found } }
     return nil
   }
+  // The native handles use a modal event tracking loop. Queue drag and release
+  // before down so AppKit, not a direct call to the controller, routes all three.
+  private func handle(_ id: String) -> Element? {
+    func find(_ view: NSView) -> NSView? {
+      if view.accessibilityIdentifier() == id { return view }
+      for child in view.subviews { if let match = find(child) { return match } }
+      return nil
+    }
+    guard let view = find(window.contentView!) else { return nil }
+    return Element(node: view, window: window)
+  }
+  private func pull(_ source: Element, to pt: NSPoint) {
+    for type in [NSEvent.EventType.leftMouseUp, .leftMouseDragged] {
+      let ev = NSEvent.mouseEvent(with:type,location:pt,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+        windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:type == .leftMouseUp ? 0 : 1)!
+      NSApp.postEvent(ev,atStart:true)
+    }
+    source.event(.leftMouseDown,at:source.center)
+  }
+  // Separate from timing samples. Drive cancellation, hit testing and the keyboard
+  // menu through the same AppKit handles used by a normal window.
+  func trackBoundaries() {
+    defer { report("boundaries") }
+    guard let grip = handle("track-grip-B0"), let lower = handle("track-grip-B1"),
+          let resize = handle("track-resize-B0") else { misses += 1; return }
+    let original = bots.tracks(solo: "").map(\.id)
+    let orderStart = orderCommits
+    func verify(_ condition: Bool, _ name: String) {
+      if !condition { misses += 1; print("FAIL", name) }
+      add(name, condition ? 1 : 0)
+    }
+    pull(grip, to: NSPoint(x: -10, y: lower.center.y))
+    layout()
+    verify(orderCommits == orderStart, "outsideWindow")
+    let escape = NSEvent.keyEvent(with: .keyDown, location: lower.center, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+      characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    NSApp.postEvent(escape, atStart: true)
+    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: lower.center,
+      modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!, atStart: true)
+    grip.event(.leftMouseDown, at: grip.center)
+    grip.event(.leftMouseUp, at: lower.center)
+    layout()
+    verify(orderCommits == orderStart && bots.tracks(solo: "").map(\.id) == original, "escape")
+    pull(resize, to: NSPoint(x: resize.center.x, y: resize.center.y - 190))
+    layout()
+    verify(bots.layout.trackHeight(for: "B0") == 180 && bots.layout.trackHeight(for: "B1") == 60, "maxHeight")
+    guard let reset = handle("track-resize-B0") else { misses += 1; return }
+    let down = NSEvent.mouseEvent(with: .leftMouseDown, location: reset.center, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+      eventNumber: 3, clickCount: 2, pressure: 1)!
+    window.sendEvent(down)
+    reset.event(.leftMouseUp, at: reset.center)
+    layout()
+    verify(bots.layout.trackHeight(for: "B0") == 60 && orderCommits == orderStart, "reset")
+    func move(_ id: String, _ index: Int) -> Bool {
+      guard let button = handle("track-grip-" + id), let view = button.node as? NSView,
+        let key = view.menu(for: down)?.item(at: index), key.isEnabled, let action = key.action
+      else { return false }
+      return NSApp.sendAction(action, to: key.target, from: key)
+    }
+    verify(move("B0", 1) && wait(for: { self.orderCommits == orderStart + 1 }), "moveDown")
+    layout()
+    verify(move("B0", 0) && wait(for: { self.orderCommits == orderStart + 2 })
+      && bots.tracks(solo: "").map(\.id) == original, "moveUp")
+  }
+
   func gesture(_ name: String) {
+    if name == "order" && args.contains("--inactive-order") { startInactive() }
     for step in 0..<n {
       let even = step.isMultiple(of: 2)
       var action: () -> Void
       var changed: () -> Bool
-      if name == "scroll" {
+      if name == "height" {
+        guard let grip = handle("track-resize-B0") else { misses += 1; break }
+        let to = NSPoint(x:grip.center.x,y:grip.center.y + (even ? -32 : 32))
+        action = { self.pull(grip,to:to) }
+        changed = { self.bots.layout.trackHeight(for:"B0") == (even ? 92 : 60) && self.bots.layout.trackHeight(for:"B1") == 60 }
+      } else if name == "order" {
+        let from = tracks[0]["id"] as! String, next = tracks[1]["id"] as! String
+        guard let grip = handle("track-grip-" + from), let below = handle("track-grip-" + next)
+          else { misses += 1; break }
+        let to = NSPoint(x:grip.center.x,y:below.center.y - 14)
+        let before = orderCommits
+        action = { self.pull(grip,to:to) }
+        changed = { self.orderCommits == before+1 && self.bots.tracks(solo:"").first?.id == next }
+      } else if name == "scroll" {
         guard let view = scroll(window.contentView!),
           let cg = CGEvent(
             scrollWheelEvent2Source: nil,
@@ -961,10 +1074,10 @@ private final class CheckWorkbench: NSObject {
     var ran = false
     for scenario in [
       "firstTask", "task", "bot", "slow", "stream", "settings", "scroll", "zoom", "drag", "preview",
-      "paint", "rapid", "collapsed", "dense",
+      "paint", "rapid", "collapsed", "dense", "height", "order", "boundaries",
     ] {
       // These tests need an untouched viewport. Run in a fresh process with --only.
-      if ["rapid", "collapsed", "dense"].contains(scenario) && !args.contains("--only") { continue }
+      if ["rapid", "collapsed", "dense","height","order","boundaries"].contains(scenario) && !args.contains("--only") { continue }
       if baseline && ["zoom", "drag", "paint"].contains(scenario) { continue }
       if args.contains("--only") && !args.contains(scenario) { continue }
       ran = true
@@ -978,10 +1091,11 @@ private final class CheckWorkbench: NSObject {
       case "collapsed":
         if !collapsedTracks() { misses += 1 }
         report(scenario)
+      case "boundaries": trackBoundaries()
       case "paint": paint()
       case "preview": preview()
       case "settings": panel()
-      case "scroll", "zoom", "drag": gesture(scenario)
+      case "scroll", "zoom", "drag", "height", "order": gesture(scenario)
       default: selection(scenario, bot: scenario == "bot")
       }
     }

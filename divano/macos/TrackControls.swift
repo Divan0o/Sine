@@ -84,19 +84,48 @@ extension BotSlice {
   }
   func openClip(_ model: SineSession, _ id: String) {
     guard !id.isEmpty else { return }
-    if target == id && history.last?.id == id { layout.collapsed = false; return }
-    let job = cachedJob(id)
-    if let job { choose(job["botId"]) }
+    let execId = executionId(for: id)
+    if target == id, let execId, history.last?.id == execId {
+      if layout.collapsed { layout.collapsed = false }
+      return
+    }
+    let job = cachedJob(id) ?? execId.flatMap { cachedJob($0) }
+    if let job {
+      choose(job["botId"])
+      if execId == nil || job["status"] == "waiting" || (!job["roundNo"].isEmpty && job["roundNo"] != "0") {
+        target = id
+        connect(model, sourceId: "", targetId: id, targetBot: job["botId"])
+        return
+      }
+    } else if let match = browser.matches.first(where: { $0.id == id }) {
+      choose(match["botId"])
+      if execId == nil || match["status"] == "waiting" || (!match["roundNo"].isEmpty && match["roundNo"] != "0") {
+        target = id
+        connect(model, sourceId: "", targetId: id, targetBot: match["botId"])
+        return
+      }
+    }
     clearReader()
-    layout.collapsed = false
-    target = id
+    if layout.collapsed { layout.collapsed = false }
+    if target != id { target = id }
     if job != nil { revealSelected(model, selectedBot) }
     if restoreHistory() { return }
-    guard let job else { send(model,"jobs.get",["jobId":id]); return }
-    if job["status"] == "completed" || !job["previousId"].isEmpty {
-      send(model, "workbench.history", ["jobId":id])
-    } else if ["failed","needs_verification"].contains(job["status"]) {
-      readJob(model, job)
+    guard let job else {
+      if let execId { send(model, "jobs.get", ["jobId": execId]) }
+      else { send(model, "jobs.get", ["jobId": id]) }
+      return
+    }
+    guard let execId else { return }
+    let exactJob: SineItem = {
+      if let live = cachedJob(execId) { return live }
+      var fields = job.raw
+      fields["id"] = execId
+      return SineItem(fields)
+    }()
+    if exactJob["status"] == "completed" || !exactJob["previousId"].isEmpty {
+      send(model, "workbench.history", ["jobId": execId])
+    } else if ["failed", "needs_verification"].contains(exactJob["status"]) {
+      readJob(model, exactJob)
     }
   }
   func needsAttention(_ id: String) -> Bool {
@@ -116,6 +145,16 @@ extension BotSlice {
   func paint(_ model: SineSession, _ bot: SineItem, _ field: String, _ value: Any) {
     guard ["waveform", "color", "track_order"].contains(field) else { return }
     send(model, "bots.updateUiSynth", ["botId": bot.id, field: value])
+  }
+  func reorderTracks(_ model: SineSession, _ ids: [String]) {
+    let current = tracks(solo: "").map(\.id)
+    guard !ids.isEmpty,
+      !ids.contains(""),
+      ids.count == current.count,
+      Set(ids) == Set(current),
+      ids != current
+    else { return }
+    send(model, "workbench.reorder", ["ids": ids, "expected_order": current])
   }
 }
 

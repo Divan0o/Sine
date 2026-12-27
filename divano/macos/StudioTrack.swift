@@ -57,6 +57,8 @@ struct StudioTrack: View, Equatable {
       && lhs.animate == rhs.animate && lhs.soloID == rhs.soloID && lhs.query == rhs.query
       && lhs.canReorderBots == rhs.canReorderBots && lhs.canReorderTasks == rhs.canReorderTasks
       && lhs.isFiltering == rhs.isFiltering && lhs.botOrderIds == rhs.botOrderIds
+      && lhs.trackHeight == rhs.trackHeight && lhs.reorder === rhs.reorder
+      && lhs.wires === rhs.wires
 
   }
   let model: SineSession
@@ -72,10 +74,12 @@ struct StudioTrack: View, Equatable {
   let isFiltering: Bool
   let botOrderIds: [String]
   @Binding var draggingBot: String?
+  let trackHeight: CGFloat
+  let reorder: TrackReorderController?
+  let wires: TaskWireController?
 
   @SineState private var editing = false
   @SineState private var rowVisible = false
-  @SineState private var endTargeted = false
 
   init(
     model: SineSession,
@@ -90,7 +94,10 @@ struct StudioTrack: View, Equatable {
     canReorderTasks: Bool = false,
     isFiltering: Bool = false,
     botOrderIds: [String] = [],
-    draggingBot: Binding<String?> = .constant(nil)
+    draggingBot: Binding<String?> = .constant(nil),
+    trackHeight: CGFloat = WorkbenchLayout.defaultTrackHeight,
+    reorder: TrackReorderController? = nil,
+    wires: TaskWireController? = nil
   ) {
     self.model = model
     self.bots = bots
@@ -108,6 +115,9 @@ struct StudioTrack: View, Equatable {
     self.isFiltering = isFiltering
     self.botOrderIds = botOrderIds
     _draggingBot = draggingBot
+    self.trackHeight = WorkbenchLayout.clampTrackHeight(trackHeight)
+    self.reorder = reorder
+    self.wires = wires
   }
 
   private var paused: Bool { bot["status"] == "paused" }
@@ -136,14 +146,14 @@ struct StudioTrack: View, Equatable {
     } ?? false
 
     HStack(spacing: 0) {
-      botHeadDragDrop(botHead)
+      botHead
       Rectangle()
         .fill(chosen ? tint.opacity(0.45) : Ink.hairline)
-        .frame(width: 1, height: 60)
+        .frame(width: 1, height: trackHeight)
       TaskLane(model:model, bots:bots, bot:bot, groups:groups, selected:selectedTask,
         clipWidth:bots.layout.clipWidth, canReorder:canReorderTasks && lane?.canMove == true && BotChoice.providers.contains(bot["provider"]), filtering:isFiltering,
-        more:canLoadMore,tint:tint)
-        .frame(maxWidth:.infinity).frame(height:60)
+        more:canLoadMore, tint:tint, trackHeight:trackHeight, wires:wires)
+        .frame(maxWidth:.infinity).frame(height:trackHeight)
       if let lane, !isFiltering, lane.pageFailed || lane.loadFailed, !lane.loading {
         let retryMore = lane.pageFailed && lane.loaded && !lane.stale && !lane.afterId.isEmpty
         Button {
@@ -168,13 +178,21 @@ struct StudioTrack: View, Equatable {
           .disabled(!canLoadMore).padding(.trailing, 8)
       }
     }
-    .frame(height: 60)
+    .frame(height: trackHeight)
     .background(chosen ? tint.opacity(0.06) : Ink.page, in: RoundedRectangle(cornerRadius: 8))
+    .background {
+      TrackRowProbe(botId: bot.id, controller: reorder)
+    }
     .clipShape(RoundedRectangle(cornerRadius: 8))
     .overlay(
       RoundedRectangle(cornerRadius: 8)
         .stroke(chosen ? tint : Ink.border, lineWidth: chosen ? 1.75 : 1)
     )
+    .overlay(alignment: .bottom) {
+      TrackResizeHandle(botId: bot.id, layout: bots.layout, tint: tint, reorder: reorder)
+        .frame(height: 6)
+        .frame(maxWidth: .infinity)
+    }
     .onAppear { rowVisible = true }
     .onChange(of: rowVisible && !isFiltering && lane?.loaded != true &&
       lane?.loading != true && lane?.loadFailed != true && bot.raw["orderRevision"] != nil,
@@ -186,14 +204,42 @@ struct StudioTrack: View, Equatable {
     }
   }
 
+  private func pressTitle(_ count: Int) {
+    if count == 2 && BotChoice.providers.contains(bot["provider"]) { configure() }
+    else { bots.selectTrack(model, bot.id) }
+  }
+
   private var botHead: some View {
-    HStack(spacing: 8) {
+    let canMoveUp = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: -1) != nil
+    let canMoveDown = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: 1) != nil
+
+    return HStack(spacing: 5) {
+      TrackReorderHandle(
+        botId: bot.id,
+        botName: bot["name"],
+        orderIds: botOrderIds,
+        canReorder: canReorderBots,
+        tint: tint,
+        controller: reorder,
+        onClick: { bots.selectTrack(model, bot.id) },
+        onDoubleClick: {
+          if BotChoice.providers.contains(bot["provider"]) {
+            configure()
+          } else {
+            bots.selectTrack(model, bot.id)
+          }
+        }
+      )
+      .frame(width: 16)
+      .frame(maxHeight: .infinity)
+      .padding(.vertical, 8)
+
       Button {
         editing.toggle()
       } label: {
         ScopeView(waveform: bot.synth["waveform"], tint: tint, animate: laneAnimate)
           .frame(width: 34, height: 18)
-          .padding(4)
+          .padding(3)
           .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
       }
       .buttonStyle(.plain)
@@ -206,7 +252,7 @@ struct StudioTrack: View, Equatable {
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 5) {
           Circle().fill(tint).frame(width: 6, height: 6)
-          Text(verbatim: bot["name"])
+          Text(verbatim: bot["name"] + (bot["role"] == "worker" ? " · Worker" : ""))
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(Ink.text)
             .lineLimit(1)
@@ -221,17 +267,39 @@ struct StudioTrack: View, Equatable {
         .font(.system(size: 10, weight: .medium))
         .foregroundStyle(Ink.sub)
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+      .overlay {
+        TrackTitleClick(botId: bot.id, select: pressTitle)
+          .accessibilityHidden(true)
+      }
 
       Menu {
         Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
           solo = solo == bot.id ? "" : bot.id
         }
-        if BotChoice.providers.contains(bot["provider"]) {
-        Button(paused ? "恢复" : "暂停") {
-          bots.setTrack(model, bot, paused ? "active" : "paused")
+        Divider()
+        Button {
+          if let next = BotDrop.movedStep(botOrderIds, id: bot.id, delta: -1) {
+            bots.reorderTracks(model, next)
+          }
+        } label: {
+          Label("上移", systemImage: "arrow.up")
         }
-        Button("Bot 设置…") { configure() }
+        .disabled(!canMoveUp)
+        Button {
+          if let next = BotDrop.movedStep(botOrderIds, id: bot.id, delta: 1) {
+            bots.reorderTracks(model, next)
+          }
+        } label: {
+          Label("下移", systemImage: "arrow.down")
+        }
+        .disabled(!canMoveDown)
+        if BotChoice.providers.contains(bot["provider"]) {
+          Divider()
+          Button(paused ? "恢复" : "暂停") {
+            bots.setTrack(model, bot, paused ? "active" : "paused")
+          }
+          Button("Bot 设置…") { configure() }
         }
       } label: {
         Image(systemName: "ellipsis")
@@ -241,16 +309,16 @@ struct StudioTrack: View, Equatable {
       .menuStyle(.borderlessButton)
       .frame(width: 22)
     }
-    .padding(.horizontal, 8)
-    .frame(width: 172, height: 60)
+    .padding(.leading, 4)
+    .padding(.trailing, 6)
+    .frame(width: 184, height: trackHeight)
     .contentShape(Rectangle())
     .onTapGesture {
-      if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type),
-        event.clickCount == 2, BotChoice.providers.contains(bot["provider"]) {
-        configure()
-        return
+      if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type) {
+        pressTitle(event.clickCount)
+      } else {
+        pressTitle(1)
       }
-      bots.selectTrack(model, bot.id)
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(bot["name"])
@@ -258,29 +326,34 @@ struct StudioTrack: View, Equatable {
     .accessibilityValue(chosen ? "已选中" : "")
     .accessibilityAddTraits(chosen ? .isSelected : [])
   }
+}
 
-  @ViewBuilder
-  private func botHeadDragDrop<V: View>(_ view: V) -> some View {
-    if canReorderBots {
-      view
-        .onDrag {
-          draggingBot = bot.id
-          let item = NSItemProvider()
-          item.registerDataRepresentation(forTypeIdentifier: BotDrop.type, visibility: .ownProcess) {
-            done in
-            done(Data(bot.id.utf8), nil)
-            return nil
-          }
-          return item
-        }
-        .onDrop(
-          of: [BotDrop.type],
-          delegate: BotDrop(target: bot.id, ids: botOrderIds, dragging: $draggingBot) { ids in
-            bots.send(model, "workbench.reorder", ["ids": ids])
-          }
-        )
-    } else {
-      view
+// SwiftUI's tap recognizer ignores a click delivered while the window is inactive.
+// Accept activation clicks only over the non-destructive track title.
+private struct TrackTitleClick: NSViewRepresentable {
+  let botId: String
+  let select: (Int) -> Void
+
+  func makeNSView(context: Context) -> HitArea { HitArea() }
+  func updateNSView(_ view: HitArea, context: Context) {
+    view.botId = botId
+    view.select = select
+  }
+  final class HitArea: NSView {
+    var botId = ""
+    var select: ((Int) -> Void)?
+    private var pressed: String?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+      pressed = event.buttonNumber == 0 ? botId : nil
+    }
+    override func mouseDragged(with event: NSEvent) {
+      if !bounds.contains(convert(event.locationInWindow, from:nil)) { pressed = nil }
+    }
+    override func mouseUp(with event: NSEvent) {
+      defer { pressed = nil }
+      guard pressed == botId, bounds.contains(convert(event.locationInWindow, from:nil)) else { return }
+      select?(event.clickCount)
     }
   }
 }

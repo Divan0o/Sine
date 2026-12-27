@@ -16,6 +16,7 @@ import {
   migrationV2,
   migrationV3,
   migrationV4,
+  migrateV5,
 } from "../apps/sine/src/bot/migration.ts";
 import { moveTask, trackPage } from "../apps/sine/src/bot/taskOrder.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
@@ -197,7 +198,7 @@ for (const [version, provider] of [
         try {
           e.recover();
           await Promise.all(e.active.values());
-          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 5);
+          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 6);
           NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
           NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
           NodeAssert.equal(s.get("PRAGMA synchronous").synchronous, 2);
@@ -360,7 +361,7 @@ NodeTest.test(
     }
     const reopened = new BotEngine(old.home, f.provider, () => f.now);
     try {
-      NodeAssert.equal(reopened.s.get("PRAGMA user_version").user_version, 5);
+      NodeAssert.equal(reopened.s.get("PRAGMA user_version").user_version, 6);
       NodeAssert.equal(jobFor(reopened.s, old.pending.id).status, "blocked");
       NodeAssert.equal(f.sent.length, 0);
     } finally {
@@ -509,7 +510,7 @@ for (const upgraded of [false, true])
         const e = new BotEngine(old.home, f.provider, () => f.now);
         const { s } = e;
         try {
-          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 5);
+          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 6);
           NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
           const trial = s.get(
             "SELECT status,updated_at FROM harness_trials WHERE trial_id=?",
@@ -586,3 +587,63 @@ for (const upgraded of [false, true])
       }
     },
   );
+
+NodeTest.test(
+  "v5 to v6 preserves existing IDs, references and consent history with zero auto triggers",
+  (t) => {
+    const f = fixture(t),
+      old = oldLibrary(f, 4, "codex");
+    const db = new NodeSqlite.DatabaseSync(old.file);
+    let history;
+    try {
+      migrateV5(
+        {
+          db,
+          get: (sql, ...args) => db.prepare(sql).get(...args),
+          run: (sql, ...args) => db.prepare(sql).run(...args).changes,
+        },
+        f.now,
+      );
+      NodeAssert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
+      history = db.prepare("SELECT * FROM approval_tickets ORDER BY rowid").all();
+    } finally {
+      db.close();
+    }
+    const backup = old.file + ".backup";
+    NodeFS.copyFileSync(old.file, backup, NodeFS.constants.COPYFILE_EXCL);
+    for (let i = 0; i < 2; i++) {
+      const e = new BotEngine(old.home, f.provider, () => f.now);
+      try {
+        NodeAssert.equal(e.s.get("PRAGMA user_version").user_version, 6);
+        NodeAssert.equal(e.s.get("PRAGMA foreign_keys").foreign_keys, 1);
+        NodeAssert.equal(e.s.get("PRAGMA foreign_key_check"), undefined);
+        NodeAssert.deepEqual(e.s.all("SELECT * FROM approval_tickets ORDER BY rowid"), history);
+        NodeAssert.equal(
+          e.s.get("SELECT short_id FROM task_cards WHERE card_id=?", old.done.id).short_id,
+          "#T-091",
+        );
+        NodeAssert.equal(e.s.get("SELECT count(*) n FROM task_links").n, 1);
+        NodeAssert.equal(e.s.get("SELECT count(*) n FROM card_edges").n, 0);
+        NodeAssert.equal(botFor(e.s, old.botId).role, "standard");
+        NodeAssert.equal(e.s.get("SELECT count(*) n FROM job_attachments").n, 0);
+      } finally {
+        e.close();
+      }
+    }
+    // Rehearse the paired database restore on an isolated path, never on a live store.
+    const restored = old.file + ".restored";
+    NodeFS.copyFileSync(backup, restored, NodeFS.constants.COPYFILE_EXCL);
+    const rollback = new NodeSqlite.DatabaseSync(restored, { readOnly: true });
+    try {
+      NodeAssert.equal(rollback.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      NodeAssert.equal(rollback.prepare("PRAGMA user_version").get().user_version, 5);
+      NodeAssert.deepEqual(
+        rollback.prepare("SELECT * FROM approval_tickets ORDER BY rowid").all(),
+        history,
+      );
+      NodeAssert.equal(rollback.prepare("SELECT count(*) n FROM task_links").get().n, 1);
+    } finally {
+      rollback.close();
+    }
+  },
+);

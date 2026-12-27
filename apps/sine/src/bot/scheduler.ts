@@ -88,7 +88,34 @@ export class Routines {
       if (!enabled) this.clearWaiting(botId);
       if (!enabled && queued_job_policy === "cancel_queued") {
         for (const j of s.all<{ job_id: string }>(
-          "SELECT job_id FROM job_runs WHERE bot_id=? AND routine_id IS NOT NULL AND status='queued'",
+          `SELECT j.job_id FROM job_runs j
+           WHERE j.bot_id=?
+             AND (
+               j.routine_id IS NOT NULL
+               OR EXISTS(
+                 SELECT 1 FROM form_deliveries d
+                 WHERE d.id=json_extract(j.scope_json,'$.delivery') AND d.automatic=1
+               )
+             )
+             AND (
+               j.status='queued'
+               OR (
+                 j.status='running'
+                 AND EXISTS(
+                   SELECT 1 FROM action_executions a
+                   WHERE a.job_id=j.job_id AND a.status='pending_exec' AND a.attempt_count=0
+                 )
+                 AND NOT EXISTS(
+                   SELECT 1 FROM action_executions a
+                   WHERE a.job_id=j.job_id
+                     AND (
+                       a.status IN ('executing','outcome_unknown','confirmed_success','confirmed_failed')
+                       OR a.attempt_count>0
+                     )
+                 )
+                 AND NOT EXISTS(SELECT 1 FROM card_leases cl WHERE cl.job_id=j.job_id)
+               )
+             )`,
           botId,
         ))
           this.engine.stop(j.job_id, now);
@@ -103,6 +130,7 @@ export class Routines {
     const id = p.id ?? NodeCrypto.randomUUID();
     s.tx(() => {
       const b = editableBot(s, p.botId);
+      need(b.role !== "worker", invalid);
       need(b.status === "active" && b.auth_generation === p.generation, stale);
       if (p.id !== undefined) {
         const previous = this.rule(id);

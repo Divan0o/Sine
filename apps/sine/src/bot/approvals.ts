@@ -1,9 +1,19 @@
+import { liveDelivery } from "./forms.ts";
 import { partialContext, sameExperience, withExperience } from "./experience.ts";
+import { attachmentDigestList, scopeAttachments, verifyAttachments } from "./attachments.ts";
 import { validAuthorization } from "./modelProof.ts";
 import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import { authorized, jobFor, isTrialJob, transition, type Job, type Provider } from "./domain.ts";
+import {
+  authorized,
+  jobFor,
+  isTrialJob,
+  tier,
+  transition,
+  type Job,
+  type Provider,
+} from "./domain.ts";
 import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -30,6 +40,7 @@ const titles = {
   "skill.draft": "将本次实测步骤保存为技能？",
   "routine.prompt": "将本次实测步骤追加到例程提示词？",
   handoff_escalation: "允许本次委派增加权限？",
+  "worktree.apply": "将以下补丁应用到隔离工作树？",
   "worktree.merge": "将以下改动合并到原分支？",
   "sandbox.run": "允许在强隔离环境中运行一次检查？",
 };
@@ -41,7 +52,22 @@ export function requestApproval(
   op?: LocalAction,
 ) {
   const id = NodeCrypto.randomUUID();
+  const parsedScope = JSON.parse(j.scope_json);
+  if (parsedScope.workerPatch) {
+    need(
+      op &&
+        !change &&
+        !isTrialJob(j) &&
+        j.workspace_mode === "git_worktree" &&
+        tier(s, j) !== "L0_READONLY" &&
+        ["worktree.apply", "sandbox.run", "worktree.merge"].includes(op.kind),
+      invalid,
+    );
+  } else if (op?.kind === "worktree.apply") {
+    need(false, invalid);
+  }
   const send = !change && !op ? withExperience(j) : j;
+  const attachments = !change && !op ? scopeAttachments(j) : [];
   const contextNotice =
     (!op || op.kind === "harness.authorize") &&
     !change &&
@@ -49,7 +75,10 @@ export function requestApproval(
       ? partialContext
       : "";
   const payload = JSON.stringify({
-    ...(send !== j ? { scope: hash(j.scope_json), preview: send.objective_digest } : {}),
+    ...(send !== j || attachments.length
+      ? { scope: hash(j.scope_json), preview: send.objective_digest }
+      : {}),
+    ...(attachments.length ? { attachments: attachmentDigestList(attachments) } : {}),
     ...(op
       ? { kind: op.kind, scope: hash(j.scope_json), preview: hash(text(op.preview, 65536, true)) }
       : {}),
@@ -91,7 +120,9 @@ export function requestApproval(
       : op
         ? op.kind === "sandbox.run"
           ? "当前不能静默执行。批准后仍须通过系统隔离检查。"
-          : "仅批准下方操作。本次授权不会改变助手的默认权限。"
+          : op.kind === "worktree.apply"
+            ? "仅将下方完整补丁应用到隔离工作树，不会修改原分支。"
+            : "仅批准下方操作。本次授权不会改变助手的默认权限。"
         : change
           ? "只在本机写入。加号表示新增行。"
           : "仅发送下方文字，可能消耗模型额度。" + contextNotice,
@@ -103,9 +134,11 @@ export function requestApproval(
         ? { diff: op.preview }
         : change
           ? { diff: change.diff }
-          : send !== j
-            ? { model: j.model_id, diff: send.input_prompt }
-            : { model: j.model_id },
+          : attachments.length
+            ? { model: j.model_id, diff: send.input_prompt, attachments }
+            : send !== j
+              ? { model: j.model_id, diff: send.input_prompt }
+              : { model: j.model_id },
     ),
     JSON.stringify(card),
     JSON.stringify(options),
@@ -154,13 +187,15 @@ export function decide(
     const approved = input.decision === "approve";
     const status = approved ? "approved" : "rejected";
     const result = s.db
-      .prepare(`UPDATE approval_tickets SET status=:status,decided_at=:now_ms,
+      .prepare(
+        `UPDATE approval_tickets SET status=:status,decided_at=:now_ms,
        decided_option_id=:decision,decided_via=:via
        WHERE ticket_id=:id AND status='pending' AND decision_token=:token
        AND auth_generation=(SELECT auth_generation FROM bots WHERE bot_id=approval_tickets.bot_id AND status='active')
        AND expires_at > :now_ms
        AND EXISTS (SELECT 1 FROM job_runs j WHERE j.job_id=approval_tickets.job_id AND j.bot_id=approval_tickets.bot_id
-         AND j.auth_generation=approval_tickets.auth_generation AND j.status='needs_approval')`)
+         AND j.auth_generation=approval_tickets.auth_generation AND j.status='needs_approval')`,
+      )
       .run({
         status,
         decision: input.decision,
@@ -173,19 +208,32 @@ export function decide(
     const t = s.get<Ticket>("SELECT * FROM approval_tickets WHERE ticket_id=?", input.ticketId);
     need(t, stale);
     const j = jobFor(s, t.job_id);
-    const { experience, modelPlan, conversation } = JSON.parse(j.scope_json);
+    const parsedScope = JSON.parse(j.scope_json);
+    const { experience, modelPlan, conversation } = parsedScope;
+    const attachments = t.action_kind === "provider.send" ? scopeAttachments(j) : [];
+    const hasAtt = attachments.length > 0;
     const grant = t.action_kind === "harness.authorize";
     if (grant) need(modelPlan && isTrialJob(j), stale);
     const enriched = t.action_kind === "provider.send" && !!experience;
-    if (enriched || modelPlan || conversation) need(typeof request !== "function", stale);
+    if (
+      enriched ||
+      hasAtt ||
+      modelPlan ||
+      conversation ||
+      parsedScope.delivery ||
+      parsedScope.workerPatch
+    )
+      need(typeof request !== "function", stale);
     if (!approved) {
       s.event("ticket", t.ticket_id, status, now);
       transition(s, j, "failed", now, "rejected");
       return { jobId: j.job_id, outcome: "rejected" as const };
     }
     if (
+      !liveDelivery(s, j) ||
       !authorized(s, j, provider) ||
       !validCheckpoint(s, j) ||
+      (t.action_kind === "provider.send" && !verifyAttachments(s, j)) ||
       (enriched && !sameExperience(s, j.bot_id, experience)) ||
       (grant
         ? !validAuthorization(s, j, t.ticket_id) || !sameExperience(s, j.bot_id, modelPlan.prior)
@@ -201,6 +249,46 @@ export function decide(
     }
     const memory = t.action_kind === "memory.append";
     const trial = isTrialJob(j);
+    if (t.action_kind === "worktree.apply") {
+      need(
+        parsedScope.workerPatch &&
+          !trial &&
+          j.workspace_mode === "git_worktree" &&
+          tier(s, j) !== "L0_READONLY",
+        stale,
+      );
+    }
+    if (parsedScope.workerPatch) {
+      need(
+        !trial &&
+          j.workspace_mode === "git_worktree" &&
+          tier(s, j) !== "L0_READONLY" &&
+          ["worktree.apply", "sandbox.run", "worktree.merge"].includes(t.action_kind),
+        stale,
+      );
+      if (t.action_kind === "sandbox.run" || t.action_kind === "worktree.merge") {
+        need(
+          s.get(
+            `SELECT 1 FROM action_executions WHERE job_id=? AND bot_id=? AND action_kind='worktree.apply'
+             AND ticket_id IS NOT NULL AND status='confirmed_success'`,
+            j.job_id,
+            j.bot_id,
+          ),
+          stale,
+        );
+      }
+      if (t.action_kind === "worktree.merge") {
+        need(
+          s.get(
+            `SELECT 1 FROM action_executions WHERE job_id=? AND bot_id=? AND action_kind='sandbox.run'
+             AND ticket_id IS NOT NULL AND status='confirmed_success'`,
+            j.job_id,
+            j.bot_id,
+          ),
+          stale,
+        );
+      }
+    }
     const local = Object.hasOwn(titles, t.action_kind) && (!memory || trial);
     const locked =
       memory || t.action_kind === "experience.append" || t.action_kind === "routine.prompt";
@@ -217,19 +305,25 @@ export function decide(
           ),
         stale,
       );
+    const preview = JSON.parse(t.preview_json);
+    const send = enriched || hasAtt ? withExperience(j) : j;
     need(
-      (!enriched || JSON.parse(t.preview_json).diff === withExperience(j).input_prompt) &&
+      (!enriched || preview.diff === send.input_prompt) &&
+        (!hasAtt ||
+          (preview.diff === send.input_prompt &&
+            JSON.stringify(preview.attachments) === JSON.stringify(attachments))) &&
         t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
           JSON.stringify({
-            ...(enriched
-              ? { scope: hash(j.scope_json), preview: withExperience(j).objective_digest }
+            ...(enriched || hasAtt
+              ? { scope: hash(j.scope_json), preview: send.objective_digest }
               : {}),
+            ...(hasAtt ? { attachments: attachmentDigestList(attachments) } : {}),
             ...(local
               ? {
                   kind: t.action_kind,
                   scope: hash(j.scope_json),
-                  preview: hash(JSON.parse(t.preview_json).diff),
+                  preview: hash(preview.diff),
                 }
               : {}),
             ...(locked

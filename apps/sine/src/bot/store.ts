@@ -1,3 +1,7 @@
+import { attachmentSchema } from "./attachments.ts";
+import { migrateCards } from "./cards.ts";
+import { evidenceSchema } from "./deliveryEvidence.ts";
+import { deliverySchema } from "./forms.ts";
 import { NodeSqlite, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { assertSafeStoreFile, badFolder, directory, invalid, need } from "./guards.ts";
 import { privateDirectoryId } from "./files.ts";
@@ -57,7 +61,8 @@ export class BotStore {
             version === 2 ||
             version === 3 ||
             version === 4 ||
-            version === 5,
+            version === 5 ||
+            version === 6,
           "任务库版本不兼容，已停止写入。",
         );
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
@@ -82,6 +87,19 @@ export class BotStore {
         if (version < 3) db.exec(migrationV3);
         if (version < 4) db.exec(migrationV4);
         if (version < 5) migrateV5(this, clock());
+        if (version < 6) {
+          if (!this.get("SELECT 1 FROM pragma_table_info('bots') WHERE name='role'")) {
+            db.exec(`ALTER TABLE bots ADD COLUMN role TEXT NOT NULL DEFAULT 'standard' CHECK(role IN ('standard','worker'));
+              CREATE TRIGGER immutable_role BEFORE UPDATE OF role ON bots WHEN NEW.role<>OLD.role
+              BEGIN SELECT RAISE(ABORT,'role'); END;`);
+          }
+          migrateCards(this);
+          db.exec(attachmentSchema);
+          if (!this.get("SELECT 1 FROM sqlite_schema WHERE name='form_submissions'"))
+            db.exec(deliverySchema);
+          need(!this.get("PRAGMA foreign_key_check"), invalid);
+        }
+        db.exec(evidenceSchema);
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;
