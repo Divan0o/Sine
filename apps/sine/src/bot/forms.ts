@@ -1,5 +1,12 @@
 import { isTrialRef, liveDelivery } from "./deliveryAccess.ts";
 export { liveDelivery } from "./deliveryAccess.ts";
+import {
+  formBody,
+  readEvidence,
+  sourceBinding,
+  verifiedTree,
+  type SourceSelection,
+} from "./deliveryEvidence.ts";
 import { NodeCrypto } from "./platform.ts";
 import {
   authorized,
@@ -13,7 +20,7 @@ import {
   type Job,
 } from "./domain.ts";
 import { createReceiver, bindAttempt } from "./cards.ts";
-import { hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
+import { digestLabel, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 import { canTrigger } from "./taskLinks.ts";
 import { planHandoff } from "./policy.ts";
@@ -72,6 +79,7 @@ type Edge = {
 type Delivery = {
   id: string;
   parent_id: string;
+  origin: string;
   body: string;
   edge_id: string;
   edge_rev: number;
@@ -82,7 +90,7 @@ type Delivery = {
   round_no: number | null;
 };
 const byDelivery =
-  "SELECT d.*,x.parent_id,x.body FROM form_deliveries d JOIN form_submissions x ON x.id=d.submission_id";
+  "SELECT d.*,x.parent_id,x.origin,x.body FROM form_deliveries d JOIN form_submissions x ON x.id=d.submission_id";
 function card(s: BotStore, id: string) {
   const c = s.get<Card>("SELECT * FROM task_cards WHERE card_id=?", id);
   need(c, invalid);
@@ -292,6 +300,20 @@ function accept(
       limit: JSON.parse(botFor(s, root.bot_id).budget_json).fanout,
     });
   if (!plan) return refuse("委派循环、层级或根任务额度受限");
+  const binding = readEvidence(s, d.id, d.body);
+  if (binding?.replyHash && hash(jobFor(s, d.origin).summary_md ?? "") !== binding.replyHash)
+    return refuse("交付内容已变化");
+  if (
+    (binding?.selection || binding?.verificationOf) &&
+    (plan.effective === "L0_READONLY" || to.role !== "worker")
+  )
+    return refuse("需由有隔离文件权限的 Worker 接收");
+  const reproduction = binding?.verificationOf
+    ? verifiedTree(e, parent, binding.verificationOf)
+    : undefined;
+  if (reproduction) need(binding?.digest === reproduction.binding.digest, stale);
+  if (binding?.selection)
+    need(sourceBinding(binding.selection).binding.digest === binding.digest, stale);
   const prompt = text([dst.instruction, d.body].filter(Boolean).join("\n\n"), 4096, true);
   const round = retry
     ? d.round_no
@@ -316,6 +338,8 @@ function accept(
     "handoff",
   );
   const scope = {
+    ...(binding?.selection ? { selection: binding.selection } : {}),
+    ...(reproduction ? { ...reproduction.code, verificationOf: binding!.verificationOf } : {}),
     effective: plan.effective,
     delivery: d.id,
     card: dst.card_id,
@@ -330,6 +354,12 @@ function accept(
     JSON.stringify(scope),
     id,
   );
+  if (reproduction)
+    s.run(
+      "UPDATE job_runs SET workspace_mode='git_worktree',git_branch=? WHERE job_id=?",
+      "sine/" + id,
+      id,
+    );
   s.run(
     "INSERT INTO handoff_edges VALUES(?,?,?,?,?,?,?,'dispatched',?,?)",
     uuid(),
@@ -337,7 +367,13 @@ function accept(
     id,
     parent.bot_id,
     to.bot_id,
-    JSON.stringify(scope),
+    JSON.stringify({
+      effective: plan.effective,
+      delivery: d.id,
+      card: dst.card_id,
+      roundNo: round,
+      attempt,
+    }),
     prompt,
     now,
     now,
@@ -356,6 +392,8 @@ export type Submission = {
   goal: string;
   checks: string;
   constraints: string;
+  selection?: SourceSelection | undefined;
+  proofJobId?: string | undefined;
   includeResult: boolean;
   newWork: boolean;
 };
@@ -384,6 +422,7 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
         p.includeResult,
         p.newWork,
         automatic,
+        ...(p.selection || p.proofJobId ? [p.selection ?? null, p.proofJobId ?? null] : []),
       ]),
     );
     const old = s.get<{ id: string; signature: string }>(
@@ -395,7 +434,14 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
       need(old.signature === fingerprint, invalid);
       return old.id;
     }
-    need(bot.status === "active" && authorized(s, src, e.provider) && !isTrialJob(src), stale);
+    need(
+      bot.status === "active" &&
+        authorized(s, src, e.provider) &&
+        !isTrialJob(src) &&
+        !isTrialRef(s, origin) &&
+        liveDelivery(s, src),
+      stale,
+    );
     const output = s.get<{ verdict: string; summary_md: string }>(
       `SELECT ` + sourceStatusSql + ` AS verdict,j.summary_md FROM job_runs j WHERE j.job_id=?`,
       src.job_id,
@@ -403,24 +449,45 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
     need(output?.verdict === "available", stale);
     const rows = p.targets.map((target) => {
       const r = edge(s, target.edgeId);
-      need(r.source_id === origin && r.revision === target.revision && allowed(e, src, r), stale);
-      if (bot.role === "worker") need(automatic, invalid);
+      need(r.source_id === origin && r.revision === target.revision, stale);
+      if (bot.role === "worker") need(automatic || !!p.proofJobId, invalid);
+      if (p.selection || p.proofJobId) {
+        const target = botFor(s, card(s, r.target_id).bot_id);
+        need(
+          !automatic &&
+            !p.newWork &&
+            target.role === "worker" &&
+            target.autonomy_tier !== "L0_READONLY" &&
+            tier(s, src) !== "L0_READONLY",
+          invalid,
+        );
+        if (p.proofJobId) need(!p.selection && !p.includeResult && r.mode === "manual", invalid);
+        if (p.selection) need(src.depth === 0 && bot.role !== "worker", invalid);
+      }
       if (automatic) need(r.auto_submit && !p.newWork && p.includeResult, invalid);
-      return r;
+      const verdict = edgeCheck(e, src, r);
+      need(verdict !== "invalid", invalid);
+      const paused = verdict === "paused";
+      if (paused) need(!automatic && p.targets.length > 1, stale);
+      else need(verdict === "ok", stale);
+      return { r, paused };
     });
     need(!p.newWork || (!automatic && bot.role !== "worker" && src.depth === 0), invalid);
-    const body = text(
+    need(!p.newWork || rows.some((row) => !row.paused), stale);
+    const evidence = p.selection
+      ? sourceBinding(p.selection)
+      : p.proofJobId
+        ? verifiedTree(e, src, p.proofJobId)
+        : undefined;
+    const body = formBody(
       [
         text(p.title, 80),
         text(p.goal, 900, true),
         p.checks && "验收 · " + text(p.checks, 420, true),
         p.constraints && "限制 · " + text(p.constraints, 420, true),
-        p.includeResult && "已确认交付物\n" + output.summary_md,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      3500,
-      true,
+      ],
+      p.includeResult ? output.summary_md : "",
+      evidence?.material ?? "",
     );
     const now = e.clock(),
       id = uuid();
@@ -447,9 +514,32 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
       body,
       now,
     );
-    for (const r of rows) {
+    if (evidence || p.includeResult)
+      s.run(
+        "INSERT INTO form_evidence VALUES(?,?,?)",
+        id,
+        JSON.stringify({
+          ...evidence?.binding,
+          ...(p.includeResult ? { replyHash: hash(output.summary_md) } : {}),
+        }),
+        hash(body),
+      );
+    for (const { r, paused } of rows) {
       const dst = card(s, r.target_id),
         to = botFor(s, dst.bot_id);
+      if (paused) {
+        s.run(
+          "INSERT INTO form_deliveries(id,submission_id,edge_id,edge_rev,target_id,card_rev,state,automatic,reason) VALUES(?,?,?,?,?,?,'blocked',0,?)",
+          uuid(),
+          id,
+          r.edge_id,
+          r.revision,
+          dst.card_id,
+          dst.revision,
+          "授权已变化",
+        );
+        continue;
+      }
       const auto = r.mode === "auto" && !!to.auto_trigger_enabled;
       const did = uuid();
       s.run(
@@ -521,6 +611,7 @@ export function retryForm(e: BotEngine, p: { jobId: string; key: string }) {
         ),
       stale,
     );
+    need(liveDelivery(s, j), stale);
     return accept(e, d, { previous: j.job_id, key: p.key, attempt: scope.attempt + 1 });
   });
 }
@@ -580,6 +671,11 @@ export type RoundRow = {
   status: string;
   reply: string;
   tickets: string;
+  proofJobId?: string;
+  proofSummary?: string;
+  budget?: string;
+  retryable?: boolean;
+  canProposePatch?: boolean;
 };
 export function listRounds(s: BotStore, id: string, offset: number) {
   need(protocolUUID(id) && Number.isSafeInteger(offset) && offset >= 0, invalid);
@@ -596,6 +692,82 @@ export function listRounds(s: BotStore, id: string, offset: number) {
     id,
     offset,
   );
+  // Only the visible page gets proof details. Never send source paths,
+  // untrusted tool output, private scope JSON or ticket credentials.
+  for (const row of rows.slice(0, 10)) {
+    if (!row.jobId) continue;
+    const job = jobFor(s, row.jobId);
+    const root = jobFor(s, job.root_job_id);
+    const used = s.get<{ n: number }>(
+      "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
+      root.job_id,
+    )!.n;
+    const limit = JSON.parse(botFor(s, root.bot_id).budget_json).fanout;
+    row.budget =
+      "根任务已用 " +
+      used +
+      "/" +
+      limit +
+      " · 剩余 " +
+      Math.max(0, limit - used) +
+      (job.depth >= 2 ? " · 已达层级上限，不能再派单或生成补丁" : "");
+    row.canProposePatch =
+      job.status === "completed" &&
+      job.depth < 2 &&
+      used < limit &&
+      !JSON.parse(job.scope_json).verificationOf &&
+      tier(s, job) !== "L0_READONLY" &&
+      liveDelivery(s, job);
+    row.retryable =
+      ["failed", "expired", "cancelled"].includes(job.status) &&
+      !s.get("SELECT 1 FROM form_retries WHERE previous_id=?", job.job_id) &&
+      !actionsFor(s, job.job_id).some((a) =>
+        ["outcome_unknown", "confirmed_success", "executing"].includes(a.status),
+      ) &&
+      liveDelivery(s, job);
+    const proof = s.get<{
+      id: string;
+      state: string;
+      receipt: string;
+      kind: string;
+      tree: string;
+      verify: string | null;
+    }>(
+      `SELECT p.job_id id,p.status state,a.receipt_json receipt,json_extract(p.scope_json,'$.check') kind,
+        json_extract(p.scope_json,'$.workerPatch.tree') tree,json_extract(p.scope_json,'$.verificationOf') verify
+       FROM job_runs p JOIN action_executions a ON p.job_id=a.job_id
+       WHERE (p.parent_job_id=? OR p.job_id=?) AND json_extract(p.scope_json,'$.workerPatch') IS NOT NULL
+         AND a.action_kind='sandbox.run' AND a.status IN ('confirmed_success','confirmed_failed')
+       ORDER BY p.rowid DESC LIMIT 1`,
+      job.job_id,
+      job.job_id,
+    );
+    if (proof) {
+      const receipt = JSON.parse(proof.receipt ?? "null");
+      if (
+        !receipt ||
+        !["test", "lint", "build"].includes(proof.kind) ||
+        !/^[a-f0-9]{40,64}$/u.test(proof.tree) ||
+        receipt.tree !== proof.tree
+      )
+        continue;
+      const code = Number.isSafeInteger(receipt.exitCode) ? receipt.exitCode : "未知";
+      row.proofSummary =
+        (proof.verify ? "独立复验" : "开发检查") +
+        " · " +
+        proof.kind +
+        " · 退出码 " +
+        code +
+        " · 受检树 " +
+        digestLabel(proof.tree) +
+        " · 其余未测" +
+        (/^[a-f0-9]{64}$/u.test(receipt.outputDigest)
+          ? " · 输出摘要 " + digestLabel(receipt.outputDigest)
+          : "");
+      if (!proof.verify && code === 0 && proof.state === "needs_approval")
+        row.proofJobId = proof.id;
+    }
+  }
   return { rows: rows.slice(0, 10), more: rows.length > 10 };
 }
 

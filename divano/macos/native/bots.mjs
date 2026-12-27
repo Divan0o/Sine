@@ -591,7 +591,9 @@ class Inbox {
             "constraints",
             "includeResult",
             "newWork",
+            "proofJobId",
           ]),
+          ...(a.selection ? { selection: pick(a.selection, ["repo", "base", "allowed"]) } : {}),
           targets: a.targets.map((t) => pick(t, ["edgeId", "revision"])),
         };
         break;
@@ -618,6 +620,11 @@ class Inbox {
               "status",
               "reply",
               "tickets",
+              "proofJobId",
+              "proofSummary",
+              "budget",
+              "retryable",
+              "canProposePatch",
             ]),
           ),
           more: page.more,
@@ -662,6 +669,10 @@ class Inbox {
               "trialId",
               "trialRound",
               "variant",
+              "latestJobId",
+              "roundNo",
+              "instruction",
+              "cardRevision",
             ]),
           ),
         };
@@ -1037,6 +1048,7 @@ export async function handleBot(c, a) {
     id?.trialHistory
       ? id
       : { id }),
+    ...(a.method === "workbench.stageAttachment" && isUUID(a.key) ? { key:a.key } : {}),
     issue,
   });
 }

@@ -247,7 +247,7 @@ export function listJobs(s: BotStore, p: List) {
   }
   const limit = p.limit ?? 32;
   need(Number.isSafeInteger(limit) && limit > 0 && limit <= 64, invalid);
-  const where: string[] = [],
+  const where: string[] = ["json_extract(j.scope_json,'$.formSource') IS NULL"],
     args: (string | number)[] = [];
   if (p.botId !== undefined) {
     botFor(s, p.botId);
