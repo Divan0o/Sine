@@ -107,7 +107,10 @@ NodeTest.test(
     NodeAssert.equal(NodePath.dirname(e.s.vault(botFor(e.s, b))), root);
     const ids = [b, a, f.botId];
     NodeAssert.throws(() => reorder(e, [b, b, a]));
-    reorder(e, ids);
+    const expected = e.snapshot().bots.map((row) => row.id);
+    NodeAssert.throws(() => reorder(e, ids));
+    reorder(e, ids, expected);
+    NodeAssert.throws(() => reorder(e, ids, expected));
     NodeAssert.equal(new Set(e.snapshot().bots.map((b) => b.ui_synth_json.color)).size, 3);
     await f.restart();
     const next = f.engine();

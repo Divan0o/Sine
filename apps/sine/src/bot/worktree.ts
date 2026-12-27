@@ -197,6 +197,39 @@ export class Worktree {
       invalid,
     );
   }
+  async verifyApplied(base: Base, expectedTree: string) {
+    need(oid.test(expectedTree), invalid);
+    await this.clean(base);
+    need(
+      (await this.linked(base)) === base.head &&
+        !(await this.git(this.cwd, "ls-files", "--others", "-z")) &&
+        !(await this.git(
+          this.cwd,
+          "-c",
+          "core.filemode=true",
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--ignore-submodules=none",
+          "--raw",
+          "-z",
+          "--",
+        )),
+      stale,
+    );
+    const tree = (await this.git(this.cwd, "write-tree")).trim();
+    need(oid.test(tree) && tree === expectedTree, stale);
+    return tree;
+  }
+  async treeOf(base: Base, commit: string) {
+    need(oid.test(commit), invalid);
+    await this.safe(base.repo);
+    const tree = (
+      await this.git(base.repo, "rev-parse", "--verify", "--end-of-options", commit + "^{tree}")
+    ).trim();
+    need(oid.test(tree), invalid);
+    return tree;
+  }
   async checkpoint(repo: string, stage: "before" | "after") {
     return this.ref(repo, "refs/sine/checkpoints/" + this.id + "/" + stage);
   }
@@ -405,10 +438,10 @@ export function projectTarget(base: Base) {
     .replace(/[0-9]/gu, (n) => String.fromCharCode(71 + Number(n)));
   return "项目 " + NodePath.basename(base.repo) + " · " + label + " · " + base.branch;
 }
-export function preview(base: Base, diff: string) {
+export function formatDiff(diff: string) {
   // Only Git metadata is rendered symbolically. Preserve every hunk and
   // refuse the entire approval on unsafe content, never offer a partial patch.
-  const body = diff
+  return diff
     .split("\n")
     .map((line) => {
       if (/^index [a-f0-9]+\.\.[a-f0-9]+( 100[0-7]{3})?$/u.test(line)) return "";
@@ -420,5 +453,7 @@ export function preview(base: Base, diff: string) {
         .replace(/^ $/u, "␣");
     })
     .join("\n");
-  return text("合并到 " + projectTarget(base) + "\n" + body, 65536, true);
+}
+export function preview(base: Base, diff: string) {
+  return text("合并到 " + projectTarget(base) + "\n" + formatDiff(diff), 65536, true);
 }

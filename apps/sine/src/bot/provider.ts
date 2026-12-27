@@ -2,7 +2,8 @@ import { effortControl } from "../../../../packages/client-runtime/src/divano/ef
 import { beforeDelivery } from "./executions.ts";
 import { sameBinding } from "./domain.ts";
 
-import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
+import { NodeChildProcess, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
+import { scopeAttachments, takeJobImages, type AttachmentBlob } from "./attachments.ts";
 import type { ServerProvider } from "@t3tools/contracts";
 import { isTrialJob } from "./domain.ts";
 import type { Action, Binding, Job, Provider, Receipt, Worker } from "./domain.ts";
@@ -55,10 +56,97 @@ function textFrames(progress?: (body: string) => void) {
   };
 }
 
+function stageImageFiles(j: Job, images: readonly AttachmentBlob[]) {
+  const dir = j.workspace_path;
+  const st = NodeFS.lstatSync(dir, { bigint: true });
+  need(
+    NodePath.isAbsolute(dir) &&
+      NodeFS.realpathSync.native(dir) === dir &&
+      st.isDirectory() &&
+      st.uid === BigInt(process.getuid?.() ?? -1) &&
+      (st.mode & 0o7777n) === 0o700n,
+    unavailable,
+  );
+  const created: Array<{ path: string; dev: bigint; ino: bigint }> = [];
+  const cleanup = () => {
+    while (created.length) {
+      const item = created.pop()!;
+      try {
+        const cur = NodeFS.lstatSync(item.path, { bigint: true });
+        if (
+          !cur.isSymbolicLink() &&
+          cur.isFile() &&
+          cur.nlink === 1n &&
+          cur.dev === item.dev &&
+          cur.ino === item.ino
+        )
+          NodeFS.unlinkSync(item.path);
+      } catch {
+        /* Already removed or replaced. */
+      }
+    }
+  };
+  try {
+    const flags =
+      NodeFS.constants.O_WRONLY |
+      NodeFS.constants.O_CREAT |
+      NodeFS.constants.O_EXCL |
+      NodeFS.constants.O_NOFOLLOW;
+    const readFlags =
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
+    for (const img of images) {
+      const ext = img.mime === "image/png" ? ".png" : ".jpg";
+      const file = NodePath.join(dir, `.img-${NodeCrypto.randomUUID()}${ext}`);
+      const fd = NodeFS.openSync(file, flags, 0o600);
+      try {
+        NodeFS.fchmodSync(fd, 0o600);
+        const fst = NodeFS.fstatSync(fd, { bigint: true });
+        need(fst.isFile() && fst.nlink === 1n && (fst.mode & 0o777n) === 0o600n, unavailable);
+        created.push({ path: file, dev: fst.dev, ino: fst.ino });
+        NodeFS.writeFileSync(fd, img.data);
+        NodeFS.fsyncSync(fd);
+      } finally {
+        NodeFS.closeSync(fd);
+      }
+      const rfd = NodeFS.openSync(file, readFlags);
+      try {
+        const rst = NodeFS.fstatSync(rfd, { bigint: true });
+        const pin = created.at(-1)!;
+        need(
+          rst.isFile() &&
+            rst.nlink === 1n &&
+            rst.dev === pin.dev &&
+            rst.ino === pin.ino &&
+            (rst.mode & 0o777n) === 0o600n,
+          unavailable,
+        );
+        const back = NodeFS.readFileSync(rfd);
+        need(
+          back.length === img.size &&
+            NodeCrypto.createHash("sha256").update(back).digest("hex") === img.digest,
+          unavailable,
+        );
+      } finally {
+        NodeFS.closeSync(rfd);
+      }
+    }
+    return { paths: created.map((c) => c.path), cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
 // One explicitly approved, single-turn text request. Never start a shell, consume
 // launch arguments from a job, or inherit tools / hooks from the user's profile.
-export function stageText(binary: string, j: Job, progress?: (body: string) => void): Worker {
+export function stageText(
+  binary: string,
+  j: Job,
+  progress?: (body: string) => void,
+  images: readonly AttachmentBlob[] = [],
+): Worker {
   need(["default", "low", "medium", "high", "xhigh"].includes(j.thinking_level), unavailable);
+  const staged = images.length ? stageImageFiles(j, images) : undefined;
   const args = [
     "exec",
     "--ignore-user-config",
@@ -121,14 +209,26 @@ export function stageText(binary: string, j: Job, progress?: (body: string) => v
       "multi_agent",
       "shell_snapshot",
     ].flatMap((flag) => ["--disable", flag]),
+    ...(staged ? staged.paths.flatMap((file) => ["--image", file]) : []),
     "-",
   ];
-  return pipeText(j, textFrames(progress), {
-    binary,
-    args,
-    cwd: j.workspace_path,
-    env: { HOME: process.env.HOME, PATH: process.env.PATH, LANG: process.env.LANG, NO_COLOR: "1" },
-  });
+  try {
+    return pipeText(j, textFrames(progress), {
+      binary,
+      args,
+      cwd: j.workspace_path,
+      env: {
+        HOME: process.env.HOME,
+        PATH: process.env.PATH,
+        LANG: process.env.LANG,
+        NO_COLOR: "1",
+      },
+      ...(staged ? { cleanup: staged.cleanup } : {}),
+    });
+  } catch (error) {
+    staged?.cleanup();
+    throw error;
+  }
 }
 
 type Launch = {
@@ -139,16 +239,35 @@ type Launch = {
   cleanup?: () => void;
 };
 function authorizedSend(j: Job, a: Action) {
+  if (
+    a.status !== "executing" ||
+    a.job_id !== j.job_id ||
+    hash(j.input_prompt) !== j.objective_digest
+  )
+    return false;
+  if (isTrialJob(j))
+    return (
+      a.action_kind === "harness.model" &&
+      j.depth === 1 &&
+      JSON.parse(j.scope_json).effective === "L0_READONLY" &&
+      JSON.parse(a.payload_json).input === j.objective_digest
+    );
+  if (a.action_kind !== "provider.send" || !a.ticket_id) return false;
+  const images = scopeAttachments(j).filter((item) => item.mime !== "text/plain");
+  if (!images.length) return true;
+  const payload = JSON.parse(a.payload_json);
+  const pinned = Array.isArray(payload.attachments)
+    ? payload.attachments.filter((item: { mime: string }) => item.mime !== "text/plain")
+    : [];
   return (
-    a.status === "executing" &&
-    a.job_id === j.job_id &&
-    hash(j.input_prompt) === j.objective_digest &&
-    (isTrialJob(j)
-      ? a.action_kind === "harness.model" &&
-        j.depth === 1 &&
-        JSON.parse(j.scope_json).effective === "L0_READONLY" &&
-        JSON.parse(a.payload_json).input === j.objective_digest
-      : a.action_kind === "provider.send" && !!a.ticket_id)
+    pinned.length === images.length &&
+    images.every(
+      (img, i) =>
+        pinned[i]?.id === img.id &&
+        pinned[i]?.digest === img.digest &&
+        pinned[i]?.size === img.size &&
+        pinned[i]?.mime === img.mime,
+    )
   );
 }
 
@@ -181,6 +300,7 @@ function pipeText(j: Job, frames: ReturnType<typeof textFrames>, cmd: Launch): W
         /* The staged process group is gone. */
       }
     }
+    cmd.cleanup?.();
   };
   // An exited leader may still have descendants holding the output pipe.
   child.once("exit", release);
@@ -335,6 +455,7 @@ export class TextProvider implements Provider {
   prepare(j: Job) {
     if (j.provider_id === "antigravity")
       return deferred(j, () => {
+        need(!scopeAttachments(j).some((item) => item.mime !== "text/plain"), unavailable);
         need(sameBinding(j, this.binding(j.provider_id, j.model_id)), unavailable);
         const settings = {
           toolPermission: "request-review",
@@ -412,10 +533,28 @@ export class TextProvider implements Provider {
     need(j.provider_id === "codex", unavailable);
     return deferred(j, () => {
       need(sameBinding(j, this.binding(j.provider_id, j.model_id)), unavailable);
+      const expected = scopeAttachments(j).filter((item) => item.mime !== "text/plain");
+      const images = expected.length ? (takeJobImages(j) ?? []) : [];
+      need(
+        images.length === expected.length &&
+          expected.every((exp, i) => {
+            const img = images[i]!;
+            return (
+              img.id === exp.id &&
+              img.mime === exp.mime &&
+              img.size === exp.size &&
+              img.digest === exp.digest &&
+              img.data.length === img.size &&
+              NodeCrypto.createHash("sha256").update(img.data).digest("hex") === exp.digest
+            );
+          }),
+        unavailable,
+      );
       return stageText(
         this.binary,
         j,
         isTrialJob(j) ? undefined : (body) => this.progress?.(j.job_id, body),
+        images,
       );
     });
   }

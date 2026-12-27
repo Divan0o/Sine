@@ -9,6 +9,7 @@ export type Binding = {
   account_stamp: string;
 };
 export type Bot = Binding & {
+  role: "standard" | "worker";
   bot_id: string;
   auto_trigger_enabled: number;
   evo_enabled: number;

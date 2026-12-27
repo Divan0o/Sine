@@ -1,3 +1,13 @@
+import {
+  revokeBotDeliveries,
+  routeViews,
+  referenceViews,
+  recordOutput,
+  flushForms,
+  takeCard,
+  releaseCard,
+  liveDelivery,
+} from "./forms.ts";
 import { recoverTrials } from "./harness.ts";
 import { attachExperience } from "./experience.ts";
 import { runModel } from "./modelRun.ts";
@@ -67,6 +77,7 @@ export type Dispatch = {
   depth?: number;
 };
 const nowISO = (t: number) => DateTime.formatIso(DateTime.makeUnsafe(t));
+import { sweepAttachments } from "./attachments.ts";
 export class BotEngine extends Executions {
   private readonly gitTasks = new Map<string, AbortController>();
   readonly sandbox = new Seatbelt();
@@ -100,6 +111,7 @@ export class BotEngine extends Executions {
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
     super(new BotStore(home, clock, build), provider, clock);
     this.s.onEnd = (id, status, now) => {
+      recordOutput(this, id, status);
       if (status !== "completed") {
         const terminal = status === "cancelled" ? "cancelled" : "failed";
         const trial = this.s.get<{ trial_id: string }>(
@@ -123,6 +135,7 @@ export class BotEngine extends Executions {
     return updateUiSynth(this.s, input, this.clock);
   }
   private stopBot(id: string, now: number) {
+    revokeBotDeliveries(this, id);
     for (const { job_id } of this.s.all<Job>(
       "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
       id,
@@ -192,7 +205,13 @@ export class BotEngine extends Executions {
     input: Settings,
     id?: string,
     generation?: number,
-    quick?: { parent: string; look: object; key: string; fingerprint: string },
+    quick?: {
+      role: "standard" | "worker";
+      parent: string;
+      look: object;
+      key: string;
+      fingerprint: string;
+    },
   ) {
     const s = this.s;
     const name = text(input.name, 60);
@@ -282,9 +301,10 @@ export class BotEngine extends Executions {
       } else {
         const allocated = s.createVault(botId, slug, quick?.parent);
         s.run(
-          `INSERT INTO bots(bot_id,slug,display_name,status,vault_dir_rel,vault_identity,provider_id,model_id,connection_stamp,account_stamp,autonomy_tier,capability_json,budget_json,created_at,updated_at)
-         VALUES(?,?,?,'active',?,?,?,?,?,?,?,?,'{"turns":1}',?,?)`,
+          `INSERT INTO bots(bot_id,role,slug,display_name,status,vault_dir_rel,vault_identity,provider_id,model_id,connection_stamp,account_stamp,autonomy_tier,capability_json,budget_json,created_at,updated_at)
+         VALUES(?,?,?,?,'active',?,?,?,?,?,?,?,?,'{"turns":1}',?,?)`,
           botId,
+          quick?.role ?? "standard",
           slug,
           name,
           allocated.name,
@@ -353,6 +373,11 @@ export class BotEngine extends Executions {
   enqueue(input: Dispatch, routineId: string | null = null, source = "desktop_chat") {
     const s = this.s;
     need(s.db.isTransaction, invalid);
+    const owner = botFor(s, input.botId);
+    need(
+      owner.role !== "worker" || (!routineId && (source === "handoff" || source === "cli")),
+      invalid,
+    );
     const prompt = text(input.prompt, 4096, true);
 
     const old = s.get<Job>("SELECT * FROM job_runs WHERE idempotency_key=?", input.key);
@@ -366,7 +391,7 @@ export class BotEngine extends Executions {
       );
       return old.job_id;
     }
-    const b = botFor(s, input.botId);
+    const b = owner;
     need(b.status === "active" && ["codex", "antigravity"].includes(b.provider_id), invalid);
     const choices = this.provider.efforts?.(b.provider_id, b.model_id);
     const effort =
@@ -414,7 +439,7 @@ export class BotEngine extends Executions {
       const j = jobFor(s, id);
       if (j.status !== "queued" || isTrialJob(j)) return;
       const now = this.clock();
-      if (!authorized(s, j, this.provider)) {
+      if (!liveDelivery(s, j) || !authorized(s, j, this.provider)) {
         transition(s, j, "blocked", now, "binding");
         return;
       }
@@ -425,7 +450,11 @@ export class BotEngine extends Executions {
       requestApproval(s, running, now);
       return running;
     });
-    if (staged && !JSON.parse(staged.scope_json).experience) {
+    if (
+      staged &&
+      !JSON.parse(staged.scope_json).experience &&
+      !JSON.parse(staged.scope_json).delivery
+    ) {
       try {
         this.prepare(staged);
       } catch {
@@ -471,7 +500,12 @@ export class BotEngine extends Executions {
     this.sandbox.stop(id);
     super.release(id);
   }
-  private stopDescendants(id: string, now: number) {
+  stopDescendants(id: string, now: number) {
+    this.s.run(
+      "UPDATE form_deliveries SET state='revoked' WHERE state='pending' AND submission_id IN (SELECT id FROM form_submissions WHERE parent_id=?)",
+      id,
+    );
+    this.s.run("UPDATE form_outbox SET state='blocked' WHERE job_id=? AND state='ready'", id);
     // Descend through an already-completed intermediary as well. Each stop
     // cascades to the next level while the same immediate transaction is open.
     for (const child of this.s.all<Job>(
@@ -487,6 +521,19 @@ export class BotEngine extends Executions {
   cancel(id: string) {
     this.s.tx(() => {
       const job = jobFor(this.s, id);
+      if (job.status === "completed" && !isTrialJob(job)) {
+        need(
+          this.s.get(
+            "SELECT 1 FROM form_submissions WHERE parent_id=? UNION SELECT 1 FROM job_runs WHERE parent_job_id=?",
+            id,
+            id,
+          ),
+          stale,
+        );
+        this.stopDescendants(id, this.clock());
+        this.s.event("job", id, "descendants_stopped", this.clock());
+        return;
+      }
       this.stop(isTrialJob(job) ? job.root_job_id : id, this.clock());
     });
   }
@@ -673,7 +720,12 @@ export class BotEngine extends Executions {
       return;
     }
     const task = Promise.resolve()
-      .then(() => (this.closing ? undefined : this.drive(id)))
+      .then(() => {
+        if (this.closing) return;
+        const job = jobFor(this.s, id);
+        if (job.status === "running" && !takeCard(this, job)) return;
+        return this.drive(id);
+      })
       .catch(() => {
         if (this.closing) return;
         // Keep a claimed action recoverable even if receipt persistence failed.
@@ -688,13 +740,20 @@ export class BotEngine extends Executions {
       })
       .finally(() => {
         this.active.delete(id);
+        releaseCard(this, id);
       });
     this.active.set(id, task);
   }
+  nextAttachmentSweep = 0;
   tick() {
     let failed = false;
     try {
       this.cli?.sweep();
+      if (this.clock() >= this.nextAttachmentSweep) {
+        sweepAttachments(this.s, this.clock());
+        this.nextAttachmentSweep = this.clock() + 60_000;
+      }
+      flushForms(this);
     } catch {
       failed = true;
     }
@@ -723,6 +782,7 @@ export class BotEngine extends Executions {
     need(!failed, badCheckpoint);
   }
   recover() {
+    this.s.run("DELETE FROM card_leases");
     recoverTrials(this);
     this.tick();
     for (const j of this.s.all<Job>(
@@ -749,6 +809,7 @@ export class BotEngine extends Executions {
   snapshot(): typeof BotSnapshot.Type {
     const s = this.s;
     return {
+      routes: [...routeViews(s), ...referenceViews(s)],
       routines: this.routines.list(),
       skills: skills(s).map(({ id, botId, title }) => ({ id, botId, title })),
       ...recent(s, this.liveText),

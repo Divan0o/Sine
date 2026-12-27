@@ -128,7 +128,7 @@ export function inbox(e: BotEngine, access: Access, check: () => void) {
     const bots = botViews(e.s)
       .filter(
         (b) =>
-          b.status === "active" && ["codex", "antigravity"].includes(b.provider) && recordId(b.id),
+          b.role !== "worker" && b.status === "active" && ["codex", "antigravity"].includes(b.provider) && recordId(b.id),
       )
       .map((b) => ({ id: b.id, name: label(b.name) }));
     const tickets = pendingReviews(e.s, now).map((t) => review(t, access));

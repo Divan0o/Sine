@@ -67,6 +67,7 @@ const draft = Schema.Struct({
   required_tools: Schema.Array(Schema.String),
 });
 const botView = Schema.Struct({
+  role: Schema.optional(Schema.Literals(["standard", "worker"])),
   orderRevision: Schema.Int,
   id: Schema.String,
   name: Schema.String,
@@ -87,6 +88,14 @@ const botView = Schema.Struct({
   fanout: Schema.Int,
 });
 const jobView = Schema.Struct({
+  cardId: Schema.optional(optionalText),
+  cardShort: Schema.optional(optionalText),
+  cardLatest: Schema.optional(optionalText),
+  cardName: Schema.optional(optionalText),
+  latestJobId: Schema.optional(Schema.String),
+  roundNo: Schema.optional(Schema.String),
+  instruction: Schema.optional(Schema.String),
+  cardRevision: Schema.optional(Schema.String),
   thinking_level: optionalText,
   partial: Schema.optional(Schema.String),
   shortId: Schema.String,
@@ -131,6 +140,7 @@ const jobView = Schema.Struct({
   receipt: optionalText,
 });
 const ticketView = Schema.Struct({
+  imageCount: Schema.optional(Schema.Int),
   thinking_level: optionalText,
   provider: Schema.String,
   id: Schema.String,
@@ -191,7 +201,35 @@ const trialFields = {
 };
 const trials = Schema.Array(Schema.Struct(trialFields));
 const trialKey = Schema.Struct({ trialId: Schema.String });
+const routeView = Schema.Struct({
+  id: Schema.String,
+  sourceId: Schema.String,
+  targetId: Schema.String,
+  sourceBot: Schema.String,
+  targetBot: Schema.String,
+  sourceShort: Schema.String,
+  targetShort: Schema.String,
+  mode: Schema.String,
+  autoSubmit: Schema.Int,
+  revision: Schema.Int,
+  status: Schema.String,
+  pending: Schema.Int,
+});
+const roundView = Schema.Struct({
+  id: Schema.String,
+  sourceShort: Schema.String,
+  body: Schema.String,
+  state: Schema.String,
+  reason: Schema.String,
+  roundNo: Schema.Int,
+  jobId: Schema.String,
+  attempt: Schema.Int,
+  status: Schema.String,
+  reply: Schema.String,
+  tickets: Schema.String,
+});
 export const BotSnapshot = Schema.Struct({
+  routes: Schema.optional(Schema.Array(routeView)),
   trials,
   loggedThreads: Schema.Array(Schema.String),
   handoffs: Schema.Array(
@@ -239,12 +277,88 @@ export const SineBotRpcGroup = RpcGroup.make(
   Rpc.make("remote.createPairSession", management),
   Rpc.make("remote.listDevices", management),
   Rpc.make("remote.revokeDevice", management),
+  Rpc.make("workbench.previewImage", {
+    payload: Schema.Struct({ ticketId: Schema.String, index: Schema.Int }),
+    success: Schema.NullOr(
+      Schema.Struct({ name: Schema.String, digest: Schema.String, base64: Schema.String }),
+    ),
+  }),
+  Rpc.make("workbench.stageAttachment", {
+    payload: Schema.Struct({
+      key: Schema.String,
+      name: Schema.String,
+      mime: Schema.String,
+      base64: Schema.String,
+    }),
+    success: Schema.NullOr(
+      Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        mime: Schema.String,
+        digest: Schema.String,
+        size: Schema.Int,
+      }),
+    ),
+  }),
+  Rpc.make("workbench.proposePatch", {
+    payload: Schema.Struct({
+      jobId: Schema.String,
+      repo: Schema.String,
+      base: Schema.String,
+      allowed: Schema.Array(Schema.String),
+      check: Schema.Literals(["test", "build", "lint"]),
+      key: Schema.String,
+    }),
+    success: result,
+  }),
+  Rpc.make("workbench.configureTrigger", {
+    payload: Schema.Struct({
+      sourceId: Schema.String,
+      targetId: Schema.optional(Schema.String),
+      botId: Schema.optional(Schema.String),
+      label: Schema.optional(Schema.String),
+      instruction: Schema.optional(Schema.String),
+      edgeId: Schema.optional(Schema.String),
+      revision: Schema.optional(Schema.Int),
+      mode: Schema.Literals(["auto", "manual", "remove"]),
+      autoSubmit: Schema.Boolean,
+      upgradeReference: Schema.optional(Schema.Boolean),
+    }),
+    success: result,
+  }),
+  Rpc.make("workbench.submitForm", {
+    payload: Schema.Struct({
+      jobId: Schema.String,
+      key: Schema.String,
+      targets: Schema.Array(Schema.Struct({ edgeId: Schema.String, revision: Schema.Int })),
+      title: Schema.String,
+      goal: Schema.String,
+      checks: Schema.String,
+      constraints: Schema.String,
+      includeResult: Schema.Boolean,
+      newWork: Schema.Boolean,
+    }),
+    success: result,
+  }),
+  Rpc.make("workbench.resolveForm", {
+    payload: Schema.Struct({ id: Schema.String, accept: Schema.Boolean }),
+    success: result,
+  }),
+  Rpc.make("workbench.retryForm", {
+    payload: Schema.Struct({ jobId: Schema.String, key: Schema.String }),
+    success: result,
+  }),
+  Rpc.make("workbench.listRounds", {
+    payload: Schema.Struct({ cardId: Schema.String, offset: Schema.Int }),
+    success: Schema.NullOr(Schema.Struct({ rows: Schema.Array(roundView), more: Schema.Boolean })),
+  }),
   Rpc.make("workbench.create", {
     payload: Schema.Struct({
       key: Schema.String,
       name: Schema.String,
       provider: settings.provider,
       model: Schema.String,
+      role: Schema.optional(Schema.Literals(["standard", "worker"])),
       waveform: Schema.String,
       color: Schema.String,
     }),
@@ -299,7 +413,10 @@ export const SineBotRpcGroup = RpcGroup.make(
     stream: true,
   }),
   Rpc.make("workbench.reorder", {
-    payload: Schema.Struct({ ids: Schema.Array(Schema.String) }),
+    payload: Schema.Struct({
+      ids: Schema.Array(Schema.String),
+      expected_order: Schema.Array(Schema.String),
+    }),
     success: result,
   }),
   Rpc.make("workbench.link", {
@@ -316,6 +433,7 @@ export const SineBotRpcGroup = RpcGroup.make(
       previous: Schema.String,
       thinking_level: Schema.optional(Schema.Literals(["default", ...levels])),
       bodyOnly: Schema.optional(Schema.Boolean),
+      attachmentIds: Schema.optional(Schema.Array(Schema.String)),
       prompt: Schema.String,
       key: Schema.String,
     }),

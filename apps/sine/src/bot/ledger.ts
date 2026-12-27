@@ -1,3 +1,4 @@
+import { liveDelivery } from "./forms.ts";
 import { modelState, validAuthorization, type ModelTurn } from "./modelProof.ts";
 import { validTrialProof } from "./trialProof.ts";
 import { NodeCrypto } from "./platform.ts";
@@ -25,6 +26,7 @@ type Kind =
   | "handoff_escalation"
   | "memory.append"
   | "sandbox.run"
+  | "worktree.apply"
   | "worktree.merge";
 const autoPayload = (j: Job) => JSON.stringify({ scope: hash(j.scope_json) });
 
@@ -33,7 +35,10 @@ const autoPayload = (j: Job) => JSON.stringify({ scope: hash(j.scope_json) });
 function automatic(s: BotStore, j: Job, kind: Kind) {
   if (kind === "sandbox.run")
     return (
-      !isTrialJob(j) && j.workspace_mode === "git_worktree" && tier(s, j) === "L1B_SANDBOX_EXEC"
+      !isTrialJob(j) &&
+      j.workspace_mode === "git_worktree" &&
+      !JSON.parse(j.scope_json).workerPatch &&
+      tier(s, j) === "L1B_SANDBOX_EXEC"
     );
   if (kind !== "harness.probe" || !isTrialJob(j)) return false;
   const scope = JSON.parse(j.scope_json);
@@ -106,6 +111,7 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
   need(
     s.db.isTransaction &&
       j.status === "running" &&
+      liveDelivery(s, j) &&
       authorized(s, j, provider) &&
       validCheckpoint(s, j) &&
       a.action_kind === kind &&
@@ -173,6 +179,40 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
   }
   if (isTrialJob(j) || (kind !== "provider.send" && kind !== "memory.append"))
     need(JSON.parse(a.payload_json).scope === hash(j.scope_json), stale);
+  const jobScope = JSON.parse(j.scope_json);
+  if (kind === "worktree.apply") need(!!jobScope.workerPatch, stale);
+  if (jobScope.workerPatch) {
+    need(
+      !isTrialJob(j) &&
+        j.workspace_mode === "git_worktree" &&
+        tier(s, j) !== "L0_READONLY" &&
+        a.ticket_id !== null &&
+        ["worktree.apply", "sandbox.run", "worktree.merge"].includes(kind),
+      stale,
+    );
+    if (kind === "sandbox.run" || kind === "worktree.merge") {
+      need(
+        s.get(
+          `SELECT 1 FROM action_executions WHERE job_id=? AND bot_id=? AND action_kind='worktree.apply'
+           AND ticket_id IS NOT NULL AND status='confirmed_success'`,
+          j.job_id,
+          j.bot_id,
+        ),
+        stale,
+      );
+    }
+    if (kind === "worktree.merge") {
+      need(
+        s.get(
+          `SELECT 1 FROM action_executions WHERE job_id=? AND bot_id=? AND action_kind='sandbox.run'
+           AND ticket_id IS NOT NULL AND status='confirmed_success'`,
+          j.job_id,
+          j.bot_id,
+        ),
+        stale,
+      );
+    }
+  }
 }
 
 export function claimAction(

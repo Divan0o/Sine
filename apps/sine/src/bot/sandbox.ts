@@ -11,7 +11,7 @@ const denied = "隔离检查未通过，请核对后重试。";
 
 // No profile interpolation of user paths. Only the pinned Node binary can
 // exec. The loader's system library rules do not grant general file access.
-function profile(dir: string, args: string[], readOnly: boolean) {
+function profile(dir: string, args: string[], readOnly: boolean, frozen: boolean) {
   const parents: string[] = [];
   let parent = NodePath.dirname(dir);
   while (parent !== "/") {
@@ -30,7 +30,9 @@ function profile(dir: string, args: string[], readOnly: boolean) {
     '(allow file-map-executable (literal (param "NODE")) (subpath "/System/Library") (subpath "/usr/lib"))',
     readOnly
       ? '(allow file-read-metadata (literal (param "ROOT")))'
-      : '(allow file-read* file-write* (subpath (param "ROOT")))',
+      : frozen
+        ? '(allow file-read* (subpath (param "ROOT")))(allow file-read* file-write* (subpath (param "OUTPUT")))'
+        : '(allow file-read* file-write* (subpath (param "ROOT")))',
     `(deny file-read* file-write* (subpath (param "GIT")) (regex #"/(?i:\\.git|${documentPattern})(/|$)"))`,
     "(deny network*)",
     '(allow file-read-metadata (literal "/") (literal "/dev") (literal "/usr") (literal "/System") ' +
@@ -39,7 +41,7 @@ function profile(dir: string, args: string[], readOnly: boolean) {
     "(allow sysctl-read)",
   ].join("\n");
 }
-function invocation(root: string, argv: string[], readOnly: boolean) {
+function invocation(root: string, argv: string[], readOnly: boolean, output?: string) {
   need(
     NodeOS.platform() === "darwin" &&
       NodeFS.realpathSync.native(root) === root &&
@@ -50,7 +52,8 @@ function invocation(root: string, argv: string[], readOnly: boolean) {
   const st = NodeFS.lstatSync(root);
   need(st.isDirectory() && (st.mode & 0o777) === 0o700 && st.uid === process.getuid?.(), denied);
   const flags = ["-DROOT=" + root, "-DNODE=" + runtime, "-DGIT=" + NodePath.join(root, ".git")];
-  const policy = profile(root, flags, readOnly);
+  if(output) flags.push("-DOUTPUT=" + output);
+  const policy = profile(root, flags, readOnly,!!output);
   return [...flags, "-p", policy, runtime, ...argv];
 }
 const env = { PATH: "/nonexistent" };
@@ -80,12 +83,21 @@ export class Seatbelt {
       return false;
     }
   }
-  async run(root: string, id: string, check: Check) {
+  async run(root: string, id: string, check: Check, frozen = false) {
     need(Object.hasOwn(commands, check), invalid);
     const args = commands[check];
     const st = NodeFS.lstatSync(NodePath.join(root, args.at(-1)!));
     need(st.isFile() && st.nlink === 1, denied);
-    return (await this.launch(root, id, args, "check")) !== undefined;
+    if (!frozen) return (await this.launch(root, id, args, "check")) !== undefined;
+    // Worker reviews test a fixed tree. Only disposable output is writable.
+    const output = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync.native(NodeOS.tmpdir()),"sine-check-"));
+    try {
+      NodeFS.chmodSync(output, 0o700);
+      need(!output.startsWith(root+"/") && !root.startsWith(output+"/"),denied);
+      return (await this.launch(root,id,args,"check",undefined,output))!==undefined;
+    } finally {
+      NodeFS.rmSync(output,{recursive:true,force:true});
+    }
   }
   async contrast(root: string, id: string, plan: ProbePlan) {
     // Only the bundled transform is executable. No user text on argv,
@@ -116,12 +128,13 @@ export class Seatbelt {
     argv: string[],
     mode: "test" | "check" | "contrast",
     input?: string,
+    output?: string,
   ): Promise<string | undefined> {
     need(!this.running.has(id), invalid);
-    const flags = invocation(root, argv, mode === "contrast");
+    const flags = invocation(root, argv, mode === "contrast",output);
     const child = NodeChildProcess.spawn(launcher, flags, {
       cwd: root,
-      env,
+      env: output ? {...env, TMPDIR:output} : env,
       shell: false,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],

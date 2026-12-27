@@ -67,7 +67,7 @@ NodeTest.test(
     for (let i = 0; i < 2; i++) {
       await f.restart();
       const store = f.engine().s;
-      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 5);
+      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 6);
       NodeAssert.equal(store.get("PRAGMA foreign_keys").foreign_keys, 1);
       NodeAssert.deepEqual(store.all("PRAGMA foreign_key_check"), []);
       NodeAssert.deepEqual(

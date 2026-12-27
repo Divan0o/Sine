@@ -12,6 +12,13 @@ import {
   type Worker,
 } from "./domain.ts";
 import { sameExperience, withExperience } from "./experience.ts";
+import {
+  attachJobImages,
+  attachmentDigestList,
+  scopeAttachments,
+  verifiedImages,
+  verifyAttachments,
+} from "./attachments.ts";
 import { claimAction, settle } from "./ledger.ts";
 import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
@@ -62,7 +69,15 @@ export class Executions {
     need(!isTrialJob(j), invalid);
     let worker = this.workers.get(j.job_id);
     if (!worker) {
-      worker = this.provider.prepare(withExperience(j));
+      const prepared = withExperience(j);
+      let images: ReturnType<typeof verifiedImages>;
+      try {
+        images = verifiedImages(this.s, j);
+      } catch {
+        throw beforeDelivery;
+      }
+      if (images.length) attachJobImages(prepared, images);
+      worker = this.provider.prepare(prepared);
       this.workers.set(j.job_id, worker);
     }
     return worker;
@@ -94,9 +109,15 @@ export class Executions {
       const a = actionsFor(s, id).find((row) => row.status !== "confirmed_success");
       if (!a || a.status !== "pending_exec") return;
       const now = this.clock();
+      const attachments = scopeAttachments(j);
       if (
         !authorized(s, j, this.provider) ||
         !validCheckpoint(s, j) ||
+        !verifyAttachments(s, j) ||
+        (attachments.length > 0 &&
+          (JSON.parse(a.payload_json).scope !== hash(j.scope_json) ||
+            JSON.stringify(JSON.parse(a.payload_json).attachments) !==
+              JSON.stringify(attachmentDigestList(attachments)))) ||
         !sameExperience(s, j.bot_id, JSON.parse(j.scope_json).experience) ||
         hash(a.payload_json) !== a.payload_sha256 ||
         j.auth_generation !== a.auth_generation ||
@@ -138,7 +159,12 @@ export class Executions {
       const now = this.clock();
       const resume = choice === "resend";
       // A merge is provable locally. A manual assertion is never sufficient.
-      need(a.action_kind !== "worktree.merge" || choice !== "completed", stale);
+      need(
+        !["worktree.merge", "worktree.apply"].includes(a.action_kind) || choice !== "completed",
+        stale,
+      );
+      if (JSON.parse(j.scope_json).workerPatch && a.action_kind === "sandbox.run")
+        need(choice !== "completed", stale);
       need(!isTrialJob(j) || choice === "abort", stale);
       need(resume || choice === "completed" || choice === "abort", invalid);
       const valid = validCheckpoint(s, j);

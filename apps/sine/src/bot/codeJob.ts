@@ -13,7 +13,9 @@ import {
 } from "./domain.ts";
 import { protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
+import type { Level } from "./policy.ts";
 import type { Check } from "./sandbox.ts";
+import { runWorkerPatch, type WorkerPatchMeta } from "./workerPatch.ts";
 import {
   Worktree,
   projectTarget,
@@ -30,6 +32,8 @@ export type CodeScope = {
   base?: Base;
   prepared?: boolean;
   change?: Change;
+  effective?: Level;
+  workerPatch?: WorkerPatchMeta;
 };
 type Input = { botId: string; key: string; repo: string; check: Check };
 const labels = { test: "运行测试 test.mjs", build: "构建 build.mjs", lint: "静态检查 index.js" };
@@ -135,6 +139,7 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
   if (j.status !== "running") return;
   j = current(e, id);
   const scope: CodeScope = JSON.parse(j.scope_json);
+  if (scope.workerPatch) return runWorkerPatch(e, id, signal);
   const cwd = j.workspace_path;
   const workspace = new Worktree(cwd, id, signal);
   if (a?.action_kind === "worktree.merge") {
