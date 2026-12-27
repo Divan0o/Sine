@@ -204,6 +204,11 @@ struct StudioTrack: View, Equatable {
     }
   }
 
+  private func pressTitle(_ count: Int) {
+    if count == 2 && BotChoice.providers.contains(bot["provider"]) { configure() }
+    else { bots.selectTrack(model, bot.id) }
+  }
+
   private var botHead: some View {
     let canMoveUp = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: -1) != nil
     let canMoveDown = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: 1) != nil
@@ -262,7 +267,11 @@ struct StudioTrack: View, Equatable {
         .font(.system(size: 10, weight: .medium))
         .foregroundStyle(Ink.sub)
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+      .overlay {
+        TrackTitleClick(botId: bot.id, select: pressTitle)
+          .accessibilityHidden(true)
+      }
 
       Menu {
         Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
@@ -305,17 +314,46 @@ struct StudioTrack: View, Equatable {
     .frame(width: 184, height: trackHeight)
     .contentShape(Rectangle())
     .onTapGesture {
-      if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type),
-        event.clickCount == 2, BotChoice.providers.contains(bot["provider"]) {
-        configure()
-        return
+      if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type) {
+        pressTitle(event.clickCount)
+      } else {
+        pressTitle(1)
       }
-      bots.selectTrack(model, bot.id)
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(bot["name"])
     .accessibilityIdentifier("bot-\(bot.id)")
     .accessibilityValue(chosen ? "已选中" : "")
     .accessibilityAddTraits(chosen ? .isSelected : [])
+  }
+}
+
+// SwiftUI's tap recognizer ignores a click delivered while the window is inactive.
+// Accept activation clicks only over the non-destructive track title.
+private struct TrackTitleClick: NSViewRepresentable {
+  let botId: String
+  let select: (Int) -> Void
+
+  func makeNSView(context: Context) -> HitArea { HitArea() }
+  func updateNSView(_ view: HitArea, context: Context) {
+    view.botId = botId
+    view.select = select
+  }
+  final class HitArea: NSView {
+    var botId = ""
+    var select: ((Int) -> Void)?
+    private var pressed: String?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+      pressed = event.buttonNumber == 0 ? botId : nil
+    }
+    override func mouseDragged(with event: NSEvent) {
+      if !bounds.contains(convert(event.locationInWindow, from:nil)) { pressed = nil }
+    }
+    override func mouseUp(with event: NSEvent) {
+      defer { pressed = nil }
+      guard pressed == botId, bounds.contains(convert(event.locationInWindow, from:nil)) else { return }
+      select?(event.clickCount)
+    }
   }
 }

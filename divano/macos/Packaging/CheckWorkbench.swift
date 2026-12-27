@@ -388,6 +388,11 @@ private final class CheckWorkbench: NSObject {
     root.find { baseline ? $0.value == "Track-\(index)" : $0.id == "bot-B\(index)" }
   }
   func selection(_ scenario: String, bot: Bool = false) {
+    if bot && args.contains("--inactive-title") {
+      NSApp.deactivate()
+      if !wait(for: { !self.window.isKeyWindow }) { misses += 1 }
+      add("startsInactive", window.isKeyWindow ? 0 : 1)
+    }
     let slow = scenario == "slow"
     let stream = scenario == "stream"
     if stream {
