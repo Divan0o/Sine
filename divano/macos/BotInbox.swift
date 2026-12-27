@@ -188,10 +188,28 @@ import SwiftUI
       target = selectedByBot[id] ?? ""
       _ = restoreHistory()
     }
-    if layout.collapsed { layout.collapsed = false }
   }
+
+  // Track navigation preserves the user's split preference. A hidden pane
+  // needs the selection, but should not fetch the previous conversation.
+  func selectTrack(_ model: SineSession, _ id: String) {
+    choose(id)
+    if !layout.collapsed { expandConversation(model) }
+  }
+
+  func expandConversation(_ model: SineSession) {
+    if layout.collapsed { layout.collapsed = false }
+    guard !target.isEmpty, history.isEmpty,
+      !reads.values.contains(where: {
+        $0.selection == selection && $0.owner == target &&
+          ($0.method == "workbench.history" || $0.method == "jobs.get")
+      }) else { return }
+    openClip(model, target)
+  }
+
   func newTask(_ id: String) {
     choose(id)
+    if layout.collapsed { layout.collapsed = false }
     clearReader()
     target = ""
     composer.newTask(id)
@@ -309,7 +327,11 @@ import SwiftUI
       } else if method == "workbench.preferences" {
         send(model, "workbench.info", ["botId":""])
       } else if method == "workbench.create" {
-        if !data.id.isEmpty { creating = false; choose(data.id) }
+        if !data.id.isEmpty {
+          creating = false
+          choose(data.id)
+          if layout.collapsed { layout.collapsed = false }
+        }
       } else if method == "bots.setStatus" {
         if bots.first(where: { $0.id == requestOwner })?["status"] == "archived" { editor = nil }
       } else if method == "workbench.send" {
@@ -418,7 +440,7 @@ import SwiftUI
     if !loaded { loaded = true; retainedBots = []; issue = "" }
     refreshTracks(model, reset: data.flag("reset"))
     if cachedJob(target)?["status"] != "running" { preview = "" }
-    if let item = cachedJob(target), item["status"] == "completed", oldStatus != "completed",
+    if !layout.collapsed, let item = cachedJob(target), item["status"] == "completed", oldStatus != "completed",
        history.last?.id != target, !target.isEmpty {
       send(model,"workbench.history",["jobId":target])
     }

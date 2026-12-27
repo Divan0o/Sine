@@ -367,7 +367,7 @@ private struct StudioWorkspace: View {
 
       if layout.collapsed {
         Button {
-          layout.collapsed = false
+          bots.expandConversation(model)
         } label: {
           Label("展开对话", systemImage: "sidebar.right")
             .font(.system(size: 12, weight: .medium))

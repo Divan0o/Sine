@@ -5195,6 +5195,48 @@ import SwiftUI
     print("PASS local pane limits at four window widths, drag commit, preference restoration, collapse and clip density")
   }
 
+  static func checkCollapsedTracks() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    model.receive("botInbox", studioFixture())
+    func deliver(_ request: SineItem) {
+      let row = bots.jobs.first { $0.id == request["jobId"] }!
+      model.receive("botResult", ["requestId": request["requestId"], "history": [row.raw]])
+    }
+    bots.openClip(model, "j0-1")
+    let late = posted.last!
+    bots.openClip(model, "j1-1")
+    deliver(posted.last!)
+    let before = posted.count
+    bots.layout.collapsed = true
+    bots.selectTrack(model, "b2")
+    precondition(bots.layout.collapsed && bots.target.isEmpty)
+    bots.selectTrack(model, "b1")
+    precondition(bots.layout.collapsed && bots.history.last?.id == "j1-1")
+    bots.selectTrack(model, "b0")
+    deliver(late)
+    precondition(bots.layout.collapsed && bots.target == "j0-1" && bots.history.isEmpty)
+    precondition(posted.count == before)
+    bots.expandConversation(model)
+    precondition(!bots.layout.collapsed && posted.count == before + 1)
+    precondition(posted.last?["jobId"] == "j0-1")
+    bots.layout.collapsed = true
+    bots.expandConversation(model)
+    precondition(posted.count == before + 1)
+    deliver(posted.last!)
+    precondition(bots.history.last?.id == "j0-1")
+    bots.layout.collapsed = true
+    bots.openClip(model, "j0-1")
+    precondition(!bots.layout.collapsed && posted.count == before + 1)
+    bots.layout.collapsed = true
+    bots.newTask("b2")
+    precondition(!bots.layout.collapsed && bots.target.isEmpty && bots.selectedBot == "b2")
+    print("PASS collapsed track selection defers uncached history, preserves cache and reopens on explicit intent")
+  }
+
   static func checkStudioReads() {
     let host = Workbench()
     let model = host.session, bots = model.botSlice
@@ -6040,6 +6082,7 @@ import SwiftUI
     checkRoutineRenewal()
     checkStudioStartup()
     checkStudioReads()
+    checkCollapsedTracks()
     checkStudioConsent()
     checkStudioLifecycle()
     checkStudioProgress()
