@@ -207,6 +207,8 @@ private struct StudioWorkspace: View {
     GeometryReader { box in
       let convWidth = layout.width(box.size.width)
       let botOrderIds = allTracks.map(\.id)
+      let chosenId = selection?.id
+      let visibleTracks = tracks
       let activeVisible = visible && bots.settingsPage == nil
       let _ = reorder.configure(
         canReorder: canReorderBots,
@@ -253,14 +255,14 @@ private struct StudioWorkspace: View {
           ScrollViewReader { proxy in
             ScrollView(.vertical) {
               LazyVStack(spacing: 8) {
-                ForEach(tracks) { bot in
+                ForEach(visibleTracks) { bot in
                   let jobs = laneJobs(for: bot)
                   StudioTrack(
                     model: model,
                     bots: bots,
                     bot: bot,
                     jobs: jobs,
-                    chosen: bot.id == selection?.id,
+                    chosen: bot.id == chosenId,
                     solo: $solo,
                     animate: BotStudio.animate(
                       visible: activeVisible, reduceMotion: reduceMotion, jobs: jobs),
@@ -275,9 +277,8 @@ private struct StudioWorkspace: View {
                     wires: wires
                   )
                   .equatable()
-                  .id(bot.id)
                 }
-                if tracks.isEmpty {
+                if visibleTracks.isEmpty {
                   VStack(spacing:12) {
                     if !bots.loaded { Text("正在同步…") }
                     else if isSearching { Text("未找到匹配的 Bot 或任务") }

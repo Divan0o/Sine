@@ -16,9 +16,14 @@ protocol TaskWireLaneProviding: NSView {
   func wireCardWindowRect(for jobId: String) -> NSRect?
   func wireOffscreenSide(for jobId: String) -> TaskWireOffscreenSide?
   func wireHitCard(atWindowPoint point: NSPoint) -> String?
+  func wireHitPort(atWindowPoint point: NSPoint) -> Bool
   func wireLaneWindowRect() -> NSRect?
   func wireScrollHorizontallyIfNeeded(atWindowPoint point: NSPoint) -> Bool
   func wireDragDidChange(sourceJobId: String?, targetJobId: String?, targetBotId: String?)
+}
+
+extension TaskWireLaneProviding {
+  func wireHitPort(atWindowPoint point: NSPoint) -> Bool { false }
 }
 
 @MainActor
@@ -143,20 +148,9 @@ final class TaskWirePortView: NSView {
 }
 
 private enum WirePalette {
-  static func dynamic(_ light: Int, _ dark: Int) -> NSColor {
-    NSColor(name: nil) { appearance in
-      let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-      return NSColor(
-        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-        green: CGFloat((hex >> 8) & 0xFF) / 255,
-        blue: CGFloat(hex & 0xFF) / 255,
-        alpha: 1
-      )
-    }
-  }
-  static let amber = dynamic(0x9A4E00, 0xFFB85C)
-  static let red = dynamic(0xB42318, 0xFF7A70)
-  static let green = dynamic(0x00795D, 0x58D6AB)
+  static let amber = TrackShared.amber
+  static let red = TrackShared.red
+  static let green = TrackShared.green
   static let pillFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
   static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
 }
@@ -371,13 +365,22 @@ private struct WireGeometry {
   }
 }
 
-private struct WirePill {
+private struct WirePill: Equatable {
   let rect: NSRect
   let label: String
   let symbol: String?
   let tint: NSColor
   let pendingCount: Int
   let isOffscreenChip: Bool
+
+  static func == (lhs: WirePill, rhs: WirePill) -> Bool {
+    lhs.rect == rhs.rect
+      && lhs.label == rhs.label
+      && lhs.symbol == rhs.symbol
+      && lhs.pendingCount == rhs.pendingCount
+      && lhs.isOffscreenChip == rhs.isOffscreenChip
+      && lhs.tint.isEqual(rhs.tint)
+  }
 }
 
 private struct ResolvedWire {
@@ -392,9 +395,25 @@ private struct ResolvedWire {
   let badge: WirePill?
   let offscreenPill: WirePill?
   let tooltip: String
+
+  func visuallyMatches(_ other: ResolvedWire) -> Bool {
+    route.id == other.route.id
+      && isAuto == other.isAuto
+      && status == other.status
+      && pendingCount == other.pendingCount
+      && isRunning == other.isRunning
+      && isEmphasized == other.isEmphasized
+      && geometry.endPoint == other.geometry.endPoint
+      && geometry.bounds == other.geometry.bounds
+      && geometry.midPoint == other.geometry.midPoint
+      && color.isEqual(other.color)
+      && badge == other.badge
+      && offscreenPill == other.offscreenPill
+      && route["mode"] == other.route["mode"]
+  }
 }
 
-private struct DragPreviewState {
+private struct DragPreviewState: Equatable {
   let sourceId: String
   let sourceBot: String
   let startPoint: NSPoint
@@ -404,6 +423,19 @@ private struct DragPreviewState {
   let targetBotId: String?
   let targetLaneRect: NSRect?
   let isValid: Bool
+
+  var dirtyBounds: NSRect {
+    let dx = max(24, min(120, abs(currentPoint.x - startPoint.x) * 0.45))
+    var rect = NSRect(
+      x: min(startPoint.x, currentPoint.x) - dx - 16,
+      y: min(startPoint.y, currentPoint.y) - 24,
+      width: abs(currentPoint.x - startPoint.x) + dx * 2 + 150,
+      height: abs(currentPoint.y - startPoint.y) + 48
+    )
+    if let card = targetCardRect { rect = rect.union(card.insetBy(dx: -12, dy: -12)) }
+    if let lane = targetLaneRect { rect = rect.union(lane.insetBy(dx: -8, dy: -8)) }
+    return rect
+  }
 }
 
 private final class WeakLaneBox {
@@ -419,13 +451,9 @@ private final class WireObservationTokens {
   var autoscrollTimer: Timer?
 
   func invalidateAll() {
-    let nc = NotificationCenter.default
-    scrollObservers.forEach { nc.removeObserver($0) }
-    scrollObservers.removeAll()
-    windowObservers.forEach { nc.removeObserver($0) }
-    windowObservers.removeAll()
-    dragObservers.forEach { nc.removeObserver($0) }
-    dragObservers.removeAll()
+    TrackShared.removeObservers(&scrollObservers)
+    TrackShared.removeObservers(&windowObservers)
+    TrackShared.removeObservers(&dragObservers)
     animTimer?.invalidate()
     animTimer = nil
     autoscrollTimer?.invalidate()
@@ -433,9 +461,7 @@ private final class WireObservationTokens {
   }
 
   func invalidateDrag() {
-    let nc = NotificationCenter.default
-    dragObservers.forEach { nc.removeObserver($0) }
-    dragObservers.removeAll()
+    TrackShared.removeObservers(&dragObservers)
     autoscrollTimer?.invalidate()
     autoscrollTimer = nil
   }
@@ -482,6 +508,7 @@ final class TaskWireController: ObservableObject {
   private var dragLastWindowPoint: NSPoint = .zero
   private var dragTargetJobId: String?
   private var dragTargetBotId: String?
+  private var lastNotifiedSourceJobId: String?
   private var dragCancelled = false
   private var dragCursorPushed = false
   private var dragCursorState: Int = 0 // 0=crosshair, 1=link, 2=copy, 3=forbidden
@@ -506,8 +533,9 @@ final class TaskWireController: ObservableObject {
   ) {
     // Only the inbox projection changes routes. Resize, hover and selection
     // are independent of the number of offscreen edges.
-    let routesChanged = self.bots !== bots || routeVersion != bots.trackVersion
+    let versionChanged = self.bots !== bots || routeVersion != bots.trackVersion
     routeVersion = bots.trackVersion
+    let routesChanged = versionChanged && (self.bots !== bots || !Self.sameRoutes(self.routes, routes))
     let stateChanged =
       self.model !== model
       || self.bots !== bots
@@ -547,6 +575,29 @@ final class TaskWireController: ObservableObject {
     }
   }
 
+  private static func sameRoutes(_ a: [SineItem], _ b: [SineItem]) -> Bool {
+    if a.count != b.count { return false }
+    if a.isEmpty { return true }
+    for i in 0..<a.count {
+      let x = a[i], y = b[i]
+      if x.id != y.id
+        || x.count("revision") != y.count("revision")
+        || x.count("pending") != y.count("pending")
+        || x["sourceId"] != y["sourceId"]
+        || x["targetId"] != y["targetId"]
+        || x["sourceBot"] != y["sourceBot"]
+        || x["targetBot"] != y["targetBot"]
+        || x["sourceShort"] != y["sourceShort"]
+        || x["targetShort"] != y["targetShort"]
+        || x["status"] != y["status"]
+        || x["mode"] != y["mode"]
+      {
+        return false
+      }
+    }
+    return true
+  }
+
   func isJobConnected(_ jobId: String) -> Bool {
     !jobId.isEmpty && connectedJobIds.contains(jobId)
   }
@@ -554,12 +605,17 @@ final class TaskWireController: ObservableObject {
   func register(lane: any TaskWireLaneProviding) {
     let id = lane.wireBotId
     guard !id.isEmpty else { return }
+    let alreadyRegistered = lanes[id]?.lane === lane
     lanes[id] = WeakLaneBox(lane)
-    attachVerticalScrollIfNeeded(from: lane)
+    if verticalScrollView == nil {
+      attachVerticalScrollIfNeeded(from: lane)
+    }
     if overlay?.window != nil {
       attachWindowObservers(overlay?.window)
     }
-    scheduleRefresh()
+    if !alreadyRegistered {
+      scheduleRefresh()
+    }
   }
 
   func unregister(botId: String, lane: any TaskWireLaneProviding) {
@@ -582,10 +638,11 @@ final class TaskWireController: ObservableObject {
       cancelWireDrag()
     }
     overlay = nil
+    resolvedWires = []
+    currentDragPreview = nil
+    lastDirtyBounds = .null
     attachWindowObservers(nil)
-    let nc = NotificationCenter.default
-    tokens.scrollObservers.forEach { nc.removeObserver($0) }
-    tokens.scrollObservers.removeAll()
+    TrackShared.removeObservers(&tokens.scrollObservers)
     verticalScrollView = nil
   }
 
@@ -603,6 +660,7 @@ final class TaskWireController: ObservableObject {
     let normalized = (jobId?.isEmpty == false) ? jobId : nil
     guard hoveredJobId != normalized else { return }
     hoveredJobId = normalized
+    guard !routes.isEmpty || isDraggingWire else { return }
     scheduleRefresh()
   }
 
@@ -624,6 +682,10 @@ final class TaskWireController: ObservableObject {
       return
     }
     pruneDeadLanes()
+    if routes.isEmpty && !isDraggingWire && resolvedWires.isEmpty && currentDragPreview == nil {
+      updateAnimationClock()
+      return
+    }
     if verticalScrollView == nil {
       for box in lanes.values {
         if let lane = box.lane, lane.window === overlay.window {
@@ -672,6 +734,7 @@ final class TaskWireController: ObservableObject {
   func setHoveredRoute(_ routeId: String?) {
     guard hoveredRouteId != routeId else { return }
     hoveredRouteId = routeId
+    guard !resolvedWires.isEmpty else { return }
     refreshNow()
   }
 
@@ -772,6 +835,7 @@ final class TaskWireController: ObservableObject {
     }
 
     installDragObservers(for: window)
+    notifyLaneDragHighlights(targetJobId: nil, targetBotId: nil, force: true)
     startDragAutoscrollTimer()
     refreshNow()
   }
@@ -825,7 +889,6 @@ final class TaskWireController: ObservableObject {
     tokens.invalidateDrag()
     dragSourceView?.isDraggingSource = false
     dragSourceView = nil
-    notifyLaneDragHighlights(targetJobId: nil, targetBotId: nil)
     if dragCursorPushed {
       NSCursor.pop()
       dragCursorPushed = false
@@ -834,6 +897,7 @@ final class TaskWireController: ObservableObject {
     isDraggingWire = false
     dragSourceId = ""
     dragSourceBot = ""
+    notifyLaneDragHighlights(targetJobId: nil, targetBotId: nil, force: true)
     dragTargetJobId = nil
     dragTargetBotId = nil
     dragWindow = nil
@@ -841,11 +905,12 @@ final class TaskWireController: ObservableObject {
     refreshNow()
   }
 
-  private func notifyLaneDragHighlights(targetJobId: String?, targetBotId: String?) {
-    guard dragTargetJobId != targetJobId || dragTargetBotId != targetBotId else { return }
+  private func notifyLaneDragHighlights(targetJobId: String?, targetBotId: String?, force: Bool = false) {
+    let src = isDraggingWire ? dragSourceId : nil
+    guard force || lastNotifiedSourceJobId != src || dragTargetJobId != targetJobId || dragTargetBotId != targetBotId else { return }
+    lastNotifiedSourceJobId = src
     dragTargetJobId = targetJobId
     dragTargetBotId = targetBotId
-    let src = isDraggingWire ? dragSourceId : nil
     for box in lanes.values {
       guard let lane = box.lane else { continue }
       let laneTargetJob = (lane.wireBotId == targetBotId) ? targetJobId : nil
@@ -865,22 +930,10 @@ final class TaskWireController: ObservableObject {
   }
 
   private func installDragObservers(for window: NSWindow) {
-    let nc = NotificationCenter.default
-    tokens.dragObservers.forEach { nc.removeObserver($0) }
-    tokens.dragObservers = [
-      nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.cancelWireDrag() }
-      },
-      nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.cancelWireDrag() }
-      },
-      nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.cancelWireDrag() }
-      },
-    ]
+    TrackShared.removeObservers(&tokens.dragObservers)
+    tokens.dragObservers = TrackShared.observeResign(for: window) { [weak self] in
+      self?.cancelWireDrag()
+    }
   }
 
   private func startDragAutoscrollTimer() {
@@ -911,15 +964,15 @@ final class TaskWireController: ObservableObject {
       let clip = scroll.contentView
       let clipRectInWin = clip.convert(clip.bounds, to: nil)
       if point.x >= clipRectInWin.minX - 16 && point.x <= clipRectInWin.maxX + 16 {
-        let edge: CGFloat = 34
-        var deltaTowardBottom: CGFloat = 0
-        if point.y > clipRectInWin.maxY - edge && point.y <= clipRectInWin.maxY + 8 {
-          let factor = min(1, max(0, (point.y - (clipRectInWin.maxY - edge)) / edge))
-          deltaTowardBottom = -ceil(4 + 12 * factor)
-        } else if point.y < clipRectInWin.minY + edge && point.y >= clipRectInWin.minY - 8 {
-          let factor = min(1, max(0, ((clipRectInWin.minY + edge) - point.y) / edge))
-          deltaTowardBottom = ceil(4 + 12 * factor)
-        }
+        let deltaTowardBottom = -TrackShared.edgeScrollDelta(
+          value: point.y,
+          minBound: clipRectInWin.minY,
+          maxBound: clipRectInWin.maxY,
+          edge: 34,
+          outsideAllowance: 8,
+          baseSpeed: 4,
+          extraSpeed: 14
+        )
         if deltaTowardBottom != 0 {
           let signed = clip.isFlipped ? deltaTowardBottom : -deltaTowardBottom
           let minY = doc.frame.minY
@@ -985,8 +1038,14 @@ final class TaskWireController: ObservableObject {
       stopAnimationTimer()
       return
     }
-    let running = resolvedWires.filter { $0.isRunning }
-    guard !running.isEmpty else {
+    var dirty = NSRect.null
+    var hasRunning = false
+    for wire in resolvedWires where wire.isRunning {
+      hasRunning = true
+      let rect = wire.geometry.bounds.insetBy(dx: -14, dy: -14)
+      dirty = dirty.isNull ? rect : dirty.union(rect)
+    }
+    guard hasRunning else {
       stopAnimationTimer()
       return
     }
@@ -999,11 +1058,6 @@ final class TaskWireController: ObservableObject {
     animationPhase = (animationPhase + dt * 0.85).truncatingRemainder(dividingBy: 1.0)
     overlay.animationPhase = animationPhase
 
-    var dirty = NSRect.null
-    for wire in running {
-      let rect = wire.geometry.bounds.insetBy(dx: -14, dy: -14)
-      dirty = dirty.isNull ? rect : dirty.union(rect)
-    }
     if !lastDirtyBounds.isNull {
       dirty = dirty.isNull ? lastDirtyBounds : dirty.union(lastDirtyBounds)
     }
@@ -1089,6 +1143,7 @@ final class TaskWireController: ObservableObject {
     guard let window = overlay?.window else { return false }
     for box in lanes.values {
       guard let lane = box.lane, lane.window === window else { continue }
+      if lane.wireHitPort(atWindowPoint: windowPoint) { return true }
       if lane.wireHitCard(atWindowPoint: windowPoint) != nil { return true }
       if let laneRect = lane.wireLaneWindowRect() {
         let strip = NSRect(x: laneRect.minX, y: laneRect.minY, width: laneRect.width, height: 8)
@@ -1169,8 +1224,9 @@ final class TaskWireController: ObservableObject {
         laneWin.intersection(viewportWin).contains(point),
         let hitJob = lane.wireHitCard(atWindowPoint: point)
       else { continue }
-      let valid = online && hitJob != dragSourceId && !lane.wireBotId.isEmpty
-      let cardLocal = lane.wireCardWindowRect(for: hitJob).map { overlay.convert($0, from: nil) }
+      let sameBot = !dragSourceBot.isEmpty && lane.wireBotId == dragSourceBot
+      let valid = online && !sameBot && hitJob != dragSourceId && !lane.wireBotId.isEmpty
+      let cardLocal = valid ? lane.wireCardWindowRect(for: hitJob).map { overlay.convert($0, from: nil) } : nil
       return DragPreviewState(
         sourceId: dragSourceId, sourceBot: dragSourceBot,
         startPoint: startLocal, currentPoint: valid ? (cardLocal.map { NSPoint(x: $0.minX, y: $0.midY) } ?? currentLocal) : currentLocal,
@@ -1191,14 +1247,15 @@ final class TaskWireController: ObservableObject {
       guard !clipped.isNull, clipped.height > 12 else { continue }
       let dropRect = NSRect(x: clipped.minX, y: clipped.minY + 6, width: clipped.width, height: clipped.height - 6)
       if dropRect.contains(point) {
-        let valid = online && !lane.wireBotId.isEmpty
+        let sameBot = !dragSourceBot.isEmpty && lane.wireBotId == dragSourceBot
+        let valid = online && !sameBot && !lane.wireBotId.isEmpty
         return DragPreviewState(
           sourceId: dragSourceId, sourceBot: dragSourceBot,
           startPoint: startLocal, currentPoint: currentLocal,
           targetCardRect: nil,
           targetJobId: nil,
           targetBotId: valid ? lane.wireBotId : nil,
-          targetLaneRect: overlay.convert(clipped, from: nil),
+          targetLaneRect: valid ? overlay.convert(clipped, from: nil) : nil,
           isValid: valid
         )
       }
@@ -1537,27 +1594,57 @@ final class TaskWireOverlayView: NSView {
   required init?(coder: NSCoder) { nil }
 
   fileprivate func updateContent(wires: [ResolvedWire], dragPreview: DragPreviewState?, phase: CGFloat) {
+    if wires.isEmpty && self.wires.isEmpty && dragPreview == nil && self.dragPreview == nil {
+      self.animationPhase = phase
+      return
+    }
+    let wiresSame = wires.count == self.wires.count
+      && zip(wires, self.wires).allSatisfy { $0.visuallyMatches($1) }
+    let previewSame = dragPreview == self.dragPreview
+    let phaseSame = phase == self.animationPhase
+    if wiresSame && previewSame && phaseSame {
+      return
+    }
     let hitChanged = wires.count != self.wires.count
       || zip(wires, self.wires).contains { a, b in
         a.offscreenPill?.rect != b.offscreenPill?.rect || a.badge?.rect != b.badge?.rect
       }
+    let oldPreview = self.dragPreview
     self.wires = wires
     self.dragPreview = dragPreview
     self.animationPhase = phase
     if hitChanged {
       window?.invalidateCursorRects(for: self)
     }
+    if wiresSame && phaseSame {
+      var dirty = NSRect.null
+      if let oldPreview { dirty = oldPreview.dirtyBounds }
+      if let dragPreview {
+        dirty = dirty.isNull ? dragPreview.dirtyBounds : dirty.union(dragPreview.dirtyBounds)
+      }
+      if !dirty.isNull {
+        setNeedsDisplay(dirty)
+      }
+      return
+    }
     needsDisplay = true
   }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    if window == nil { symbolCache.removeAll() }
     controller?.overlayWindowChanged(window)
   }
 
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    symbolCache.removeAll()
+  }
+
   override func setFrameSize(_ newSize: NSSize) {
+    let changed = frame.size != newSize
     super.setFrameSize(newSize)
-    controller?.scheduleRefresh()
+    if changed { controller?.scheduleRefresh() }
   }
 
   override func updateTrackingAreas() {
@@ -1701,7 +1788,7 @@ final class TaskWireOverlayView: NSView {
   private func drawDragPreview(_ preview: DragPreviewState) {
     let accent = preview.isValid ? WirePalette.green : NSColor.secondaryLabelColor
 
-    if let laneRect = preview.targetLaneRect {
+    if preview.isValid, let laneRect = preview.targetLaneRect {
       let band = NSBezierPath(roundedRect: laneRect.insetBy(dx: 1.5, dy: 1.5), xRadius: 7, yRadius: 7)
       accent.withAlphaComponent(0.08).setFill()
       band.fill()
@@ -1712,22 +1799,20 @@ final class TaskWireOverlayView: NSView {
       band.stroke()
     }
 
-    if let cardRect = preview.targetCardRect {
+    if preview.isValid, let cardRect = preview.targetCardRect {
       let outline = NSBezierPath(roundedRect: cardRect.insetBy(dx: -1, dy: -1), xRadius: 7, yRadius: 7)
-      accent.withAlphaComponent(preview.isValid ? 0.12 : 0.06).setFill()
+      accent.withAlphaComponent(0.12).setFill()
       outline.fill()
       accent.withAlphaComponent(0.95).setStroke()
       outline.lineWidth = 2
       outline.stroke()
 
-      if preview.isValid {
-        let port = NSPoint(x: cardRect.minX, y: cardRect.midY)
-        let dot = NSBezierPath(ovalIn: NSRect(x: port.x - 5.5, y: port.y - 5.5, width: 11, height: 11))
-        NSColor.windowBackgroundColor.setFill()
-        dot.fill()
-        accent.setFill()
-        dot.fill()
-      }
+      let port = NSPoint(x: cardRect.minX, y: cardRect.midY)
+      let dot = NSBezierPath(ovalIn: NSRect(x: port.x - 5.5, y: port.y - 5.5, width: 11, height: 11))
+      NSColor.windowBackgroundColor.setFill()
+      dot.fill()
+      accent.setFill()
+      dot.fill()
     }
 
     let start = preview.startPoint
@@ -1824,12 +1909,23 @@ final class TaskWireOverlayView: NSView {
 
   private func cachedSymbol(named name: String, color: NSColor) -> NSImage? {
     let appearance = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])?.rawValue ?? ""
-    let key = "\(name)|\(color.hashValue)|\(appearance)"
+    var resolved = color
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      resolved = color.usingColorSpace(.sRGB) ?? color
+    }
+    let r = Int((resolved.redComponent * 255).rounded())
+    let g = Int((resolved.greenComponent * 255).rounded())
+    let b = Int((resolved.blueComponent * 255).rounded())
+    let a = Int((resolved.alphaComponent * 255).rounded())
+    let key = String(format: "%@|%02X%02X%02X%02X|%@", name, r, g, b, a, appearance)
     if let cached = symbolCache[key] { return cached }
     guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
     let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-      .applying(.init(paletteColors: [color]))
+      .applying(.init(paletteColors: [resolved]))
     let img = base.withSymbolConfiguration(cfg) ?? base
+    if symbolCache.count >= 32 {
+      symbolCache.removeAll(keepingCapacity: true)
+    }
     symbolCache[key] = img
     return img
   }

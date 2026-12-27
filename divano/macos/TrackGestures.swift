@@ -1,16 +1,89 @@
 import AppKit
 import SwiftUI
 
+enum TrackShared {
+  static func dynamicColor(_ light: Int, _ dark: Int) -> NSColor {
+    NSColor(name: nil) { appearance in
+      let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+      return NSColor(
+        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+        green: CGFloat((hex >> 8) & 0xFF) / 255,
+        blue: CGFloat(hex & 0xFF) / 255,
+        alpha: 1
+      )
+    }
+  }
+
+  static let amber = dynamicColor(0x9A4E00, 0xFFB85C)
+  static let red = dynamicColor(0xB42318, 0xFF7A70)
+  static let green = dynamicColor(0x00795D, 0x58D6AB)
+
+  static func edgeScrollDelta(
+    value: CGFloat,
+    minBound: CGFloat,
+    maxBound: CGFloat,
+    edge: CGFloat,
+    outsideAllowance: CGFloat = 8,
+    baseSpeed: CGFloat = 4,
+    extraSpeed: CGFloat = 14
+  ) -> CGFloat {
+    guard edge > 0, maxBound > minBound else { return 0 }
+    if value < minBound + edge && value >= minBound - outsideAllowance {
+      let factor = min(1, max(0, (minBound + edge - value) / edge))
+      return -ceil(baseSpeed + extraSpeed * factor)
+    }
+    if value > maxBound - edge && value <= maxBound + outsideAllowance {
+      let factor = min(1, max(0, (value - (maxBound - edge)) / edge))
+      return ceil(baseSpeed + extraSpeed * factor)
+    }
+    return 0
+  }
+
+  @MainActor
+  static func observeResign(
+    for window: NSWindow,
+    handler: @escaping @MainActor () -> Void
+  ) -> [NSObjectProtocol] {
+    let nc = NotificationCenter.default
+    return [
+      nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { _ in
+        MainActor.assumeIsolated { handler() }
+      },
+      nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+        MainActor.assumeIsolated { handler() }
+      },
+      nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+        MainActor.assumeIsolated { handler() }
+      },
+    ]
+  }
+
+  static func removeObservers(_ observers: inout [NSObjectProtocol]) {
+    guard !observers.isEmpty else { return }
+    let nc = NotificationCenter.default
+    for token in observers { nc.removeObserver(token) }
+    observers.removeAll()
+  }
+}
+
 private final class WeakViewBox {
   weak var view: NSView?
   init(_ view: NSView) { self.view = view }
 }
 
 private final class TrackInsertionOverlayView: NSView {
-  var color: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
-  var lineY: CGFloat = 0 { didSet { needsDisplay = true } }
-  var xMin: CGFloat = 0 { didSet { needsDisplay = true } }
-  var xMax: CGFloat = 0 { didSet { needsDisplay = true } }
+  var color: NSColor = .controlAccentColor {
+    didSet { if !oldValue.isEqual(color) { needsDisplay = true } }
+  }
+  var lineY: CGFloat = 0 {
+    didSet { if oldValue != lineY { needsDisplay = true } }
+  }
+  var xMin: CGFloat = 0 {
+    didSet { if oldValue != xMin { needsDisplay = true } }
+  }
+  var xMax: CGFloat = 0 {
+    didSet { if oldValue != xMax { needsDisplay = true } }
+  }
 
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -36,9 +109,7 @@ private final class DragToken {
   func invalidate() {
     timer?.invalidate()
     timer = nil
-    let nc = NotificationCenter.default
-    observers.forEach { nc.removeObserver($0) }
-    observers.removeAll()
+    TrackShared.removeObservers(&observers)
   }
   deinit {
     invalidate()
@@ -87,8 +158,15 @@ final class TrackReorderController: ObservableObject {
 
   func register(botId: String, view: NSView) {
     guard !botId.isEmpty else { return }
-    rows[botId] = WeakViewBox(view)
-    if let scroll = view.enclosingScrollView, scroll.verticalScrollElasticity != .none {
+    if rows[botId]?.view !== view {
+      rows[botId] = WeakViewBox(view)
+      if rows.count > max(32, latestOrderIds.count * 2) {
+        rows = rows.filter { $0.value.view != nil }
+      }
+    }
+    if activeScrollView?.window == nil,
+      let scroll = view.enclosingScrollView, scroll.verticalScrollElasticity != .none
+    {
       activeScrollView = scroll
     }
   }
@@ -406,39 +484,29 @@ final class TrackReorderController: ObservableObject {
       view.removeFromSuperview()
       scroll.addSubview(view, positioned: .above, relativeTo: nil)
     }
-    view.frame = scroll.bounds
+    if view.frame != scroll.bounds {
+      view.frame = scroll.bounds
+    }
     let pMin = view.convert(NSPoint(x: xMinInWin, y: lineYInWin), from: nil)
     let pMax = view.convert(NSPoint(x: xMaxInWin, y: lineYInWin), from: nil)
     view.color = tintColor
     view.xMin = pMin.x
     view.xMax = pMax.x
     view.lineY = pMin.y
-    view.isHidden = false
+    if view.isHidden { view.isHidden = false }
   }
 
   private func hideOverlay() {
     overlay?.isHidden = true
     overlay?.removeFromSuperview()
+    if !isDragging { overlay = nil }
   }
 
   private func installResignObservers(for window: NSWindow) {
-    dragToken.observers.forEach { NotificationCenter.default.removeObserver($0) }
-    dragToken.observers.removeAll()
-    let nc = NotificationCenter.default
-    dragToken.observers = [
-      nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.cancelDrag() }
-      },
-      nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.cancelDrag() }
-      },
-      nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.cancelDrag() }
-      },
-    ]
+    TrackShared.removeObservers(&dragToken.observers)
+    dragToken.observers = TrackShared.observeResign(for: window) { [weak self] in
+      self?.cancelDrag()
+    }
   }
 
   private func startAutoscrollTimer() {
@@ -465,15 +533,15 @@ final class TrackReorderController: ObservableObject {
     let clip = scroll.contentView
     let clipRectInWin = clip.convert(clip.bounds, to: nil)
     if point.x >= clipRectInWin.minX - 16 && point.x <= clipRectInWin.maxX + 16 {
-      let edge: CGFloat = 36
-      var deltaTowardBottom: CGFloat = 0
-      if point.y > clipRectInWin.maxY - edge && point.y <= clipRectInWin.maxY + 8 {
-        let factor = min(1, max(0, (point.y - (clipRectInWin.maxY - edge)) / edge))
-        deltaTowardBottom = -ceil(4 + 14 * factor)
-      } else if point.y < clipRectInWin.minY + edge && point.y >= clipRectInWin.minY - 8 {
-        let factor = min(1, max(0, ((clipRectInWin.minY + edge) - point.y) / edge))
-        deltaTowardBottom = ceil(4 + 14 * factor)
-      }
+      let deltaTowardBottom = -TrackShared.edgeScrollDelta(
+        value: point.y,
+        minBound: clipRectInWin.minY,
+        maxBound: clipRectInWin.maxY,
+        edge: 36,
+        outsideAllowance: 8,
+        baseSpeed: 4,
+        extraSpeed: 14
+      )
       if deltaTowardBottom != 0 {
         let signedDelta = clip.isFlipped ? deltaTowardBottom : -deltaTowardBottom
         let minY = doc.frame.minY
@@ -555,6 +623,12 @@ struct TrackReorderHandle: NSViewRepresentable {
     view.syncAccessibility()
   }
 
+  static func dismantleNSView(_ view: HandleView, coordinator: ()) {
+    view.onClick = nil
+    view.onDoubleClick = nil
+    view.controller = nil
+  }
+
   @MainActor
   final class HandleView: NSView {
     var botId = ""
@@ -568,15 +642,26 @@ struct TrackReorderHandle: NSViewRepresentable {
         }
       }
     }
-    var tintColor: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
+    var tintColor: NSColor = .controlAccentColor {
+      didSet { if !oldValue.isEqual(tintColor) { needsDisplay = true } }
+    }
     weak var controller: TrackReorderController?
     var onClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
 
     private var hovering = false { didSet { if oldValue != hovering { needsDisplay = true } } }
     private var trackingArea: NSTrackingArea?
+    private var lastAxBotId = ""
+    private var lastAxName = ""
+    private var lastAxCanReorder: Bool?
+    private var lastAxOrderIds: [String] = []
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window == nil { hovering = false }
+    }
 
     override func resetCursorRects() {
       discardCursorRects()
@@ -602,6 +687,14 @@ struct TrackReorderHandle: NSViewRepresentable {
     override func mouseExited(with event: NSEvent) { hovering = false }
 
     func syncAccessibility() {
+      guard lastAxBotId != botId || lastAxName != botName
+        || lastAxCanReorder != canReorder || lastAxOrderIds != orderIds
+      else { return }
+      lastAxBotId = botId
+      lastAxName = botName
+      lastAxCanReorder = canReorder
+      lastAxOrderIds = orderIds
+
       setAccessibilityElement(true)
       setAccessibilityRole(.handle)
       setAccessibilityIdentifier("track-grip-\(botId)")
@@ -729,18 +822,32 @@ struct TrackResizeHandle: NSViewRepresentable {
     view.syncAccessibility()
   }
 
+  static func dismantleNSView(_ view: ResizeView, coordinator: ()) {
+    view.layout = nil
+    view.reorder = nil
+  }
+
   @MainActor
   final class ResizeView: NSView {
     var botId = ""
     weak var layout: WorkbenchLayout?
     weak var reorder: TrackReorderController?
-    var tintColor: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
+    var tintColor: NSColor = .controlAccentColor {
+      didSet { if !oldValue.isEqual(tintColor) { needsDisplay = true } }
+    }
 
     private var hovering = false { didSet { if oldValue != hovering { needsDisplay = true } } }
     private var resizing = false { didSet { if oldValue != resizing { needsDisplay = true } } }
     private var trackingArea: NSTrackingArea?
+    private var lastAxBotId = ""
+    private var lastAxHeight: Int?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window == nil { hovering = false }
+    }
 
     override func resetCursorRects() {
       discardCursorRects()
@@ -764,12 +871,17 @@ struct TrackResizeHandle: NSViewRepresentable {
     override func mouseExited(with event: NSEvent) { hovering = false }
 
     func syncAccessibility() {
+      let currentHeight = layout.map { Int($0.trackHeight(for: botId).rounded()) }
+      guard lastAxBotId != botId || lastAxHeight != currentHeight else { return }
+      lastAxBotId = botId
+      lastAxHeight = currentHeight
+
       setAccessibilityElement(true)
       setAccessibilityRole(.splitter)
       setAccessibilityIdentifier("track-resize-\(botId)")
       setAccessibilityLabel("轨道高度分隔条")
-      if let layout {
-        setAccessibilityValue("\(Int(layout.trackHeight(for: botId).rounded())) pt")
+      if let currentHeight {
+        setAccessibilityValue("\(currentHeight) pt")
       }
       setAccessibilityHelp("上下拖动调整轨道高度（60 至 180 pt），双击复位")
       setAccessibilityCustomActions([
@@ -805,8 +917,23 @@ struct TrackResizeHandle: NSViewRepresentable {
       var startedDrag = false
       var cursorPushed = false
       var cancelled = false
+      var resignObservers = TrackShared.observeResign(for: window) { [weak self, weak window] in
+        guard !cancelled else { return }
+        cancelled = true
+        if startedDrag, let self {
+          layout.revertTrackHeight(for: self.botId, to: hadLiveOverride ? startHeight : nil)
+        }
+        if let window, let wake = NSEvent.otherEvent(
+          with: .applicationDefined, location: .zero, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, subtype: 0, data1: 0, data2: 0)
+        {
+          NSApp.postEvent(wake, atStart: true)
+        }
+      }
 
       defer {
+        TrackShared.removeObservers(&resignObservers)
         if cursorPushed {
           NSCursor.pop()
         }
@@ -814,7 +941,7 @@ struct TrackResizeHandle: NSViewRepresentable {
       }
 
       window.trackEvents(
-        matching: [.leftMouseDragged, .leftMouseUp, .keyDown],
+        matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .applicationDefined],
         timeout: NSEvent.foreverDuration,
         mode: .eventTracking
       ) { [weak self] nextEvent, stop in
@@ -823,6 +950,8 @@ struct TrackResizeHandle: NSViewRepresentable {
           return
         }
         switch nextEvent.type {
+        case .applicationDefined:
+          if cancelled { stop.pointee = true }
         case .leftMouseDragged:
           let delta = startY - nextEvent.locationInWindow.y
           if !startedDrag {
