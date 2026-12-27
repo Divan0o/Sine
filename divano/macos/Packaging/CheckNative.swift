@@ -4868,7 +4868,10 @@ import SwiftUI
     let order = bots.bots.map(\.id)
     let moved = BotDrop.ordered(order,from:"b0",to:"b1")!
     precondition(moved[0] == "b1" && moved[1] == "b0" && BotDrop.ordered(order,from:"b0",to:"b0") == nil)
-    bots.send(model,"workbench.reorder",["ids":moved])
+    precondition(BotDrop.orderedByIndex(order,from:"b0",insertionIndex:2) == moved)
+    precondition(BotDrop.orderedByIndex(order,from:"b0",insertionIndex:1) == nil)
+    bots.reorderTracks(model,moved)
+    precondition(posted.first?.strings("expected_order") == order)
     precondition(posted.count == 1 && posted[0].strings("ids") == moved)
     model.receive("botResult",["requestId":posted.last!["requestId"]])
     var data = harnessFixture()
@@ -5184,6 +5187,15 @@ import SwiftUI
     editing.resize(480, available:1125)
     precondition(WorkbenchLayout(defaults:preferences).storedWidth == nil)
     editing.commitWidth()
+    editing.density = -1
+    precondition(editing.clipWidth == 96 && WorkbenchLayout.cardHeight(for: 60) == 44)
+    editing.setTrackHeight(220, for:"track-A")
+    precondition(editing.trackHeight(for:"track-A") == 180 && editing.trackHeight(for:"track-B") == 60)
+    precondition(WorkbenchLayout(defaults: preferences).trackHeight(for:"track-A") == 60)
+    editing.commitTrackHeight(for:"track-A")
+    precondition(WorkbenchLayout(defaults: preferences).trackHeight(for:"track-A") == 180)
+    editing.resetTrackHeight(for:"track-A")
+    precondition(WorkbenchLayout(defaults: preferences).trackHeight(for:"track-A") == 60)
     editing.density = 2
     editing.collapsed = true
     let restored = WorkbenchLayout(defaults:preferences)
@@ -5826,7 +5838,7 @@ import SwiftUI
       return coordinator.textView(input,doCommandBy:#selector(NSResponder.insertNewline(_:)))
     }
     let input = editor()
-    precondition(input.isEditable && !input.isRichText && input.readablePasteboardTypes == [.string])
+    precondition(input.isEditable && !input.isRichText && Set(input.readablePasteboardTypes) == Set([.fileURL, .string, .png, NSPasteboard.PasteboardType("public.jpeg")]))
     input.insertText("首行",replacementRange:NSRange(location:0,length:0))
     input.insertNewlineIgnoringFieldEditor(nil)
     let marked = NSRange(location:NSNotFound,length:0)

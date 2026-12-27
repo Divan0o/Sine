@@ -50,6 +50,11 @@ for (const key of Object.keys(manifest)) {
 assert(Number.isInteger(manifest.modules) && manifest.modules > 0);
 const requiredSineModules = [
   "apps/sine/src/adapters.ts",
+  "apps/sine/src/bot/attachments.ts",
+  "apps/sine/src/bot/cards.ts",
+  "apps/sine/src/bot/forms.ts",
+  "apps/sine/src/bot/patchPreview.ts",
+  "apps/sine/src/bot/workerPatch.ts",
   "apps/sine/src/bot/taskOrder.ts",
   "apps/sine/src/bot/workbench.ts",
   "apps/sine/src/clientIdentity.ts",
@@ -613,7 +618,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert.equal(inbox().bots[0].name, "离线改名");
       assert.equal(inbox().bots[0].generation, 1);
       assert.deepEqual((await botResult("workbench.info", { botId })).info, localInfo);
-      await bot("workbench.reorder", { ids: [botId] });
+      await bot("workbench.reorder", { ids: [botId], expected_order: [botId] });
       const created = inbox().bots[0];
       assert.equal(created.tier, "L0_READONLY");
       await bot("bots.update", {
@@ -759,6 +764,53 @@ async function verifyStartup(hasCodex, hasAgy) {
       console.log(
         "PASS workbench local settings, inline history, consent, short IDs and link deltas",
       );
+      const workerId = await bot("workbench.create", {
+        ...creation,
+        key: crypto.randomUUID(),
+        name: "离线接收",
+        role: "worker",
+      });
+      assert.equal(inbox().bots.find((b) => b.id === workerId).role, "worker");
+      const routeId = await bot("workbench.configureTrigger", {
+        sourceId: jobId,
+        botId: workerId,
+        label: "验收卡",
+        instruction: "核对上游内容",
+        mode: "auto",
+        autoSubmit: false,
+      });
+      const route = inbox().routes.find((r) => r.id === routeId);
+      const cardId = route.targetId;
+      const waitingCard = (await botResult("workbench.track", { botId: workerId })).track.jobs[0];
+      assert.equal(waitingCard.id, cardId);
+      assert.equal(waitingCard.status, "waiting");
+      await bot("workbench.submitForm", {
+        jobId,
+        key: crypto.randomUUID(),
+        targets: [{ edgeId: routeId, revision: route.revision }],
+        title: "校验",
+        goal: "核对原件",
+        checks: "",
+        constraints: "",
+        includeResult: false,
+        newWork: false,
+      });
+      const [pendingForm] = (await botResult("workbench.listRounds", { cardId, offset: 0 })).rounds;
+      assert.equal(pendingForm.state, "pending");
+      await bot("workbench.resolveForm", { id: pendingForm.id, accept: true });
+      const [acceptedForm] = (await botResult("workbench.listRounds", { cardId, offset: 0 }))
+        .rounds;
+      assert.equal(acceptedForm.roundNo, 1);
+      assert.equal(acceptedForm.status, "needs_approval");
+      await bot("jobs.cancel", { jobId: acceptedForm.jobId });
+      const stagedAttachment = await botResult("workbench.stageAttachment", {
+        key: crypto.randomUUID(),
+        name: "offline.txt",
+        base64: Buffer.from("仅离线测验").toString("base64"),
+        mime: "text/plain",
+      });
+      assert(stagedAttachment.id && stagedAttachment.digest && !("base64" in stagedAttachment));
+      console.log("PASS desktop Worker, empty receiver, consent, cancellation and staged text RPC");
       const head = await rpc.request("jobs.getTrackSnapshot");
       const draft = await rpc.request("skills.extractFromJob", { jobId });
       const skillId = await bot("skills.save", draft);
