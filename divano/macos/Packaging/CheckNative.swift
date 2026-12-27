@@ -5579,6 +5579,51 @@ import SwiftUI
     print("PASS locked continuation targets, explicit body-only choice and intact 4096-unit Unicode prompt")
   }
 
+  static func checkStageOrdering() throws {
+    let files = FileManager.default
+    let dir = files.temporaryDirectory.appendingPathComponent("sine-uploads-" + UUID().uuidString)
+    try files.createDirectory(at:dir, withIntermediateDirectories:false, attributes:[.posixPermissions:0o700])
+    defer { try? files.removeItem(at:dir) }
+    let drafts = WorkbenchDrafts(directory:dir)
+    let key = drafts.newTask("b")
+    drafts.texts[key] = "保留正文"
+    let url = dir.appendingPathComponent("draft.txt")
+    try Data("test".utf8).write(to:url)
+    var staged = [PreparedDraftAttachment]()
+    func next() -> PreparedDraftAttachment {
+      let count = staged.count
+      drafts.enqueueAttachmentURLs([url], for:key, canSend:{ true }, stage:{ staged.append($0) })
+      let deadline = Date().addingTimeInterval(3)
+      while staged.count == count && Date() < deadline { RunLoop.main.run(until:Date().addingTimeInterval(0.01)) }
+      precondition(staged.count == count + 1)
+      return staged.last!
+    }
+    func receipt(_ p:PreparedDraftAttachment) -> SineItem {
+      SineItem(["key":p.key,"id":UUID().uuidString.lowercased(),"name":p.name,
+                "mime":p.mime,"size":p.size,"digest":p.digest])
+    }
+    let a = next()
+    drafts.removePendingAttachment(a.key, for:key)
+    let b = next()
+    precondition(!drafts.failActiveStaging(key:a.key, message:"过期"))
+    precondition(!drafts.completeActiveStaging(response:receipt(a)))
+    precondition(!drafts.completeActiveStaging(response:SineItem([:])))
+    precondition(drafts.hasActivePendingAttachments(key) && drafts.attachmentIssues[key] == nil)
+    precondition(drafts.completeActiveStaging(response:receipt(b)))
+    precondition(drafts.attachmentList(key).count == 1 && !drafts.hasExpiredAttachments(key))
+    let later = Date().addingTimeInterval(1801)
+    precondition(drafts.refreshExpiredAttachmentIssues(for:key,at:later))
+    drafts.removeExpiredAttachments(for:key,at:later)
+    precondition(drafts.attachmentList(key).isEmpty && drafts.texts[key] == "保留正文")
+    let c = next()
+    drafts.handleOnlineChanged(false)
+    drafts.handleOnlineChanged(true)
+    precondition(!drafts.completeActiveStaging(response:receipt(c)))
+    precondition(!drafts.hasActivePendingAttachments(key) && drafts.attachmentIDs(key).isEmpty)
+    precondition(SineItem(["actionKind":"worktree.apply"]).completionLabel == "核验已应用的补丁")
+    print("PASS cancelled, missing and disconnected attachment receipts, expiry and exact patch recovery")
+  }
+
   static func checkStudioDraftStore() throws {
     let files = FileManager.default
     let directory = files.temporaryDirectory.appendingPathComponent("sine-check-" + UUID().uuidString, isDirectory:true)
@@ -5660,6 +5705,32 @@ import SwiftUI
     }
     page(first, 0..<32, 7, "id-32")
     precondition(bots.lane("b0").count == 32 && bots.lane("b0")[1]["status"] == "running")
+    do {
+      let jump = Workbench()
+      let session = jump.session, slice = session.botSlice
+      var sent = [SineItem]()
+      session.post = { sent.append(SineItem($0)); return true }
+      session.online = true
+      session.receive("botInbox", ["bots":[bot], "jobs":[rows[0]]])
+      func deliver(_ range: Range<Int>, _ after: String) {
+        let packet: DeskObject = ["jobs":Array(rows[range]), "afterId":after, "revision":7]
+        session.receive("botResult",["requestId":sent.last!["requestId"], "track":packet])
+      }
+      slice.loadTrack(session,"b0")
+      deliver(0..<32,"id-32")
+      slice.loadTrack(session,"b0",anchor:"id-65")
+      precondition(sent.last?["anchorId"] == "id-65")
+      deliver(64..<65,"")
+      precondition(slice.lane("b0").first?.id == "id-1" && slice.lane("b0").last?.id == "id-65")
+      precondition(slice.browser.lanes["b0"]?.canMove == false)
+      slice.loadTrack(session,"b0",more:true)
+      precondition(sent.last?["afterId"] == "id-32")
+      deliver(32..<64,"id-64")
+      slice.loadTrack(session,"b0",more:true)
+      if sent.last?["afterId"] == "id-64" { deliver(64..<65,"") }
+      precondition(slice.lane("b0").map(\.id) == rows.map { $0["id"] as! String })
+      print("PASS anchor jump preserves prefix, closes gaps and avoids duplicate cards")
+    }
     bots.loadTrack(model,"b0",more:true)
     let failed = posted.last!
     model.receive("botResult",["requestId":failed["requestId"],"issue":"暂时不可用"])
@@ -5717,6 +5788,489 @@ import SwiftUI
     page(reveal, 32..<64, 9, "id-64")
     precondition(bots.target == "id-45" && bots.lane("b0").map(\.id) == Array(expected.prefix(64)))
     print("PASS 65-item paging, stable completion order, stale search, anchor move and revision reload")
+  }
+
+  static func checkCardAndJobIdentity() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let base = SineItem(studioFixture()).items("bots")
+    var bot0 = base[0].raw
+    var bot1 = base[1].raw
+    bot0["orderRevision"] = 1
+    bot1["orderRevision"] = 1
+    let attempt1: DeskObject = [
+      "id": "job-1", "botId": "b0", "cardId": "card-1", "cardLatest": "job-2",
+      "cardShort": "#C-1", "cardName": "稳定卡", "shortId": "#T-1",
+      "status": "completed", "attempt": 1, "createdAt": 1000, "updatedAt": 2000,
+    ]
+    let attempt2: DeskObject = [
+      "id": "job-2", "botId": "b0", "cardId": "card-1", "cardLatest": "job-2",
+      "cardShort": "#C-1", "cardName": "稳定卡", "shortId": "#T-2",
+      "status": "completed", "attempt": 2, "createdAt": 1500, "updatedAt": 3000,
+    ]
+    let plainJob: DeskObject = [
+      "id": "plain-1", "botId": "b0", "shortId": "#P-3",
+      "status": "completed", "createdAt": 2000, "updatedAt": 3500,
+    ]
+    let emptyWaitCard: DeskObject = [
+      "id": "card-wait", "botId": "b1", "shortId": "#W-1", "status": "waiting",
+    ]
+    model.receive("botInbox", [
+      "bots": [bot0, bot1],
+      "jobs": [attempt1, attempt2, plainJob, emptyWaitCard],
+    ])
+    precondition(bots.executionId(for: "") == nil)
+    precondition(bots.executionId(for: "missing-id") == nil)
+    precondition(bots.executionId(for: "card-1") == "job-2")
+    precondition(bots.executionId(for: "job-2") == "job-2")
+    precondition(bots.executionId(for: "job-1") == "job-1")
+    precondition(bots.executionId(for: "plain-1") == "plain-1")
+    precondition(bots.executionId(for: "card-wait") == nil)
+    precondition(bots.canonicalCardId("") == "")
+    precondition(bots.canonicalCardId("job-1") == "card-1")
+    precondition(bots.canonicalCardId("job-2") == "card-1")
+    precondition(bots.canonicalCardId("card-1") == "card-1")
+    precondition(bots.canonicalCardId("plain-1") == "plain-1")
+    precondition(bots.lane("b0").map(\.id) == ["card-1", "plain-1"])
+    let projectedCard = bots.lane("b0")[0]
+    precondition(
+      projectedCard["latestJobId"] == "job-2"
+        && projectedCard["shortId"] == "#C-1"
+        && projectedCard["name"] == "稳定卡")
+    let cachedCard = bots.cachedJob("card-1")
+    precondition(
+      cachedCard?.id == "card-1"
+        && cachedCard?["latestJobId"] == "job-2"
+        && cachedCard?["shortId"] == "#C-1"
+        && cachedCard?["name"] == "稳定卡")
+    precondition(bots.cachedJob("job-1")?.id == "job-1")
+    bots.send(model, "jobs.cancel", ["jobId": "job-2"])
+    let cancelReq = posted.last!
+    precondition(
+      bots.jobBusy("card-1") && bots.jobBusy("job-2")
+        && !bots.jobBusy("job-1") && !bots.jobBusy("card-wait"))
+    model.receive("botResult", ["requestId": cancelReq["requestId"]])
+    precondition(!bots.jobBusy("card-1") && !bots.jobBusy("job-2"))
+    bots.connect(model, sourceId: "job-2", targetId: "card-wait", targetBot: "b1")
+    precondition(
+      bots.collaborationOpen && bots.formSource == "card-1"
+        && bots.formTarget == "card-wait" && bots.formBot == "b1")
+    let waitDetail: DeskObject = [
+      "id": "wait-exec", "botId": "b1", "cardId": "card-wait-detail", "status": "waiting",
+    ]
+    bots.detail = SineItem(["job": waitDetail])
+    precondition(bots.executionId(for: "card-wait-detail") == nil)
+    precondition(bots.executionId(for: "wait-exec") == nil)
+    precondition(bots.canonicalCardId("wait-exec") == "card-wait-detail")
+    bots.searchTracks(model, "#S-9")
+    let searchReq = posted.last!
+    let searchExec: DeskObject = [
+      "id": "card-search", "botId": "b0", "latestJobId": "job-search-2", "status": "completed",
+    ]
+    let searchWait: DeskObject = [
+      "id": "card-search-wait", "botId": "b1", "status": "waiting",
+    ]
+    model.receive("botResult", [
+      "requestId": searchReq["requestId"],
+      "matches": [searchExec, searchWait],
+    ])
+    precondition(bots.executionId(for: "card-search") == "job-search-2")
+    precondition(bots.canonicalCardId("job-search-2") == "card-search")
+    precondition(bots.executionId(for: "card-search-wait") == nil)
+    print("PASS stable card, exact historical/latest job, empty waiting card and canonical identity resolution")
+  }
+
+  static func checkRoundRequestIsolation() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let rowA1: DeskObject = [
+      "id": "deliv-a1", "roundNo": 1, "attempt": 1, "jobId": "job-a1", "state": "pending",
+    ]
+    let rowB1: DeskObject = [
+      "id": "deliv-b1", "roundNo": 1, "attempt": 1, "jobId": "job-b1", "state": "accepted",
+    ]
+    let rowB2: DeskObject = [
+      "id": "deliv-b2", "roundNo": 2, "attempt": 1, "jobId": "job-b2", "state": "accepted",
+    ]
+    // Cross-card A slow, B fast: late A success must not pollute B.
+    bots.loadRounds(model, cardId: "card-A", offset: 0)
+    let reqA = posted.last!
+    precondition(
+      reqA["method"] == "workbench.listRounds" && reqA["cardId"] == "card-A"
+        && reqA.count("offset") == 0 && bots.formRoundsCardId == "card-A" && bots.formRoundsLoading)
+    bots.loadRounds(model, cardId: "card-B", offset: 0)
+    let reqB = posted.last!
+    precondition(
+      reqB["requestId"] != reqA["requestId"] && reqB["cardId"] == "card-B"
+        && bots.formRoundsCardId == "card-B" && bots.formRoundsLoading)
+    model.receive("botResult", [
+      "requestId": reqB["requestId"], "cardId": "card-B", "offset": 0,
+      "more": true, "rounds": [rowB1],
+    ])
+    precondition(
+      bots.formRoundsCardId == "card-B" && !bots.formRoundsLoading
+        && bots.formMore && bots.formRows.map(\.id) == ["deliv-b1"])
+    model.receive("botResult", [
+      "requestId": reqA["requestId"], "cardId": "card-A", "offset": 0,
+      "more": false, "rounds": [rowA1],
+    ])
+    precondition(
+      bots.formRoundsCardId == "card-B" && !bots.formRoundsLoading
+        && bots.formMore && bots.formRows.map(\.id) == ["deliv-b1"] && bots.issue.isEmpty)
+    // Late A failure while B is loading must not set issue or stop B loading.
+    bots.loadRounds(model, cardId: "card-A", offset: 0)
+    let reqAErr = posted.last!
+    bots.loadRounds(model, cardId: "card-B", offset: 0)
+    let reqBLive = posted.last!
+    model.receive("botResult", ["requestId": reqAErr["requestId"], "issue": "旧卡读取失败"])
+    precondition(
+      bots.formRoundsCardId == "card-B" && bots.formRoundsLoading && bots.issue.isEmpty)
+    model.receive("botResult", [
+      "requestId": reqBLive["requestId"], "cardId": "card-B", "offset": 0,
+      "more": true, "rounds": [rowB1],
+    ])
+    precondition(
+      bots.formRoundsCardId == "card-B" && !bots.formRoundsLoading
+        && bots.formMore && bots.formRows.map(\.id) == ["deliv-b1"])
+    // Mismatched cardId, offset, and Bool offset are rejected.
+    bots.loadRounds(model, cardId: "card-B", offset: 1)
+    let reqBadCard = posted.last!
+    model.receive("botResult", [
+      "requestId": reqBadCard["requestId"], "cardId": "card-A", "offset": 1,
+      "more": false, "rounds": [rowA1],
+    ])
+    precondition(
+      bots.formRoundsCardId == "card-B" && bots.formMore
+        && bots.formRows.map(\.id) == ["deliv-b1"] && bots.formRoundsLoading)
+    bots.loadRounds(model, cardId: "card-B", offset: 1)
+    let reqBadOffset = posted.last!
+    model.receive("botResult", [
+      "requestId": reqBadOffset["requestId"], "cardId": "card-B", "offset": 0,
+      "more": false, "rounds": [rowA1],
+    ])
+    precondition(bots.formMore && bots.formRows.map(\.id) == ["deliv-b1"] && bots.formRoundsLoading)
+    bots.loadRounds(model, cardId: "card-B", offset: 1)
+    let reqBoolOffset = posted.last!
+    model.receive("botResult", [
+      "requestId": reqBoolOffset["requestId"], "cardId": "card-B", "offset": true,
+      "more": false, "rounds": [rowA1],
+    ])
+    precondition(bots.formMore && bots.formRows.map(\.id) == ["deliv-b1"] && bots.formRoundsLoading)
+    // Same-card late page reply must not overwrite a newer offset-0 refresh.
+    bots.loadRounds(model, cardId: "card-B", offset: 1)
+    let reqOldPage = posted.last!
+    bots.loadRounds(model, cardId: "card-B", offset: 0)
+    let reqRefresh = posted.last!
+    model.receive("botResult", [
+      "requestId": reqRefresh["requestId"], "cardId": "card-B", "offset": 0,
+      "more": false, "rounds": [rowB2],
+    ])
+    model.receive("botResult", [
+      "requestId": reqOldPage["requestId"], "cardId": "card-B", "offset": 1,
+      "more": true, "rounds": [rowB1],
+    ])
+    precondition(
+      bots.formRows.map(\.id) == ["deliv-b2"] && !bots.formMore && !bots.formRoundsLoading)
+    // clearRounds, disconnect, and empty cardId invalidate pending replies.
+    bots.loadRounds(model, cardId: "card-C", offset: 0)
+    let reqCleared = posted.last!
+    bots.clearRounds(cardId: "card-D")
+    model.receive("botResult", [
+      "requestId": reqCleared["requestId"], "cardId": "card-C", "offset": 0,
+      "more": true, "rounds": [rowA1],
+    ])
+    precondition(
+      bots.formRoundsCardId == "card-D" && bots.formRows.isEmpty
+        && !bots.formMore && !bots.formRoundsLoading)
+    bots.loadRounds(model, cardId: "card-D", offset: 0)
+    let reqDisc = posted.last!
+    bots.disconnected()
+    model.receive("botResult", [
+      "requestId": reqDisc["requestId"], "cardId": "card-D", "offset": 0,
+      "more": true, "rounds": [rowA1],
+    ])
+    precondition(
+      bots.formRoundsCardId.isEmpty && bots.formRows.isEmpty
+        && !bots.formMore && !bots.formRoundsLoading)
+    let beforeEmpty = posted.count
+    bots.loadRounds(model, cardId: "", offset: 0)
+    precondition(posted.count == beforeEmpty && bots.formRoundsCardId.isEmpty)
+    print("PASS cross-card A-slow/B-fast, late errors, mismatched card/offset, clearRounds and disconnect round isolation")
+  }
+
+  static func checkDeliveryAttemptIdentity() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let attempt1: DeskObject = [
+      "id": "deliv-same", "roundNo": 1, "attempt": 1, "jobId": "job-att-1",
+      "state": "accepted", "status": "failed", "body": "投递正文", "reply": "失败回执",
+    ]
+    let attempt1Dup = attempt1
+    let attempt2: DeskObject = [
+      "id": "deliv-same", "roundNo": 1, "attempt": 2, "jobId": "job-att-2",
+      "state": "accepted", "status": "completed", "body": "投递正文", "reply": "重试成功",
+    ]
+    let attempt2OtherJob: DeskObject = [
+      "id": "deliv-same", "roundNo": 1, "attempt": 2, "jobId": "job-att-2b",
+      "state": "accepted", "status": "completed",
+    ]
+    let attemptRound2: DeskObject = [
+      "id": "deliv-same", "roundNo": 2, "attempt": 1, "jobId": "job-att-1",
+      "state": "accepted", "status": "completed",
+    ]
+    let key1 = BotSlice.roundRowKey(SineItem(attempt1))
+    let key1Dup = SineItem(attempt1Dup).roundRowKey
+    let key2 = BotSlice.roundRowKey(SineItem(attempt2))
+    let key2b = BotSlice.roundRowKey(SineItem(attempt2OtherJob))
+    let keyRound2 = BotSlice.roundRowKey(SineItem(attemptRound2))
+    precondition(key1 == key1Dup)
+    precondition(Set([key1, key2, key2b, keyRound2]).count == 4)
+    bots.loadRounds(model, cardId: "card-r", offset: 0)
+    let req0 = posted.last!
+    model.receive("botResult", [
+      "requestId": req0["requestId"], "cardId": "card-r", "offset": 0,
+      "more": true, "rounds": [attempt1],
+    ])
+    precondition(bots.formRows.count == 1 && bots.formMore)
+    bots.loadRounds(model, cardId: "card-r", offset: 1)
+    let req1 = posted.last!
+    model.receive("botResult", [
+      "requestId": req1["requestId"], "cardId": "card-r", "offset": 1,
+      "more": false, "rounds": [attempt1Dup, attempt2],
+    ])
+    precondition(bots.formRows.count == 2 && !bots.formMore && !bots.formRoundsLoading)
+    precondition(Set(bots.formRows.map(\.roundRowKey)) == Set([key1, key2]))
+    precondition(bots.formRows.map { $0.count("attempt") } == [1, 2])
+    precondition(bots.formRows.map { $0["jobId"] } == ["job-att-1", "job-att-2"])
+    print("PASS distinct expansion keys for multiple attempts of the same delivery with exact-duplicate pagination dedup")
+  }
+
+  static func checkCreatePanelUnrelatedReceipts() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    model.receive("botInbox", studioFixture())
+    bots.selectedBot = "b0"
+    bots.layout.collapsed = true
+    bots.creating = true
+    // Unrelated preferences write + chained info read must not close creation panel.
+    bots.send(model, "workbench.preferences", ["botId": ""])
+    let prefReq = posted.last!
+    model.receive("botResult", ["requestId": prefReq["requestId"]])
+    let infoReq = posted.last!
+    precondition(infoReq["method"] == "workbench.info")
+    model.receive("botResult", ["requestId": infoReq["requestId"], "info": ["root": "/tmp"]])
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    // Unrelated rename (success/failure) and status update must not close creation panel.
+    bots.send(model, "workbench.rename", ["botId": "b0", "name": "新名称"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"]])
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    bots.send(model, "workbench.rename", ["botId": "b0", "name": "失败名称"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"], "issue": "重命名失败"])
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    bots.send(model, "bots.setStatus", ["botId": "b0", "status": "paused"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"]])
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    // Form write receipts must not close creation panel.
+    for op in ["workbench.configureTrigger", "workbench.submitForm", "workbench.resolveForm", "workbench.retryForm"] {
+      bots.send(model, op, ["botId": "b0"])
+      let receipt = "rcpt-" + op
+      model.receive("botResult", ["requestId": posted.last!["requestId"], "id": receipt])
+      precondition(
+        bots.creating && bots.formReceipt == receipt
+          && bots.selectedBot == "b0" && bots.layout.collapsed)
+    }
+    // Unrelated bots.update and bots.create receipts must not close creation panel.
+    bots.send(model, "bots.update", ["botId": "b1", "name": "更新"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"], "id": "b1"])
+    precondition(bots.creating && bots.layout.collapsed)
+    bots.send(model, "bots.create", ["name": "旧创建"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"], "id": "b-legacy"])
+    precondition(bots.creating && bots.layout.collapsed)
+    // Stale, failed, empty-id workbench.create receipts and snapshots must not close creation panel.
+    bots.selectedBot = "b0"
+    model.receive("botResult", ["requestId": "stale-create", "id": "ghost-bot"])
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    bots.send(model, "workbench.create", ["name": "失败创建"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"], "issue": "创建失败"])
+    precondition(
+      bots.creating && bots.selectedBot == "b0"
+        && bots.layout.collapsed && bots.issue == "创建失败")
+    bots.send(model, "workbench.create", ["name": "空回执"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"], "id": ""])
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    model.receive("botInbox", studioFixture())
+    precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
+    // Matching non-empty workbench.create receipt closes creation panel and selects the new Bot.
+    bots.send(model, "workbench.create", ["name": "新建 Bot"])
+    model.receive("botResult", ["requestId": posted.last!["requestId"], "id": "b-created"])
+    precondition(!bots.creating && bots.selectedBot == "b-created" && !bots.layout.collapsed)
+    print("PASS unrelated write receipts, stale/failed/empty create replies and snapshots keep creation panel open")
+  }
+
+  @MainActor private final class WireLaneFixture: NSView, TaskWireLaneProviding {
+    let wireBotId: String
+    let cards: [String: NSRect]
+    var events: [(sourceJobId: String?, targetJobId: String?, targetBotId: String?)] = []
+
+    init(frame: NSRect, botId: String, cards: [String: NSRect]) {
+      self.wireBotId = botId
+      self.cards = cards
+      super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    var mountedWireCards: [String] { Array(cards.keys) }
+
+    func wireCardWindowRect(for jobId: String) -> NSRect? {
+      cards[jobId].map { convert($0, to: nil) }
+    }
+
+    func wireOffscreenSide(for jobId: String) -> TaskWireOffscreenSide? { nil }
+
+    func wireHitCard(atWindowPoint point: NSPoint) -> String? {
+      let local = convert(point, from: nil)
+      return cards.first { $0.value.contains(local) }?.key
+    }
+
+    func wireLaneWindowRect() -> NSRect? {
+      convert(bounds, to: nil)
+    }
+
+    func wireScrollHorizontallyIfNeeded(atWindowPoint point: NSPoint) -> Bool { false }
+
+    func wireDragDidChange(sourceJobId: String?, targetJobId: String?, targetBotId: String?) {
+      events.append((sourceJobId, targetJobId, targetBotId))
+    }
+  }
+
+  static func checkSameBotWireSelection() {
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    model.receive("botInbox", studioFixture())
+    let window = StudioWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 800, height: 300),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    host.window = window
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 300))
+    window.contentView = container
+    let laneA = WireLaneFixture(
+      frame: NSRect(x: 0, y: 150, width: 800, height: 100),
+      botId: "b0",
+      cards: [
+        "j0-0": NSRect(x: 20, y: 15, width: 140, height: 70),
+        "j0-1": NSRect(x: 200, y: 15, width: 140, height: 70),
+      ])
+    let laneB = WireLaneFixture(
+      frame: NSRect(x: 0, y: 20, width: 800, height: 100),
+      botId: "b1",
+      cards: ["j1-0": NSRect(x: 200, y: 15, width: 140, height: 70)])
+    let overlay = TaskWireOverlayView(frame: container.bounds)
+    container.addSubview(laneA)
+    container.addSubview(laneB)
+    container.addSubview(overlay)
+    let controller = TaskWireController()
+    let sourcePort = TaskWirePortView(kind: .output)
+    defer {
+      controller.detachOverlay(overlay)
+      controller.unregister(botId: "b0", lane: laneA)
+      controller.unregister(botId: "b1", lane: laneB)
+      window.contentView = nil
+    }
+    controller.configure(
+      model: model, bots: bots, routes: [], selectedJobId: "",
+      botOrderIds: ["b0", "b1"], windowActive: true, reduceMotion: true,
+      tint: .controlAccentColor, isFiltering: false)
+    controller.attachOverlay(overlay)
+    controller.register(lane: laneA)
+    controller.register(lane: laneB)
+    controller.refreshNow()
+
+    TaskLane.checkPortHits(model:model, bots:bots, bot:bots.bots[0], job:bots.jobs[0])
+    let cardA0 = laneA.wireCardWindowRect(for: "j0-0")!
+    let cardA1 = laneA.wireCardWindowRect(for: "j0-1")!
+    let cardB0 = laneB.wireCardWindowRect(for: "j1-0")!
+    let start = NSPoint(x: cardA0.maxX, y: cardA0.midY)
+    let emptyA = NSPoint(x: 500, y: 200)
+    let emptyB = NSPoint(x: 500, y: 70)
+
+    func drag(to target: NSPoint) {
+      laneA.events.removeAll()
+      laneB.events.removeAll()
+      bots.collaborationOpen = false
+      bots.formSource = ""
+      bots.formTarget = ""
+      bots.formBot = ""
+      let stamp = ProcessInfo.processInfo.systemUptime
+      let dragEvent = NSEvent.mouseEvent(
+        with: .leftMouseDragged, location: target, modifierFlags: [], timestamp: stamp,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+      let upEvent = NSEvent.mouseEvent(
+        with: .leftMouseUp, location: target, modifierFlags: [], timestamp: stamp,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
+      window.postEvent(dragEvent, atStart: false)
+      window.postEvent(upEvent, atStart: false)
+      controller.trackWireDrag(
+        sourceId: "j0-0", sourceBot: "b0", window: window,
+        sourceView: sourcePort, startWindowPoint: start)
+      precondition(!controller.isDraggingWire)
+    }
+
+    // Same Bot sibling card, same card, and empty lane must all be rejected.
+    for blocked in [
+      NSPoint(x: cardA1.midX, y: cardA1.midY),
+      NSPoint(x: cardA0.midX, y: cardA0.midY),
+      emptyA,
+    ] {
+      drag(to: blocked)
+      precondition(laneA.events.contains { $0.sourceJobId == "j0-0" })
+      precondition(!laneA.events.contains { $0.targetJobId != nil || $0.targetBotId == "b0" })
+      precondition(!laneB.events.contains { $0.targetJobId != nil || $0.targetBotId != nil })
+      precondition(
+        !bots.collaborationOpen && bots.formSource.isEmpty
+          && bots.formTarget.isEmpty && bots.formBot.isEmpty)
+    }
+    // Cross-Bot card target and empty lane remain selectable.
+    drag(to: NSPoint(x: cardB0.midX, y: cardB0.midY))
+    precondition(
+      laneB.events.contains {
+        $0.sourceJobId == "j0-0" && $0.targetJobId == "j1-0" && $0.targetBotId == "b1"
+      })
+    precondition(
+      bots.collaborationOpen && bots.formSource == "j0-0"
+        && bots.formTarget == "j1-0" && bots.formBot == "b1")
+    drag(to: emptyB)
+    precondition(
+      laneB.events.contains {
+        $0.sourceJobId == "j0-0" && $0.targetJobId == nil && $0.targetBotId == "b1"
+      })
+    precondition(
+      bots.collaborationOpen && bots.formSource == "j0-0"
+        && bots.formTarget.isEmpty && bots.formBot == "b1")
+    // Offline cross-Bot target is rejected.
+    model.online = false
+    drag(to: NSPoint(x: cardB0.midX, y: cardB0.midY))
+    precondition(!laneB.events.contains { $0.targetJobId != nil || $0.targetBotId != nil })
+    precondition(
+      !bots.collaborationOpen && bots.formSource.isEmpty
+        && bots.formTarget.isEmpty && bots.formBot.isEmpty)
+    precondition(posted.isEmpty)
+    print("PASS same-Bot card/self/lane wires rejected while cross-Bot online targets remain selectable")
   }
 
   static func checkStudioProgress() {
@@ -6101,9 +6655,15 @@ import SwiftUI
     checkStudioContinuation()
     checkStudioDrafts()
     try checkStudioDraftStore()
+    try checkStageOrdering()
     checkStudioLayout()
     checkStudioMoves()
     checkStudioTrackBrowser()
+    checkCardAndJobIdentity()
+    checkRoundRequestIsolation()
+    checkDeliveryAttemptIdentity()
+    checkCreatePanelUnrelatedReceipts()
+    checkSameBotWireSelection()
     checkStudio()
     checkHarness()
     checkSwitchAndReconnect(host)
