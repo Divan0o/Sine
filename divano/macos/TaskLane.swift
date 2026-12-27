@@ -14,6 +14,8 @@ struct TaskLane: NSViewRepresentable {
   let filtering: Bool
   let more: Bool
   let tint: Color
+  var trackHeight: CGFloat = WorkbenchLayout.defaultTrackHeight
+  var wires: TaskWireController? = nil
 
   func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -27,7 +29,8 @@ struct TaskLane: NSViewRepresentable {
     scroll.horizontalScrollElasticity = .automatic
     scroll.verticalScrollElasticity = .none
     scroll.scrollerStyle = .overlay
-    let doc = TaskLaneDocumentView(frame: NSRect(x: 0, y: 0, width: 1, height: TaskLaneDocumentView.height))
+    let initialHeight = WorkbenchLayout.clampTrackHeight(trackHeight)
+    let doc = TaskLaneDocumentView(frame: NSRect(x: 0, y: 0, width: 1, height: initialHeight))
     scroll.documentView = doc
     scroll.contentView.postsBoundsChangedNotifications = true
     scroll.contentView.postsFrameChangedNotifications = true
@@ -37,15 +40,18 @@ struct TaskLane: NSViewRepresentable {
   }
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
-    CGSize(width: proposal.width ?? 1, height: 60)
+    CGSize(width: proposal.width ?? 1, height: WorkbenchLayout.clampTrackHeight(trackHeight))
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     guard let doc = scroll.documentView as? TaskLaneDocumentView else { return }
+    context.coordinator.doc = doc
+    context.coordinator.wires = wires
     doc.update(
       model: model, bots: bots, bot: bot, groups: groups, selected: selected,
       clipWidth: clipWidth, canReorder: canReorder, filtering: filtering, more: more,
-      tint: NSColor(tint)
+      tint: NSColor(tint), trackHeight: WorkbenchLayout.clampTrackHeight(trackHeight),
+      wires: wires
     )
   }
 
@@ -55,8 +61,11 @@ struct TaskLane: NSViewRepresentable {
 
   @MainActor
   final class Coordinator {
+    fileprivate weak var doc: TaskLaneDocumentView?
+    fileprivate weak var wires: TaskWireController?
     private var densityChange: AnyCancellable?
     fileprivate func listen(_ zoom: ClipDensity, doc: TaskLaneDocumentView) {
+      self.doc = doc
       densityChange = zoom.$value.dropFirst().sink { [weak doc] value in
         doc?.resizeClips(ClipDensity.width(value))
       }
@@ -74,6 +83,11 @@ struct TaskLane: NSViewRepresentable {
       ]
     }
     func stop() {
+      if let doc {
+        wires?.unregister(botId: doc.wireBotId, lane: doc)
+      }
+      doc = nil
+      wires = nil
       let nc = NotificationCenter.default
       tokens.forEach { nc.removeObserver($0) }
       tokens.removeAll()
@@ -97,9 +111,13 @@ private enum StripTone {
   static let amber = dynamic(0x9A4E00, 0xFFB85C)
   static let red = dynamic(0xB42318, 0xFF7A70)
   static let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+  static let monoCompact = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
   static let statusFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+  static let statusCompactFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
   static let bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
   static let bodySelectedFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+  static let bodyCompactFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+  static let bodyCompactSelectedFont = NSFont.systemFont(ofSize: 11, weight: .medium)
   static let tailStyle: NSParagraphStyle = {
     let p = NSMutableParagraphStyle()
     p.lineBreakMode = .byTruncatingTail
@@ -232,8 +250,8 @@ private final class ClipOutlineView: NSView {
   override func draw(_ dirtyRect: NSRect) {
     guard lineWidth > 0 else { return }
     let shape = NSBezierPath(
-      roundedRect: bounds.insetBy(dx: lineWidth * 0.5, dy: 2 + lineWidth * 0.5),
-      xRadius: 7, yRadius: 7)
+      roundedRect: bounds.insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5),
+      xRadius: 6, yRadius: 6)
     color.setStroke()
     shape.lineWidth = lineWidth
     shape.stroke()
@@ -268,10 +286,10 @@ private final class TaskClipButton: NSButton, TaskClipItem {
   required init?(coder: NSCoder) { nil }
 
   func configure(
-    job: SineItem, pending: Bool, selected: Bool, tint: NSColor, canReorder: Bool
+    job: SineItem, pending: Bool, alert: String? = nil, selected: Bool, tint: NSColor, canReorder: Bool
   ) {
     interaction.canReorder = canReorder
-    let status = job["status"]
+    let status = alert ?? job["status"]
     let approval = pending && status == "needs_approval"
     let meta = Self.statusMeta(status: status, approval: approval, tint: tint)
     let links = job.items("connections").map {
@@ -349,30 +367,58 @@ private final class TaskClipButton: NSButton, TaskClipItem {
     shape.lineWidth = lineW
     shape.stroke()
 
-    var tx: CGFloat = 9
+    let h = bounds.height
+    let compactW = bounds.width <= 104
+    let padX: CGFloat = compactW ? 6 : 9
+    let iconSize: CGFloat = compactW ? 12 : 13
+    let iconGap: CGFloat = 3
+    let row1H: CGFloat = compactW ? 14 : 15
+    let row2H: CGFloat = compactW ? 15 : 16
+    let rowGap = max(2, min(6, (h - row1H - row2H) * 0.28))
+    let contentH = row1H + rowGap + row2H
+    let row1Y = floor(((h - contentH) * 0.5) * 2) * 0.5
+    let iconY = row1Y + (row1H - iconSize) * 0.5
+    let row2Y = row1Y + row1H + rowGap
+
+    var tx: CGFloat = padX
     if let statusIcon {
-      statusIcon.draw(in: NSRect(x: tx, y: 12.5, width: 13, height: 13))
-      tx += 16
+      statusIcon.draw(in: NSRect(x: tx, y: iconY, width: iconSize, height: iconSize))
+      tx += iconSize + iconGap
     }
-    let idAttrs: [NSAttributedString.Key: Any] = [.font: StripTone.mono, .foregroundColor: metaColor]
-    let idSize = (shortId as NSString).size(withAttributes: idAttrs)
-    let idX = max(tx + 4, bounds.width - 9 - idSize.width)
-    (shortId as NSString).draw(at: NSPoint(x: idX, y: 12), withAttributes: idAttrs)
-
-    let statusAttrs: [NSAttributedString.Key: Any] = [
-      .font: StripTone.statusFont, .foregroundColor: metaColor, .paragraphStyle: StripTone.tailStyle,
+    let idAttrs: [NSAttributedString.Key: Any] = [
+      .font: compactW ? StripTone.monoCompact : StripTone.mono,
+      .foregroundColor: metaColor,
     ]
-    (statusLabel as NSString).draw(
-      in: NSRect(x: tx, y: 12, width: max(0, idX - tx - 4), height: 15),
-      withAttributes: statusAttrs)
+    let idSize = (shortId as NSString).size(withAttributes: idAttrs)
+    let idGap: CGFloat = compactW ? 3 : 4
+    let idX = max(tx + idGap, bounds.width - padX - idSize.width)
+    (shortId as NSString).draw(at: NSPoint(x: idX, y: row1Y), withAttributes: idAttrs)
 
+    let statusWidth = max(0, idX - tx - idGap)
+    if statusWidth >= 8 {
+      let statusAttrs: [NSAttributedString.Key: Any] = [
+        .font: compactW ? StripTone.statusCompactFont : StripTone.statusFont,
+        .foregroundColor: metaColor,
+        .paragraphStyle: StripTone.tailStyle,
+      ]
+      (statusLabel as NSString).draw(
+        in: NSRect(x: tx, y: row1Y, width: statusWidth, height: row1H),
+        withAttributes: statusAttrs)
+    }
+
+    let bodyFont: NSFont
+    if compactW {
+      bodyFont = selected ? StripTone.bodyCompactSelectedFont : StripTone.bodyCompactFont
+    } else {
+      bodyFont = selected ? StripTone.bodySelectedFont : StripTone.bodyFont
+    }
     let bodyAttrs: [NSAttributedString.Key: Any] = [
-      .font: selected ? StripTone.bodySelectedFont : StripTone.bodyFont,
+      .font: bodyFont,
       .foregroundColor: NSColor.labelColor,
       .paragraphStyle: StripTone.tailStyle,
     ]
     (summary as NSString).draw(
-      in: NSRect(x: 9, y: 33, width: max(0, bounds.width - 18), height: 16),
+      in: NSRect(x: padX, y: row2Y, width: max(0, bounds.width - padX * 2), height: row2H),
       withAttributes: bodyAttrs)
   }
 
@@ -527,24 +573,37 @@ private final class MovePayload {
 }
 
 @MainActor
-private final class TaskLaneDocumentView: NSView, NSDraggingSource {
+private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLaneProviding {
   static let height: CGFloat = 60
   private static let gap: CGFloat = 8
   private static let padX: CGFloat = 8
   private static let endZone: CGFloat = 24
+  private static let portHitOutset: CGFloat = 8
+  private static let portFrameSize = NSSize(width: 14, height: 18)
   static let pasteboardType = NSPasteboard.PasteboardType("com.divano.sine.task-strip-drag")
 
   private var model: SineSession?
   private var bots: BotSlice?
   private var bot: SineItem?
+  private weak var wireController: TaskWireController?
   private var groups: [BotStudio.GroupedClip] = []
   private var order: [String] = []
   private var selected = ""
   private var clipWidth: CGFloat = 155
+  private var trackHeight: CGFloat = WorkbenchLayout.defaultTrackHeight
   private var canReorder = false
   private var filtering = false
   private var more = false
   private var tintColor: NSColor = .controlAccentColor
+
+  private var hoveredJobId: String?
+  private var dragSourceJobId: String?
+  private var dragTargetJobId: String?
+  private var isCardDragging = false
+  private var hoverTrackingArea: NSTrackingArea?
+
+  private var cardHeight: CGFloat { WorkbenchLayout.cardHeight(for: trackHeight) }
+  private var cardY: CGFloat { WorkbenchLayout.cardY(for: trackHeight) }
 
   private var xs: [CGFloat] = []
   private var widths: [CGFloat] = []
@@ -564,6 +623,12 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
   private var activeButtons: [String: TaskClipButton] = [:]
   private var activeTrials: [String: TrialClipGroupView] = [:]
   private let indicator = DropIndicatorView()
+  private let hoverInPort = TaskWirePortView(kind: .input)
+  private let hoverOutPort = TaskWirePortView(kind: .output)
+  private let selectedInPort = TaskWirePortView(kind: .input)
+  private let selectedOutPort = TaskWirePortView(kind: .output)
+
+  var wireBotId: String { bot?.id ?? "" }
 
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
@@ -573,23 +638,220 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     registerForDraggedTypes([Self.pasteboardType])
     indicator.isHidden = true
     addSubview(indicator)
+    for port in [hoverInPort, hoverOutPort, selectedInPort, selectedOutPort] {
+      port.isHidden = true
+      addSubview(port, positioned: .below, relativeTo: indicator)
+    }
   }
 
   required init?(coder: NSCoder) { nil }
 
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+    let area = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+    hoverTrackingArea = area
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil, !wireBotId.isEmpty {
+      wireController?.register(lane: self)
+    }
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let local = convert(event.locationInWindow, from: nil)
+    let hit = cardId(atLocalPoint: local, portMargin: Self.portHitOutset)
+    if hoveredJobId != hit {
+      hoveredJobId = hit
+      syncPorts()
+      wireController?.setHoveredJob(hit)
+    }
+    super.mouseMoved(with: event)
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    if hoveredJobId != nil && dragSourceJobId == nil {
+      hoveredJobId = nil
+      syncPorts()
+      wireController?.setHoveredJob(nil)
+    }
+    super.mouseExited(with: event)
+  }
+
+  private func cardId(atLocalPoint p: NSPoint, portMargin: CGFloat) -> String? {
+    for (id, btn) in activeButtons {
+      if btn.frame.insetBy(dx: -portMargin, dy: 0).contains(p) { return id }
+    }
+    for (id, trial) in activeTrials {
+      if trial.frame.insetBy(dx: -portMargin, dy: 0).contains(p) { return id }
+    }
+    return nil
+  }
+
+  private func syncPorts() {
+    guard let bot, !isCardDragging else {
+      for p in [hoverInPort, hoverOutPort, selectedInPort, selectedOutPort] { p.isHidden = true }
+      return
+    }
+    let selectedGid = selected.isEmpty ? nil : groupId(for: selected)
+    let primaryId: String? = selectedGid ?? dragTargetJobId
+    let secondaryId: String?
+    if let hovered = hoveredJobId, hovered != primaryId {
+      secondaryId = hovered
+    } else if let src = dragSourceJobId, src != primaryId {
+      secondaryId = src
+    } else {
+      secondaryId = nil
+    }
+
+    configurePortPair(
+      inPort: selectedInPort, outPort: selectedOutPort,
+      jobId: primaryId, botId: bot.id,
+      highlightIn: primaryId != nil && primaryId == dragTargetJobId
+    )
+    configurePortPair(
+      inPort: hoverInPort, outPort: hoverOutPort,
+      jobId: secondaryId, botId: bot.id,
+      highlightIn: secondaryId != nil && secondaryId == dragTargetJobId
+    )
+  }
+
+  private func configurePortPair(
+    inPort: TaskWirePortView,
+    outPort: TaskWirePortView,
+    jobId: String?,
+    botId: String,
+    highlightIn: Bool
+  ) {
+    guard let jobId, !jobId.isEmpty, let view = itemView(for: jobId), view.superview === self else {
+      inPort.isHidden = true
+      outPort.isHidden = true
+      return
+    }
+    let r = view.frame
+    let sz = Self.portFrameSize
+    let inFrame = NSRect(x: r.minX - sz.width * 0.5, y: r.midY - sz.height * 0.5, width: sz.width, height: sz.height)
+    let outFrame = NSRect(x: r.maxX - sz.width * 0.5, y: r.midY - sz.height * 0.5, width: sz.width, height: sz.height)
+    let connected = wireController?.isJobConnected(jobId) == true
+
+    inPort.jobId = jobId
+    inPort.botId = botId
+    inPort.tintColor = tintColor
+    inPort.wireController = wireController
+    inPort.isConnected = connected
+    inPort.isHighlighted = highlightIn
+    if inPort.frame != inFrame { inPort.frame = inFrame }
+    if inPort.isHidden { inPort.isHidden = false }
+
+    outPort.jobId = jobId
+    outPort.botId = botId
+    outPort.tintColor = tintColor
+    outPort.wireController = wireController
+    outPort.isConnected = connected
+    outPort.isDraggingSource = (dragSourceJobId == jobId)
+    let hideOut = (dragSourceJobId != nil && dragSourceJobId != jobId)
+    if outPort.frame != outFrame { outPort.frame = outFrame }
+    if outPort.isHidden != hideOut {
+      outPort.isHidden = hideOut
+      window?.invalidateCursorRects(for: outPort)
+    }
+  }
+
+  // MARK: - TaskWireLaneProviding
+
+  var mountedWireCards: [String] { Array(activeButtons.keys) + Array(activeTrials.keys) }
+
+  func wireCardWindowRect(for jobId: String) -> NSRect? {
+    guard let gid = groupId(for: jobId), let view = itemView(for: gid), view.superview === self else {
+      return nil
+    }
+    return view.convert(view.bounds, to: nil)
+  }
+
+  func wireOffscreenSide(for jobId: String) -> TaskWireOffscreenSide? {
+    guard let scroll = enclosingScrollView, let gid = groupId(for: jobId), let idx = idToIndex[gid] else {
+      return nil
+    }
+    let vis = scroll.contentView.bounds
+    let left = xs[idx], right = left + widths[idx]
+    if right < vis.minX { return .left }
+    if left > vis.maxX { return .right }
+    return nil
+  }
+
+  func wireHitCard(atWindowPoint point: NSPoint) -> String? {
+    guard window != nil else { return nil }
+    let local = convert(point, from: nil)
+    return cardId(atLocalPoint: local, portMargin: 0)
+  }
+
+  func wireLaneWindowRect() -> NSRect? {
+    guard let scroll = enclosingScrollView, window != nil else { return nil }
+    let clip = scroll.contentView
+    return clip.convert(clip.bounds, to: nil)
+  }
+
+  func wireScrollHorizontallyIfNeeded(atWindowPoint point: NSPoint) -> Bool {
+    guard let scroll = enclosingScrollView else { return false }
+    let clip = scroll.contentView
+    let clipRectWin = clip.convert(clip.bounds, to: nil)
+    guard point.y >= clipRectWin.minY - 8 && point.y <= clipRectWin.maxY + 8 else { return false }
+    let lx = clip.convert(point, from: nil).x
+    let edge: CGFloat = 28
+    var dx: CGFloat = 0
+    if lx >= clip.bounds.minX - 6 && lx < clip.bounds.minX + edge {
+      dx = -ceil(4 + 12 * min(1, max(0, (clip.bounds.minX + edge - lx) / edge)))
+    } else if lx <= clip.bounds.maxX + 6 && lx > clip.bounds.maxX - edge {
+      dx = ceil(4 + 12 * min(1, max(0, (lx - (clip.bounds.maxX - edge)) / edge)))
+    }
+    guard dx != 0 else { return false }
+    let maxX = max(0, frame.width - clip.bounds.width)
+    let nextX = min(maxX, max(0, clip.bounds.origin.x + dx))
+    guard abs(nextX - clip.bounds.origin.x) > 0.5 else { return false }
+    setScrollX(nextX)
+    captureAnchor()
+    layoutVisible()
+    return true
+  }
+
+  func wireDragDidChange(sourceJobId: String?, targetJobId: String?, targetBotId: String?) {
+    dragSourceJobId = sourceJobId
+    dragTargetJobId = targetJobId
+    syncPorts()
+  }
+
   func update(
     model: SineSession, bots: BotSlice, bot: SineItem, groups: [BotStudio.GroupedClip],
     selected: String, clipWidth: CGFloat, canReorder: Bool, filtering: Bool, more: Bool,
-    tint: NSColor
+    tint: NSColor, trackHeight: CGFloat = WorkbenchLayout.defaultTrackHeight,
+    wires: TaskWireController? = nil
   ) {
-    let botChanged = self.bot?.id != bot.id
+    let clampedHeight = WorkbenchLayout.clampTrackHeight(trackHeight)
+    let oldBotId = self.bot?.id ?? ""
+    let botChanged = oldBotId != bot.id
+    let controllerChanged = self.wireController !== wires
+    let heightChanged = abs(self.trackHeight - clampedHeight) > 0.25
     // A long-range selection can arrive several pages before its clip.
     let selectedChanged = self.selected != selected || (!selected.isEmpty && groupId(for:selected) == nil)
-    if !botChanged && anchorId == nil && !self.groups.isEmpty { captureAnchor() }
+    if !botChanged && (anchorId == nil || heightChanged) && !self.groups.isEmpty { captureAnchor() }
+    if botChanged || controllerChanged {
+      if !oldBotId.isEmpty {
+        self.wireController?.unregister(botId: oldBotId, lane: self)
+      }
+    }
     if botChanged {
       anchorId = nil
       anchorOffset = 0
       requestedMoreKey = nil
+      hoveredJobId = nil
       trialWidths.removeAll()
       activeTrials.values.forEach { $0.removeFromSuperview() }
       activeTrials.removeAll()
@@ -597,10 +859,12 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     self.model = model
     self.bots = bots
     self.bot = bot
+    self.wireController = wires
     self.groups = groups
     self.order = groups.map(\.id)
     self.selected = selected
     self.clipWidth = clipWidth
+    self.trackHeight = clampedHeight
     self.canReorder = canReorder
     self.filtering = filtering
     self.more = more
@@ -612,6 +876,9 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     restoreAnchor(reset: botChanged)
     if (selectedChanged || botChanged) && !selected.isEmpty { scrollIntoView(selected) }
     layoutVisible()
+    if let wires, !bot.id.isEmpty {
+      wires.register(lane: self)
+    }
     if let fid = pendingFocusId, let view = itemView(for: fid) {
       pendingFocusId = nil
       window?.makeFirstResponder(view)
@@ -645,8 +912,8 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     totalWidth = max(x + trailing, Self.padX * 2)
     let clipW = enclosingScrollView?.contentView.bounds.width ?? 0
     let targetW = max(totalWidth, clipW)
-    if abs(frame.width - targetW) > 0.5 || abs(frame.height - Self.height) > 0.5 {
-      setFrameSize(NSSize(width: targetW, height: Self.height))
+    if abs(frame.width - targetW) > 0.5 || abs(frame.height - trackHeight) > 0.5 {
+      setFrameSize(NSSize(width: targetW, height: trackHeight))
     }
   }
 
@@ -724,16 +991,18 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     guard !isAdjustingScroll else { return }
     captureAnchor()
     layoutVisible()
+    wireController?.scheduleRefresh()
   }
 
   func viewportDidResize() {
     let clipW = enclosingScrollView?.contentView.bounds.width ?? 0
     let targetW = max(totalWidth, clipW)
-    if abs(frame.width - targetW) > 0.5 {
-      setFrameSize(NSSize(width: targetW, height: Self.height))
+    if abs(frame.width - targetW) > 0.5 || abs(frame.height - trackHeight) > 0.5 {
+      setFrameSize(NSSize(width: targetW, height: trackHeight))
     }
     restoreAnchor(reset: false)
     layoutVisible()
+    wireController?.scheduleRefresh()
   }
 
   private func layoutVisible() {
@@ -760,17 +1029,21 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
       activeTrials.removeValue(forKey: id)
     }
 
+    let cy = cardY
+    let ch = cardHeight
     var trialResized = false
     for i in start..<end {
       let g = groups[i]
-      let f = NSRect(x: xs[i], y: 0, width: widths[i], height: Self.height)
+      let f = NSRect(x: xs[i], y: cy, width: widths[i], height: ch)
       if g.children.isEmpty {
         let btn = activeButtons[g.id] ?? dequeueButton()
         if btn.superview !== self { addSubview(btn, positioned: .below, relativeTo: indicator) }
-        btn.frame = f
+        let sizeChanged = abs(btn.frame.width - f.width) > 0.25 || abs(btn.frame.height - f.height) > 0.25
+        if btn.frame != f { btn.frame = f }
         btn.configure(
-          job: g.job, pending: bots.needsAttention(g.id), selected: selected == g.id,
+          job: g.job, pending: bots.needsAttention(g.id), alert: bots.cardAlerts[g.id], selected: selected == g.id,
           tint: tintColor, canReorder: canReorder)
+        if sizeChanged { btn.needsDisplay = true }
         activeButtons[g.id] = btn
       } else {
         let root = TrialClips(model: model, bots: bots, bot: bot, root: g.job, children: g.children)
@@ -791,7 +1064,8 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
           trialWidths[g.id] = measured
           trialResized = true
         }
-        groupView.frame = NSRect(x: xs[i], y: 0, width: measured, height: Self.height)
+        let tf = NSRect(x: xs[i], y: cy, width: measured, height: ch)
+        if groupView.frame != tf { groupView.frame = tf }
       }
     }
 
@@ -804,7 +1078,13 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
       return
     }
 
-    if !filtering && more && !groups.isEmpty && vis.width > 0
+      if let hovered = hoveredJobId, idToIndex[hovered] == nil {
+        hoveredJobId = nil
+      }
+      syncPorts()
+      wireController?.scheduleRefresh()
+
+      if !filtering && more && !groups.isEmpty && vis.width > 0
       && vis.maxX >= totalWidth - max(clipWidth * 3, 420)
     {
       let key = "\(bot.id)|\(groups.count)|\(groups.last?.id ?? "")"
@@ -924,6 +1204,8 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
 
   private func startDrag(from source: any TaskClipItem, event: NSEvent) {
     guard canReorder, let bot, !source.jobId.isEmpty, idToIndex[source.jobId] != nil else { return }
+    isCardDragging = true
+    syncPorts()
     let pb = NSPasteboardItem()
     pb.setString(Self.encodeDrag(botId: bot.id, jobId: source.jobId), forType: Self.pasteboardType)
     let item = NSDraggingItem(pasteboardWriter: pb)
@@ -935,6 +1217,17 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
     _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
   ) -> NSDragOperation {
     context == .withinApplication ? .move : []
+  }
+
+  nonisolated func draggingSession(
+    _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
+  ) {
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.isCardDragging = false
+      self.syncPorts()
+      self.wireController?.scheduleRefresh()
+    }
   }
 
   private func resolveDrop(_ sender: NSDraggingInfo) -> (sourceId: String, beforeId: String?, x: CGFloat)? {
@@ -984,7 +1277,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource {
       indicator.isHidden = true
       return []
     }
-    indicator.frame = NSRect(x: drop.x - 1.5, y: 4, width: 3, height: Self.height - 8)
+    indicator.frame = NSRect(x: drop.x - 1.5, y: cardY, width: 3, height: cardHeight)
     indicator.isHidden = false
     return .move
   }

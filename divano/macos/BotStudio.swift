@@ -74,6 +74,9 @@ struct BotStudio: View {
       .font(.system(size: 13))
       .background(StudioInk.desk)
       .tint(StudioInk.accent)
+      .sheet(isPresented: $bots.collaborationOpen) {
+        TaskCollaboration(model:model,bots:bots)
+      }
       .sheet(isPresented: $bots.creating) {
         BotCreation(model: model, bots: bots)
       }
@@ -116,6 +119,8 @@ private struct StudioWorkspace: View {
   @SineState private var gearOpen = false
   @SineState private var anchorBotId: String?
   @SineState private var magnifyBase: Int?
+  @StateObject private var reorder = TrackReorderController()
+  @StateObject private var wires = TaskWireController()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var query: String { search.trimmed }
@@ -171,13 +176,13 @@ private struct StudioWorkspace: View {
         let scale = value.magnification
         let target: Int
         if scale >= 1.4 {
-          target = min(2, base + 2)
+          target = min(ClipDensity.maxValue, base + 2)
         } else if scale >= 1.16 {
-          target = min(2, base + 1)
+          target = min(ClipDensity.maxValue, base + 1)
         } else if scale <= 0.65 {
-          target = max(0, base - 2)
+          target = max(ClipDensity.minValue, base - 2)
         } else if scale <= 0.86 {
-          target = max(0, base - 1)
+          target = max(ClipDensity.minValue, base - 1)
         } else {
           target = base
         }
@@ -203,6 +208,28 @@ private struct StudioWorkspace: View {
       let convWidth = layout.width(box.size.width)
       let botOrderIds = allTracks.map(\.id)
       let activeVisible = visible && bots.settingsPage == nil
+      let _ = reorder.configure(
+        canReorder: canReorderBots,
+        orderIds: botOrderIds,
+        tint: NSColor(StudioInk.accent),
+        onCommit: { ids in
+          bots.reorderTracks(model, ids)
+        },
+        onDraggingChange: { id in
+          dragging = id
+        }
+      )
+      let _ = wires.configure(
+        model: model,
+        bots: bots,
+        routes: bots.routes,
+        selectedJobId: bots.target,
+        botOrderIds: botOrderIds,
+        windowActive: activeVisible,
+        reduceMotion: reduceMotion,
+        tint: NSColor(StudioInk.accent),
+        isFiltering: isFiltering
+      )
 
       VStack(spacing: 0) {
         header
@@ -242,7 +269,10 @@ private struct StudioWorkspace: View {
                     canReorderTasks: canReorderTasks,
                     isFiltering: isFiltering,
                     botOrderIds: botOrderIds,
-                    draggingBot: $dragging
+                    draggingBot: $dragging,
+                    trackHeight: layout.trackHeight(for: bot.id),
+                    reorder: reorder,
+                    wires: wires
                   )
                   .equatable()
                   .id(bot.id)
@@ -291,6 +321,9 @@ private struct StudioWorkspace: View {
                 }
               }
             }
+          }
+          .overlay {
+            TaskWireOverlayHost(controller: wires)
           }
           if !layout.collapsed && convWidth > 0 {
             Divider()
@@ -363,6 +396,11 @@ private struct StudioWorkspace: View {
       .frame(height: 28)
       .background(Ink.chip, in: RoundedRectangle(cornerRadius: 7))
 
+      Button {
+        bots.connect(model,sourceId:bots.target,targetId:"",targetBot:"")
+      } label: { Label("协作",systemImage:"point.3.connected.trianglepath.dotted") }
+      .buttonStyle(QuietButton(pad:6)).help("任务连线、递交表单与轮次")
+      .accessibilityIdentifier("collaboration")
       DensityButtons(layout: layout, zoom: layout.zoom)
 
       if layout.collapsed {
@@ -585,14 +623,14 @@ private struct DensityButtons: View {
   var body: some View {
       HStack(spacing: 0) {
         Button {
-          layout.density = max(0, layout.density - 1)
+          layout.density = max(ClipDensity.minValue, layout.density - 1)
         } label: {
           Image(systemName: "minus")
             .font(.system(size: 11, weight: .semibold))
             .frame(width: 24, height: 26)
         }
         .buttonStyle(.plain)
-        .disabled(zoom.value <= 0)
+        .disabled(zoom.value <= ClipDensity.minValue)
         .help("缩小任务块")
         .accessibilityLabel("缩小任务块")
         .accessibilityIdentifier("zoom-out")
@@ -600,14 +638,14 @@ private struct DensityButtons: View {
         Divider().frame(height: 14)
 
         Button {
-          layout.density = min(2, layout.density + 1)
+          layout.density = min(ClipDensity.maxValue, layout.density + 1)
         } label: {
           Image(systemName: "plus")
             .font(.system(size: 11, weight: .semibold))
             .frame(width: 24, height: 26)
         }
         .buttonStyle(.plain)
-        .disabled(zoom.value >= 2)
+        .disabled(zoom.value >= ClipDensity.maxValue)
         .help("放大任务块")
         .accessibilityLabel("放大任务块")
         .accessibilityIdentifier("zoom-in")

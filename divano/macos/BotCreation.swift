@@ -105,6 +105,7 @@ struct BotCreation: View {
   @ObservedObject var bots: BotSlice
   @Environment(\.dismiss) private var dismiss
 
+  @SineState private var role = "standard"
   @SineState private var name = ""
   @SineState private var provider = ""
   @SineState private var selectedModel = ""
@@ -116,6 +117,7 @@ struct BotCreation: View {
 
 
   private struct CreatePayload: Equatable {
+    let role: String
     let name: String
     let provider: String
     let model: String
@@ -195,6 +197,7 @@ struct BotCreation: View {
   private func submit() {
     guard canCreate else { return }
     let payload = CreatePayload(
+      role: role,
       name: trimmedName,
       provider: provider,
       model: selectedModel,
@@ -207,6 +210,7 @@ struct BotCreation: View {
     }
     bots.send(model, "workbench.create", [
       "key": requestKey,
+      "role": payload.role,
       "name": payload.name,
       "provider": payload.provider,
       "model": payload.model,
@@ -259,8 +263,24 @@ struct BotCreation: View {
     VStack(alignment: .leading, spacing: 18) {
       header
       previewTrack
+      if !bots.bots.isEmpty {
+        Menu("以现有 Bot 为模板 · 只复制波形与颜色") {
+          ForEach(bots.bots,id: \.id) { item in
+            Button(item["name"]) {
+              waveform = item.synth["waveform"]
+              color = item.synth["color"]
+            }
+          }
+        }.help("不复制模型、权限、连线或待审批内容")
+      }
       nameSection
       routeSection
+      Picker("角色", selection: $role) {
+        Text("普通 Bot").tag("standard")
+        Text("Worker").tag("worker")
+      }.pickerStyle(.segmented)
+      Text(role == "worker" ? "只接收其他 Bot 的委派与授权表单。角色和模型创建后锁定。" : "可直接对话、委派任务。角色和模型创建后锁定。")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       BotAppearanceChoice(waveform: $waveform, color: $color)
         .disabled(isWorking)
       statusNotice

@@ -3,8 +3,18 @@ import SwiftUI
 
 // Density changes resize the visible strips, not the entire workspace.
 @MainActor final class ClipDensity: ObservableObject {
-  @Published fileprivate(set) var value: Int = 1
-  static func width(_ value: Int) -> CGFloat { value == 0 ? 130 : value == 2 ? 195 : 155 }
+  static let minValue = -1
+  static let maxValue = 2
+  static let defaultValue = 1
+  @Published fileprivate(set) var value: Int = ClipDensity.defaultValue
+  static func width(_ value: Int) -> CGFloat {
+    switch value {
+    case ...(-1): return 96
+    case 0: return 130
+    case 1: return 155
+    default: return 195
+    }
+  }
 }
 
 @MainActor
@@ -17,10 +27,18 @@ final class WorkbenchLayout: ObservableObject {
   static let overlayThreshold: CGFloat = 696
   static let defaultFraction: CGFloat = 0.222
 
+  nonisolated static let defaultTrackHeight: CGFloat = 60
+  static let minTrackHeight: CGFloat = 60
+  static let maxTrackHeight: CGFloat = 180
+  static let minCardHeight: CGFloat = 44
+  static let maxCardHeight: CGFloat = 66
+  static let minTrackVerticalPadding: CGFloat = 8
+
   private enum Keys {
     static let collapsed = "workbench.sidebar.collapsed"
     static let density = "workbench.sidebar.density"
     static let width = "workbench.sidebar.width"
+    static let trackHeightPrefix = "workbench.track.height."
   }
 
   private let defaults: UserDefaults
@@ -46,7 +64,89 @@ final class WorkbenchLayout: ObservableObject {
   }
 
   @Published private(set) var storedWidth: CGFloat?
+  @Published private(set) var trackHeights: [String: CGFloat] = [:]
+  private var missingTrackHeights = Set<String>()
   var clipWidth: CGFloat { ClipDensity.width(density) }
+
+  static func clampTrackHeight(_ value: CGFloat) -> CGFloat {
+    guard value.isFinite else { return defaultTrackHeight }
+    return min(maxTrackHeight, max(minTrackHeight, value))
+  }
+
+  static func cardHeight(for trackHeight: CGFloat) -> CGFloat {
+    let safe = clampTrackHeight(trackHeight)
+    return min(maxCardHeight, max(minCardHeight, safe - minTrackVerticalPadding * 2))
+  }
+
+  static func cardY(for trackHeight: CGFloat) -> CGFloat {
+    let safe = clampTrackHeight(trackHeight)
+    let cardH = cardHeight(for: safe)
+    return floor(((safe - cardH) * 0.5) * 2) * 0.5
+  }
+
+  private static func trackHeightKey(for botId: String) -> String {
+    Keys.trackHeightPrefix + botId
+  }
+
+  func trackHeight(for botId: String) -> CGFloat {
+    guard !botId.isEmpty else { return Self.defaultTrackHeight }
+    if let live = trackHeights[botId] {
+      return Self.clampTrackHeight(live)
+    }
+    if missingTrackHeights.contains(botId) {
+      return Self.defaultTrackHeight
+    }
+    if let number = defaults.object(forKey: Self.trackHeightKey(for: botId)) as? NSNumber {
+      let saved = CGFloat(number.doubleValue)
+      if saved.isFinite {
+        return Self.clampTrackHeight(saved)
+      }
+    }
+    missingTrackHeights.insert(botId)
+    return Self.defaultTrackHeight
+  }
+
+  func hasLiveTrackHeight(for botId: String) -> Bool {
+    trackHeights[botId] != nil
+  }
+
+  func setTrackHeight(_ height: CGFloat, for botId: String) {
+    guard !botId.isEmpty, height.isFinite else { return }
+    let clamped = Self.clampTrackHeight(height)
+    missingTrackHeights.remove(botId)
+    if trackHeights[botId] != clamped {
+      trackHeights[botId] = clamped
+    }
+  }
+
+  func commitTrackHeight(for botId: String) {
+    guard !botId.isEmpty, let value = trackHeights[botId] else { return }
+    let clamped = Self.clampTrackHeight(value)
+    defaults.set(Double(clamped), forKey: Self.trackHeightKey(for: botId))
+    missingTrackHeights.remove(botId)
+  }
+
+  func revertTrackHeight(for botId: String, to previous: CGFloat?) {
+    guard !botId.isEmpty else { return }
+    if let previous, previous.isFinite {
+      let clamped = Self.clampTrackHeight(previous)
+      missingTrackHeights.remove(botId)
+      if trackHeights[botId] != clamped {
+        trackHeights[botId] = clamped
+      }
+    } else {
+      trackHeights.removeValue(forKey: botId)
+    }
+  }
+
+  func resetTrackHeight(for botId: String) {
+    guard !botId.isEmpty else { return }
+    defaults.removeObject(forKey: Self.trackHeightKey(for: botId))
+    missingTrackHeights.insert(botId)
+    if trackHeights.removeValue(forKey: botId) == nil {
+      objectWillChange.send()
+    }
+  }
 
   init(defaults: UserDefaults? = nil) {
     #if SINE_CHECKS
@@ -133,7 +233,7 @@ final class WorkbenchLayout: ObservableObject {
   }
 
   private static func clampDensity(_ value: Int) -> Int {
-    min(2, max(0, value))
+    min(ClipDensity.maxValue, max(ClipDensity.minValue, value))
   }
 
   private static func clamp(_ value: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {

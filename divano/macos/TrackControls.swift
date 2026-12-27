@@ -86,7 +86,14 @@ extension BotSlice {
     guard !id.isEmpty else { return }
     if target == id && history.last?.id == id { layout.collapsed = false; return }
     let job = cachedJob(id)
-    if let job { choose(job["botId"]) }
+    if let job {
+      choose(job["botId"])
+      if job["status"] == "waiting" || !job["roundNo"].isEmpty && job["roundNo"] != "0" {
+        target = id
+        connect(model,sourceId:"",targetId:id,targetBot:job["botId"])
+        return
+      }
+    }
     clearReader()
     layout.collapsed = false
     target = id
@@ -116,6 +123,16 @@ extension BotSlice {
   func paint(_ model: SineSession, _ bot: SineItem, _ field: String, _ value: Any) {
     guard ["waveform", "color", "track_order"].contains(field) else { return }
     send(model, "bots.updateUiSynth", ["botId": bot.id, field: value])
+  }
+  func reorderTracks(_ model: SineSession, _ ids: [String]) {
+    let current = tracks(solo: "").map(\.id)
+    guard !ids.isEmpty,
+      !ids.contains(""),
+      ids.count == current.count,
+      Set(ids) == Set(current),
+      ids != current
+    else { return }
+    send(model, "workbench.reorder", ["ids": ids, "expected_order": current])
   }
 }
 

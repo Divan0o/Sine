@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TaskConversation: View {
   @ObservedObject var model: SineSession
@@ -19,7 +20,7 @@ struct TaskConversation: View {
   @SineState private var rename = false
   @SineState private var name = ""
   @SineState private var readingTurn: SineItem?
-  @SineState private var bodyOnlyByDraft: [String: Bool] = [:]
+  @SineState private var bodyOnlyMirror: [String: Bool] = [:]
   @SineState private var pendingAnchor = ""
   @SineState private var pendingCount = 0
 
@@ -28,6 +29,7 @@ struct TaskConversation: View {
   private var readOnly: Bool {
     bot["status"] == "archived" || !BotChoice.providers.contains(bot["provider"])
   }
+  private var isWorker: Bool { bot["role"] == "worker" }
   private var isExplicitNew: Bool { bots.target.isEmpty }
 
   private var rawTargetJob: SineItem? {
@@ -54,8 +56,13 @@ struct TaskConversation: View {
     return !raw["botId"].isEmpty && raw["botId"] != bot.id
   }
 
+  private var isWaitingReceiver: Bool {
+    guard !isExplicitNew, let job else { return false }
+    return job["status"] == "waiting"
+  }
+
   private var canContinue: Bool {
-    guard let job else { return false }
+    guard !isWorker, let job else { return false }
     return job["status"] == "completed" && job["trialId"].isEmpty
   }
 
@@ -70,13 +77,19 @@ struct TaskConversation: View {
   private var bodyOnlyBinding: Binding<Bool> {
     let key = draftKey
     return Binding(
-      get: { bodyOnlyByDraft[key] ?? false },
-      set: { bodyOnlyByDraft[key] = $0 }
+      get: { bots.composer.isBodyOnly(key) },
+      set: { enabled in
+        if bots.composer.setBodyOnly(enabled, for: key) {
+          bodyOnlyMirror[key] = enabled
+        } else {
+          bodyOnlyMirror[key] = bots.composer.isBodyOnly(key)
+        }
+      }
     )
   }
 
   private var bodyOnlyValue: Bool {
-    bodyOnlyByDraft[draftKey] ?? false
+    bodyOnlyMirror[draftKey] ?? bots.composer.isBodyOnly(draftKey)
   }
 
   private var matchedModel: SineItem? {
@@ -115,33 +128,56 @@ struct TaskConversation: View {
       Divider()
       contentArea
       if readOnly {
-        Text(bot["status"] == "archived" ? "已归档 · 仅查看" : "来源已停用 · 仅查看")
-          .font(.callout).foregroundStyle(Ink.sub).padding(12)
+        readOnlyFooter(
+          icon: bot["status"] == "archived" ? "archivebox" : "exclamationmark.triangle",
+          title: bot["status"] == "archived" ? "已归档 · 仅查看" : "来源已停用 · 仅查看",
+          detail: nil
+        )
+      } else if isWorker {
+        if let job, job["status"] == "completed", job["reply"].contains("diff --git ") {
+          WorkerPatchButton(model: model, bots: bots, jobId: job.id).id(job.id)
+        } else if let job, job["status"] == "completed" {
+          Text("仅建议 · 未检测到可核对的 Git 补丁").font(.caption).foregroundStyle(Ink.sub)
+        }
+        readOnlyFooter(
+          icon: "person.badge.shield.checkmark",
+          title: "Worker · 接收委派与已授权表单",
+          detail: "Worker Bot 不支持直派新任务或续聊。"
+        )
+      } else if isWaitingReceiver {
+        readOnlyFooter(
+          icon: "tray.and.arrow.down",
+          title: "等待接收中 · 仅查看",
+          detail: "当前空接收卡处于等待状态，暂不支持直派或续聊。"
+        )
       } else {
         TaskComposer(
-        model: model,
-        bots: bots,
-        composer: bots.composer,
-        bot: bot,
-        draftKey: draftKey,
-        previous: previous,
-        isExplicitNew: isExplicitNew,
-        targetLoaded: job != nil,
-        targetMismatch: targetMismatch,
-        targetJob: job,
-        hasUpstreamLinks: !upstreamEdges.isEmpty,
-        validUpstreamCount: validUpstreamCount,
-        supportedProvider: BotChoice.providers.contains(bot["provider"]),
-        online: model.online,
-        busy: bots.draftBusy(draftKey),
-        matchedModel: matchedModel,
-        effortLevels: effortLevels,
-        bodyOnly: bodyOnlyBinding
+          model: model,
+          bots: bots,
+          composer: bots.composer,
+          bot: bot,
+          draftKey: draftKey,
+          previous: previous,
+          isExplicitNew: isExplicitNew,
+          targetLoaded: job != nil,
+          targetMismatch: targetMismatch,
+          targetJob: job,
+          hasUpstreamLinks: !upstreamEdges.isEmpty,
+          validUpstreamCount: validUpstreamCount,
+          supportedProvider: BotChoice.providers.contains(bot["provider"]),
+          online: model.online,
+          busy: bots.draftBusy(draftKey),
+          matchedModel: matchedModel,
+          effortLevels: effortLevels,
+          bodyOnly: bodyOnlyBinding
         )
       }
     }
     .frame(minWidth: 216, maxWidth: .infinity, maxHeight: .infinity)
     .background(Ink.page)
+    .onChange(of: draftKey, initial: true) { _, key in
+      bodyOnlyMirror[key] = bots.composer.isBodyOnly(key)
+    }
     .onChange(of: bot.id) { _, _ in
       rename = false
       name = ""
@@ -157,6 +193,36 @@ struct TaskConversation: View {
     .sheet(isPresented: $bots.comparing, onDismiss: { bots.clearTrials() }) {
       HarnessSheet(model: model, bots: bots, botId: bot.id)
     }
+  }
+
+  private func readOnlyFooter(icon: String, title: String, detail: String?) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 6) {
+        Image(systemName: icon)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(Ink.sub)
+        Text(verbatim: title)
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(Ink.sub)
+          .lineLimit(1)
+      }
+      if let detail, !detail.isEmpty {
+        Text(verbatim: detail)
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 9)
+    .background(Ink.chip.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .stroke(Ink.hairline, lineWidth: 1)
+    )
+    .padding(.horizontal, 8)
+    .padding(.vertical, 8)
   }
 
   private var header: some View {
@@ -187,20 +253,27 @@ struct TaskConversation: View {
           } label: {
             Label("重命名…", systemImage: "pencil")
           }
-          Button {
-            bots.newTask(bot.id)
-          } label: {
-            Label("新任务", systemImage: "square.and.pencil")
-          }
-          let saved = bots.composer.savedDrafts(for:bot.id)
-          if !saved.isEmpty {
-            Menu("未发送的草稿") {
-              ForEach(saved,id:\.self) { id in
-                Button(String((bots.drafts[id] ?? "").prefix(28))) {
-                  bots.composer.selectDraft(id,for:bot.id)
-                  bots.clearReader()
-                  bots.target = ""
-                  bots.objectWillChange.send()
+          if !isWorker {
+            Button {
+              bots.newTask(bot.id)
+            } label: {
+              Label("新任务", systemImage: "square.and.pencil")
+            }
+            let saved = bots.composer.savedDrafts(for: bot.id)
+            if !saved.isEmpty {
+              Menu("未发送的草稿") {
+                ForEach(saved, id: \.self) { id in
+                  let snippet = String((bots.drafts[id] ?? "").prefix(28))
+                  let attachCount = bots.composer.attachmentList(id).count
+                  let label = !snippet.isEmpty
+                    ? (attachCount > 0 ? "\(snippet) (\(attachCount)附件)" : snippet)
+                    : "附件草稿 (\(attachCount))"
+                  Button(label) {
+                    bots.composer.selectDraft(id, for: bot.id)
+                    bots.clearReader()
+                    bots.target = ""
+                    bots.objectWillChange.send()
+                  }
                 }
               }
             }
@@ -277,7 +350,7 @@ struct TaskConversation: View {
             .lineLimit(1)
         }
         Spacer(minLength: 4)
-        if !isExplicitNew && !readOnly {
+        if !isExplicitNew && !readOnly && !isWorker {
           Button("新任务") { bots.newTask(bot.id) }
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
@@ -322,9 +395,9 @@ struct TaskConversation: View {
       VStack(spacing: 10) {
         ScopeView(waveform: bot.synth["waveform"], tint: bot.trackColor, animate: false)
           .frame(width: 64, height: 32)
-        Text("开始一项任务")
+        Text(isWorker ? "等待委派任务" : "开始一项任务")
           .font(.system(size: 15, weight: .semibold))
-        Text("在下方输入目标。外发前，你可以核对全文。")
+        Text(isWorker ? "此执行助手仅接收委派，不支持直接派发。" : "在下方输入目标。外发前，你可以核对全文。")
           .font(.system(size: 12))
           .foregroundStyle(Ink.sub)
           .multilineTextAlignment(.center)
@@ -339,8 +412,10 @@ struct TaskConversation: View {
           .font(.system(size: 12))
           .foregroundStyle(Ink.sub)
           .multilineTextAlignment(.center)
-        Button("开始新任务") { bots.newTask(bot.id) }
-          .buttonStyle(QuietButton())
+        if !isWorker {
+          Button("开始新任务") { bots.newTask(bot.id) }
+            .buttonStyle(QuietButton())
+        }
       }
       .padding(14)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -469,11 +544,11 @@ struct TaskConversation: View {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 8) {
           reloadTargetButton
-          newTaskButton
+          if !isWorker { newTaskButton }
         }
         VStack(alignment: .leading, spacing: 6) {
           reloadTargetButton
-          newTaskButton
+          if !isWorker { newTaskButton }
         }
       }
     }
@@ -671,6 +746,10 @@ private struct TaskComposer: View {
   let effortLevels: [SineItem]
   @Binding var bodyOnly: Bool
 
+  @SineState private var isDropTargeted = false
+  @SineState private var isTextDropHovered = false
+  @SineState private var linkingFromMenu = false
+
   private var textBinding: Binding<String> {
     let key = draftKey
     return Binding(
@@ -680,11 +759,18 @@ private struct TaskComposer: View {
   }
 
   private var currentText: String { composer.texts[draftKey] ?? "" }
-  private func submit() {
-    guard !sendDisabled else { return }
-    bots.sendTurn(model,bot:bot,previous:previous,text:currentText,draftKey:draftKey,
-      thinking:effectiveEffort,bodyOnly:bodyOnly)
+  private var committedAttachments: [DraftAttachment] { composer.attachmentList(draftKey) }
+  private var pendingItems: [PendingDraftAttachment] { composer.pendingList(draftKey) }
+  private var hasAnyAttachments: Bool { !committedAttachments.isEmpty || !pendingItems.isEmpty }
+  private var hasActiveAttachments: Bool {
+    !committedAttachments.isEmpty || composer.hasActivePendingAttachments(draftKey)
   }
+  private var isStagingAttachments: Bool { composer.hasActivePendingAttachments(draftKey) }
+  private var attachmentIssue: String { composer.attachmentIssues[draftKey] ?? "" }
+  private var attachmentCount: Int {
+    committedAttachments.count + composer.activePendingCount(draftKey)
+  }
+
   private var storedEffort: String { composer.efforts[draftKey] ?? "" }
   private var effectiveEffort: String {
     effortLevels.contains(where: { $0.id == storedEffort }) ? storedEffort : ""
@@ -697,6 +783,13 @@ private struct TaskComposer: View {
     return targetJob["status"] == "completed" && targetJob["trialId"].isEmpty && bots.history.last?.id == targetJob.id
   }
   private var canSendTarget: Bool { isExplicitNew || canContinueTarget }
+  private var canLinkExistingTask: Bool {
+    guard let targetJob else { return false }
+    return targetJob["trialId"].isEmpty && online && !busy
+  }
+  private var canAddAttachments: Bool {
+    supportedProvider && !bodyOnly && attachmentCount < DraftAttachmentLimits.maxCount
+  }
 
   private var sendDisabled: Bool {
     !supportedProvider
@@ -705,12 +798,134 @@ private struct TaskComposer: View {
       || modelOffline
       || !canSendTarget
       || busy
+      || isStagingAttachments
+      || (bodyOnly && !committedAttachments.isEmpty)
       || currentText.trimmed.isEmpty
       || currentText.utf16.count > 4096
   }
 
   private var effortDisabled: Bool {
     !supportedProvider || inactive || modelOffline || busy || effortLevels.isEmpty
+  }
+
+  private var dropHighlighted: Bool {
+    (isDropTargeted || isTextDropHovered) && canAddAttachments
+  }
+
+  private func submit() {
+    guard !sendDisabled else { return }
+    bots.sendTurn(
+      model,
+      bot: bot,
+      previous: previous,
+      text: currentText,
+      draftKey: draftKey,
+      thinking: effectiveEffort,
+      bodyOnly: bodyOnly,
+      attachmentIds: committedAttachments.map(\.id)
+    )
+  }
+
+  private func canDispatchStage() -> Bool {
+    model.online
+      && !model.isAwaitingReconnectState
+      && !model.app.pendingTerminate
+      && !model.isAuthorizingOrConfirming
+  }
+
+  private func enqueueURLs(_ urls: [URL]) {
+    guard !urls.isEmpty else { return }
+    guard supportedProvider else { return }
+    composer.enqueueAttachmentURLs(urls, for: draftKey, canSend: canDispatchStage) { prepared in
+      bots.send(model, "workbench.stageAttachment", prepared.rpcFields())
+    }
+  }
+
+  private func enqueuePastedImage(_ data: Data, mime: String) {
+    guard supportedProvider else { return }
+    composer.enqueuePastedImage(data, mime: mime, for: draftKey, canSend: canDispatchStage) { prepared in
+      bots.send(model, "workbench.stageAttachment", prepared.rpcFields())
+    }
+  }
+
+  private func openAttachmentPanel(imagesOnly: Bool) {
+    guard canAddAttachments else { return }
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = true
+    panel.resolvesAliases = false
+    panel.treatsFilePackagesAsDirectories = false
+    panel.prompt = "添加"
+    panel.message = imagesOnly
+      ? "选择单帧 PNG 或 JPEG 图片（≤12MP，单件 ≤8 MiB）"
+      : "选择 PNG/JPEG 图片或 UTF-8 文本（最多 6 件，总 ≤16 MiB）"
+    if imagesOnly {
+      panel.allowedContentTypes = [.png, .jpeg]
+    } else {
+      var types: [UTType] = [
+        .png, .jpeg, .utf8PlainText, .plainText, .text, .sourceCode,
+        .json, .commaSeparatedText, .xml,
+      ]
+      if let yaml = UTType(filenameExtension: "yaml") { types.append(yaml) }
+      if let yml = UTType(filenameExtension: "yml") { types.append(yml) }
+      if let log = UTType(filenameExtension: "log") { types.append(log) }
+      if let md = UTType(filenameExtension: "md") { types.append(md) }
+      panel.allowedContentTypes = types
+    }
+    panel.begin { response in
+      guard response == .OK else { return }
+      enqueueURLs(panel.urls)
+    }
+  }
+
+  private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+    guard canAddAttachments else {
+      if bodyOnly {
+        composer.attachmentIssues[draftKey] = DraftAttachmentError.bodyOnlyConflict.localizedDescription
+      }
+      return false
+    }
+    let fileProviders = providers.filter {
+      $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+    }
+    guard !fileProviders.isEmpty else { return false }
+
+    let key = draftKey
+    let group = DispatchGroup()
+    final class CollectedURLs: @unchecked Sendable {
+      let lock = NSLock()
+      var urls: [URL] = []
+      func append(_ url: URL) {
+        lock.lock()
+        urls.append(url)
+        lock.unlock()
+      }
+    }
+    let collector = CollectedURLs()
+
+    for provider in fileProviders {
+      group.enter()
+      provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+        defer { group.leave() }
+        if let url = item as? URL {
+          collector.append(url)
+        } else if let data = item as? Data,
+          let url = URL(dataRepresentation: data, relativeTo: nil)
+        {
+          collector.append(url)
+        }
+      }
+    }
+
+    group.notify(queue: .main) {
+      let urls = collector.urls
+      guard !urls.isEmpty else { return }
+      composer.enqueueAttachmentURLs(urls, for: key, canSend: canDispatchStage) { prepared in
+        bots.send(model, "workbench.stageAttachment", prepared.rpcFields())
+      }
+    }
+    return true
   }
 
   private var placeholder: String {
@@ -726,6 +941,8 @@ private struct TaskComposer: View {
   private var statusHint: String {
     if !supportedProvider { return "来源已停用 · 仅查看" }
     if !composer.issue.isEmpty { return composer.issue }
+    if !attachmentIssue.isEmpty { return attachmentIssue }
+    if bodyOnly && !committedAttachments.isEmpty { return "仅发正文与附件互斥，请移除附件或关闭仅发正文" }
     if !storedEffort.isEmpty && effectiveEffort.isEmpty { return "原思考强度不可用，请重新选择。" }
     if inactive { return bot["status"] == "paused" ? "Bot 已暂停，可先编辑草稿" : "Bot 未启用，可先编辑草稿" }
     if !online { return "连接已断开，草稿已保留" }
@@ -736,12 +953,25 @@ private struct TaskComposer: View {
     if let targetJob, targetJob["status"] != "completed" {
       return "任务\(BotPanel.statusLabel(targetJob))，暂不可继续"
     }
+    if isStagingAttachments { return "正在净化并暂存附件…" }
     if currentText.utf16.count > 4096 { return "已超出 4096 字符上限" }
+    if !committedAttachments.isEmpty && currentText.trimmed.isEmpty {
+      return "已附加 \(committedAttachments.count) 项 · 请补充说明文字"
+    }
     if isExplicitNew {
+      if !committedAttachments.isEmpty {
+        return "含 \(committedAttachments.count) 项附件 · 外发必审"
+      }
       return bodyOnly ? "仅发正文 · 外发必审" : "外发必审"
     }
     if bodyOnly {
       return "仅发正文（不附带历史与上游摘要）· 外发必审"
+    }
+    if !committedAttachments.isEmpty {
+      if validUpstreamCount > 0 {
+        return "含 \(committedAttachments.count) 项附件 · 可引用 \(validUpstreamCount) 条上游摘要 · 外发必审"
+      }
+      return "含 \(committedAttachments.count) 项附件 · 外发必审"
     }
     if validUpstreamCount > 0 {
       return "可引用 \(validUpstreamCount) 条上游摘要 · 以审批预览为准"
@@ -752,93 +982,358 @@ private struct TaskComposer: View {
     return "含历史摘要 · 外发必审"
   }
 
-  private var effortLabel: String {
-    if let found = effortLevels.first(where: { $0.id == effectiveEffort }) {
-      return found["name"].or(found.id)
+  private var statusIsWarning: Bool {
+    !attachmentIssue.isEmpty
+      || !composer.issue.isEmpty
+      || (bodyOnly && !committedAttachments.isEmpty)
+      || currentText.utf16.count > 4096
+      || !supportedProvider
+      || inactive
+      || modelOffline
+      || targetMismatch
+  }
+
+  private var fullModelHelp: String {
+    let raw = bot["model"].or("未配置模型")
+    let namePart: String
+    if let matched = matchedModel, !matched["name"].isEmpty, matched["name"] != raw {
+      namePart = "\(matched["name"]) (\(raw))"
+    } else {
+      namePart = raw
     }
-    return matchedModel?["automatic"].or("默认") ?? "默认"
+    let providerPart = bot["provider"].isEmpty ? "" : "\(bot["provider"]) · "
+    return providerPart + namePart + (matchedModel == nil ? " · 当前离线" : "")
+  }
+
+  private var shortModelName: String {
+    if let matched = matchedModel, !matched["shortName"].isEmpty {
+      return matched["shortName"]
+    }
+    let raw = bot["model"].or("未配置")
+    let leaf = String(raw.split(separator: "/").last ?? Substring(raw))
+    if leaf.count <= 12 { return leaf }
+    for prefix in ["gpt-", "claude-", "gemini-"] where leaf.hasPrefix(prefix) && leaf.count > prefix.count {
+      return String(leaf.dropFirst(prefix.count))
+    }
+    return leaf
+  }
+
+  private var compactEffortLabel: String {
+    switch effectiveEffort {
+    case "low": return "低"
+    case "medium": return "中"
+    case "high": return "高"
+    case "xhigh": return "极高"
+    default:
+      if let found = effortLevels.first(where: { $0.id == effectiveEffort }) {
+        return found["name"].or(found.id)
+      }
+      return "默认"
+    }
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      DraftInput(text:textBinding, identity:draftKey, placeholder:placeholder, composer:composer, submit:submit)
-        .frame(minHeight:36,maxHeight:96)
-      HStack(spacing: 5) {
+    VStack(alignment: .leading, spacing: 6) {
+      VStack(alignment: .leading, spacing: 6) {
+        if hasAnyAttachments {
+          attachmentStrip
+        }
+
+        DraftInput(
+          text: textBinding,
+          identity: draftKey,
+          placeholder: placeholder,
+          composer: composer,
+          submit: submit,
+          onPasteFiles: enqueueURLs,
+          onPasteImage: enqueuePastedImage,
+          onDragHover: { hovering in isTextDropHovered = hovering }
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        bottomBar
+      }
+      .padding(.horizontal, 8)
+      .padding(.vertical, 7)
+      .background(
+        Ink.page,
+        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+          .stroke(
+            dropHighlighted ? bot.trackColor : Ink.border,
+            lineWidth: dropHighlighted ? 1.5 : 1
+          )
+      )
+      .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
+
+      HStack(spacing: 4) {
+        if isStagingAttachments {
+          ProgressView()
+            .controlSize(.mini)
+            .scaleEffect(0.75)
+        }
+        Text(verbatim: statusHint)
+          .font(.system(size: 10.5))
+          .foregroundStyle(statusIsWarning ? Ink.warning : Ink.sub)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(.horizontal, 4)
+    }
+    .padding(.horizontal, 8)
+    .padding(.bottom, 8)
+    .padding(.top, 4)
+    .onChange(of: online) { _, isOnline in
+      composer.handleOnlineChanged(isOnline)
+    }
+    .onChange(of: draftKey) { _, _ in
+      isDropTargeted = false
+      isTextDropHovered = false
+      linkingFromMenu = false
+    }
+  }
+
+  private var attachmentStrip: some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 6) {
+        ForEach(committedAttachments) { item in
+          committedChip(item)
+        }
+        ForEach(pendingItems) { item in
+          pendingChip(item)
+        }
+      }
+      .padding(.vertical, 1)
+    }
+  }
+
+  private func committedChip(_ item: DraftAttachment) -> some View {
+    HStack(spacing: 4) {
+      if let thumb = composer.attachmentThumbnails[item.id], let nsImage = NSImage(data: thumb) {
+        Image(nsImage: nsImage)
+          .resizable()
+          .scaledToFill()
+          .frame(width: 18, height: 18)
+          .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+      } else {
+        Image(systemName: item.isImage ? "photo" : "doc.text")
+          .font(.system(size: 10.5))
+          .foregroundStyle(bot.trackColor)
+      }
+      Text(verbatim: item.name)
+        .font(.system(size: 10.5, weight: .medium))
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .frame(maxWidth: 96, alignment: .leading)
+      Button {
+        composer.removeAttachment(item.id, for: draftKey)
+      } label: {
+        Image(systemName: "xmark.circle.fill")
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("移除附件 \(item.name)")
+      .help("移除 \(item.name)")
+    }
+    .padding(.horizontal, 6)
+    .padding(.vertical, 4)
+    .background(Ink.chip, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .stroke(Ink.hairline, lineWidth: 1)
+    )
+    .help("\(item.name) · \(item.sizeLabel)")
+  }
+
+  private func pendingChip(_ item: PendingDraftAttachment) -> some View {
+    let failedMessage: String? = {
+      if case .failed(let message) = item.status { return message }
+      return nil
+    }()
+    return HStack(spacing: 4) {
+      if let thumb = item.thumbnailData, let nsImage = NSImage(data: thumb) {
+        Image(nsImage: nsImage)
+          .resizable()
+          .scaledToFill()
+          .frame(width: 18, height: 18)
+          .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+      } else if failedMessage != nil {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 10.5))
+          .foregroundStyle(Ink.warning)
+      } else {
+        ProgressView()
+          .controlSize(.mini)
+          .scaleEffect(0.68)
+          .frame(width: 12, height: 12)
+      }
+      Text(verbatim: item.name)
+        .font(.system(size: 10.5))
+        .foregroundStyle(failedMessage != nil ? Ink.warning : Ink.sub)
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .frame(maxWidth: 88, alignment: .leading)
+      Button {
+        composer.removePendingAttachment(item.id, for: draftKey)
+      } label: {
+        Image(systemName: "xmark.circle.fill")
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("移除 \(item.name)")
+      .help("移除")
+    }
+    .padding(.horizontal, 6)
+    .padding(.vertical, 4)
+    .background(
+      failedMessage != nil ? Ink.warning.opacity(0.1) : Ink.chip.opacity(0.75),
+      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .stroke(failedMessage != nil ? Ink.warning.opacity(0.45) : Ink.hairline, lineWidth: 1)
+    )
+    .help(failedMessage ?? "正在处理 \(item.name)")
+  }
+
+  private var bottomBar: some View {
+    HStack(spacing: 4) {
+      Menu {
+        Button {
+          openAttachmentPanel(imagesOnly: false)
+        } label: {
+          Label("文件…", systemImage: "doc")
+        }
+        .disabled(!canAddAttachments)
+
+        Button {
+          openAttachmentPanel(imagesOnly: true)
+        } label: {
+          Label("图片…", systemImage: "photo")
+        }
+        .disabled(!canAddAttachments)
+
+        Button {
+          DispatchQueue.main.async { linkingFromMenu = true }
+        } label: {
+          Label("引用已有任务…", systemImage: "link")
+        }
+        .disabled(!canLinkExistingTask)
+
+        Divider()
+
+        Button {
+          bodyOnly.toggle()
+        } label: {
+          if bodyOnly {
+            Label("仅发正文", systemImage: "checkmark")
+          } else {
+            Label("仅发正文", systemImage: "text.alignleft")
+          }
+        }
+        .disabled(isExplicitNew || (!bodyOnly && hasActiveAttachments))
+      } label: {
+        Image(systemName: "plus")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(Ink.text)
+          .frame(width: 22, height: 22)
+          .background(Ink.chip, in: Circle())
+          .contentShape(Circle())
+      }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .fixedSize()
+      .accessibilityLabel("添加附件或选项")
+      .accessibilityIdentifier("composer-plus-menu")
+      .help("文件、图片、引用已有任务或仅发正文")
+      .popover(isPresented: $linkingFromMenu) {
+        if let targetJob {
+          LinkDestinations(bots: bots, job: targetJob) { from, to in
+            linkingFromMenu = false
+            guard targetJob.id == bots.target else { return }
+            bots.send(model, "workbench.link", ["upstream": from, "downstream": to, "remove": false])
+          }
+        }
+      }
+
+      HStack(spacing: 3) {
         if let icon = bot["provider"] == "codex" ? LocalIcons.codex : bot["provider"] == "antigravity" ? LocalIcons.agy : nil {
           Image(nsImage: icon)
             .renderingMode(.original)
             .resizable()
-            .frame(width: 14, height: 14)
+            .frame(width: 12, height: 12)
         }
-        Text(verbatim: bot["model"].or("未配置模型"))
-          .font(.system(size: 11.5))
+        Text(verbatim: shortModelName)
+          .font(.system(size: 11))
           .foregroundStyle(matchedModel == nil ? Ink.warning : Ink.sub)
           .lineLimit(1)
-          .truncationMode(.middle)
-        Spacer(minLength: 4)
-        Menu {
+          .truncationMode(.tail)
+          .frame(minWidth: 0)
+      }
+      .help(fullModelHelp)
+      .accessibilityLabel("模型 \(fullModelHelp)")
+
+      Spacer(minLength: 2)
+
+      Menu {
+        Button {
+          composer.efforts[draftKey] = ""
+        } label: {
+          let title = matchedModel?["automatic"].or("模型默认") ?? "模型默认"
+          if effectiveEffort.isEmpty {
+            Label(title, systemImage: "checkmark")
+          } else {
+            Text(verbatim: title)
+          }
+        }
+        ForEach(effortLevels) { level in
           Button {
-            composer.efforts[draftKey] = ""
+            composer.efforts[draftKey] = level.id
           } label: {
-            let title = matchedModel?["automatic"].or("模型默认") ?? "模型默认"
-            if effectiveEffort.isEmpty {
+            let title = level["name"].or(level.id)
+            if level.id == effectiveEffort {
               Label(title, systemImage: "checkmark")
             } else {
               Text(verbatim: title)
             }
           }
-          ForEach(effortLevels) { level in
-            Button {
-              composer.efforts[draftKey] = level.id
-            } label: {
-              let title = level["name"].or(level.id)
-              if level.id == effectiveEffort {
-                Label(title, systemImage: "checkmark")
-              } else {
-                Text(verbatim: title)
-              }
-            }
-          }
-        } label: {
-          HStack(spacing: 3) {
-            Image(systemName: "brain")
-            Text(verbatim: effortLevels.isEmpty ? "默认" : effortLabel)
-              .lineLimit(1)
-          }
-          .font(.system(size: 11))
-          .foregroundStyle(Ink.sub)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(effortDisabled)
-        .accessibilityLabel("思考强度")
-        .help(effortLevels.isEmpty ? "当前模型使用默认思考强度" : "选择思考强度")
-      }
-      Text(verbatim: statusHint)
-        .font(.system(size: 11))
-        .foregroundStyle(currentText.utf16.count > 4096 || !supportedProvider || inactive || modelOffline || targetMismatch ? Ink.warning : Ink.sub)
-        .fixedSize(horizontal: false, vertical: true)
-      HStack(spacing: 6) {
-        Toggle("仅发正文", isOn: $bodyOnly)
-          .disabled(isExplicitNew)
-          .toggleStyle(.checkbox)
-          .controlSize(.small)
-          .font(.system(size: 11.5))
-          .help("开启后仅发送本次正文，不附带历史或上游连线摘要")
-        Spacer(minLength: 4)
-        Button(action:submit) {
-          Label("发送", systemImage: "arrow.up")
-            .font(.system(size: 12.5, weight: .medium))
+      } label: {
+        HStack(spacing: 2) {
+          Image(systemName: "brain")
+            .font(.system(size: 10.5))
+          Text(verbatim: effortLevels.isEmpty ? "默认" : compactEffortLabel)
+            .font(.system(size: 11))
+            .lineLimit(1)
         }
-        .buttonStyle(QuietButton(prominent: true, pad: 8))
-        .disabled(sendDisabled)
+        .foregroundStyle(Ink.sub)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .contentShape(Capsule())
       }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .fixedSize()
+      .disabled(effortDisabled)
+      .accessibilityLabel("思考强度")
+      .help(effortLevels.isEmpty ? "当前模型使用默认思考强度" : "选择思考强度")
+
+      Button(action: submit) {
+        Image(systemName: "arrow.up")
+          .font(.system(size: 12, weight: .bold))
+          .foregroundStyle(Color.white)
+          .frame(width: 24, height: 24)
+          .background(sendDisabled ? Ink.sub.opacity(0.32) : bot.trackColor, in: Circle())
+      }
+      .buttonStyle(.plain)
+      .disabled(sendDisabled)
+      .accessibilityLabel("发送")
+      .accessibilityIdentifier("send-turn")
+      .help(sendDisabled ? statusHint : "发送 (Enter)")
     }
-    .padding(10)
-    .background(Ink.page, in: RoundedRectangle(cornerRadius: 12))
-    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Ink.sub.opacity(0.55)))
-    .padding(10)
   }
 }
 

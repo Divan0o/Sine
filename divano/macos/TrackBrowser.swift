@@ -53,12 +53,25 @@ struct TrackBrowser {
   func lane(_ botId: String) -> [SineItem] {
     browser.lanes[botId]?.display ?? []
   }
-  func loadTrack(_ model: SineSession, _ botId: String, more: Bool = false) {
+  private var trackJobs: [SineItem] {
+    jobs.compactMap { job in
+      guard !job["cardId"].isEmpty else { return job }
+      guard job["cardLatest"] == job.id else { return nil }
+      var fields=job.raw
+      fields["id"]=job["cardId"]
+      fields["latestJobId"]=job.id
+      fields["shortId"]=job["cardShort"]
+      if !job["cardName"].isEmpty { fields["name"]=job["cardName"] }
+      return SineItem(fields)
+    }
+  }
+  func loadTrack(_ model: SineSession, _ botId: String, more: Bool = false, anchor: String = "") {
     guard !botId.isEmpty, model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate, !model.isAuthorizingOrConfirming else { return }
     var entry = browser.lanes[botId] ?? TrackBrowser.Lane()
     let rev = snapshotRevision(botId) ?? entry.revision
     var fields: DeskObject = ["botId": botId, "limit": TrackBrowser.pageLimit]
     if let rev { fields["revision"] = rev }
+    if !anchor.isEmpty { fields["anchorId"] = anchor }
     let after: String
     if more {
       guard entry.loaded, !entry.stale, !entry.loading, !entry.afterId.isEmpty else { return }
@@ -68,7 +81,7 @@ struct TrackBrowser {
       after = ""
       // Always rebuild the prefix. A forward-only window starting at the
       // selected ID has no cursor for returning to earlier items.
-      if entry.loading && entry.requestedAfter.isEmpty && entry.requestedRevision == rev { return }
+      if anchor.isEmpty && entry.loading && entry.requestedAfter.isEmpty && entry.requestedRevision == rev { return }
       entry.loadFailed = false; entry.failedRevision = nil; entry.pageFailed = false
     }
     entry.loading = true; entry.requestedRevision = rev; entry.requestedAfter = after
@@ -131,7 +144,7 @@ struct TrackBrowser {
     let reqRev = (fields["revision"] as? NSNumber)?.intValue, liveRev = snapshotRevision(botId)
     var entry = browser.lanes[botId] ?? TrackBrowser.Lane()
     guard entry.loading, Self.matchesRequest(entry, rev: reqRev, after: reqAfter) else { return }
-    let liveJobs = jobs.filter { $0["botId"] == botId }, liveById = TrackBrowser.liveMap(liveJobs)
+    let liveJobs = trackJobs.filter { $0["botId"] == botId }, liveById = TrackBrowser.liveMap(liveJobs)
     if !reqAfter.isEmpty {
       guard entry.loaded, reqAfter == entry.afterId else { return }
       if entry.revision != rev || (reqRev != nil && reqRev != rev) || (liveRev != nil && rev != liveRev) {
@@ -183,7 +196,7 @@ struct TrackBrowser {
 
   func refreshTracks(_ model: SineSession, reset: Bool) {
     if reset { browser.reset() }
-    let grouped = Dictionary(grouping: jobs, by: { $0["botId"] })
+    let grouped = Dictionary(grouping: trackJobs, by: { $0["botId"] })
     let revisions = Dictionary(bots.compactMap { bot -> (String, Int)? in
       guard let num = bot.raw["orderRevision"] as? NSNumber else { return nil }
       return (bot.id, num.intValue)

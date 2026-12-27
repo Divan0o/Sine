@@ -51,6 +51,14 @@ function existingRoom(c, job) {
 const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
 const jobKeys = [
+  "cardId",
+  "cardShort",
+  "cardLatest",
+  "cardName",
+  "latestJobId",
+  "roundNo",
+  "instruction",
+  "cardRevision",
   "thinking_level",
   "shortId",
   "provider",
@@ -85,6 +93,7 @@ const jobKeys = [
   "receipt",
 ];
 const ticketKeys = [
+  "imageCount",
   "thinking_level",
   "provider",
   "id",
@@ -313,6 +322,8 @@ export async function checkRunlog(c, rooms) {
 const historical = new Set([
   "workbench.info",
   "workbench.history",
+  "workbench.listRounds",
+  "workbench.previewImage",
   "workbench.track",
   "workbench.search",
   "jobs.get",
@@ -415,6 +426,22 @@ class Inbox {
         "blockedCount",
       ]),
       reset: replace,
+      routes: (snapshot.routes ?? []).map((r) =>
+        pick(r, [
+          "id",
+          "sourceId",
+          "targetId",
+          "sourceBot",
+          "targetBot",
+          "sourceShort",
+          "targetShort",
+          "mode",
+          "autoSubmit",
+          "revision",
+          "status",
+          "pending",
+        ]),
+      ),
       jobs: snapshot.jobs?.map(displayJob),
       trials: snapshot.trials?.map(displayTrial) ?? [],
       tickets,
@@ -518,8 +545,88 @@ class Inbox {
   async act(a) {
     let payload;
     switch (a.method) {
+      case "workbench.previewImage": {
+        need(this.tickets.has(a.ticketId), messages[0]);
+        const row = await this.c.rpc.request(a.method, pick(a, ["ticketId", "index"]));
+        need(row?.base64 && this.tickets.has(a.ticketId), messages[0]);
+        return {
+          imagePreview: {
+            ...pick(row, ["name", "digest", "base64"]),
+            index: a.index,
+            ticketId: a.ticketId,
+          },
+        };
+      }
+      case "workbench.stageAttachment": {
+        const file = await this.c.rpc.request(a.method, pick(a, ["key", "name", "mime", "base64"]));
+        need(file?.digest && file?.id, messages[0]);
+        return { ...pick(file, ["id", "name", "mime", "size", "digest"]), key: a.key };
+      }
+      case "workbench.proposePatch":
+        payload = pick(a, ["jobId", "repo", "base", "allowed", "check", "key"]);
+        break;
+      case "workbench.configureTrigger":
+        payload = pick(a, [
+          "sourceId",
+          "targetId",
+          "botId",
+          "label",
+          "instruction",
+          "edgeId",
+          "revision",
+          "mode",
+          "autoSubmit",
+          "upgradeReference",
+        ]);
+        break;
+      case "workbench.submitForm":
+        need(Array.isArray(a.targets), messages[0]);
+        payload = {
+          ...pick(a, [
+            "jobId",
+            "key",
+            "title",
+            "goal",
+            "checks",
+            "constraints",
+            "includeResult",
+            "newWork",
+          ]),
+          targets: a.targets.map((t) => pick(t, ["edgeId", "revision"])),
+        };
+        break;
+      case "workbench.resolveForm":
+        payload = pick(a, ["id", "accept"]);
+        break;
+      case "workbench.retryForm":
+        payload = pick(a, ["jobId", "key"]);
+        break;
+      case "workbench.listRounds": {
+        const page = await this.c.rpc.request(a.method, pick(a, ["cardId", "offset"]));
+        need(Array.isArray(page?.rows), messages[0]);
+        return {
+          rounds: page.rows.map((r) =>
+            pick(r, [
+              "id",
+              "sourceShort",
+              "body",
+              "state",
+              "reason",
+              "roundNo",
+              "jobId",
+              "attempt",
+              "status",
+              "reply",
+              "tickets",
+            ]),
+          ),
+          more: page.more,
+          offset: a.offset,
+          cardId: a.cardId,
+        };
+      }
       case "workbench.create":
-        payload = pick(a, ["key", "name", "provider", "model", "waveform", "color"]);
+        payload = pick(a, ["key", "name", "provider", "model", "waveform", "color", "role"]);
         break;
       case "workbench.rename":
         payload = pick(a, ["botId", "name"]);
@@ -566,7 +673,7 @@ class Inbox {
         payload = pick(a, ["upstream", "downstream", "remove"]);
         break;
       case "workbench.reorder":
-        payload = { ids: a.ids };
+        payload = pick(a, ["ids", "expected_order"]);
         break;
       case "workbench.send":
         payload = pick(a, [
@@ -577,6 +684,7 @@ class Inbox {
           "generation",
           "thinking_level",
           "bodyOnly",
+          "attachmentIds",
         ]);
         break;
       case "workbench.preferences":
@@ -898,7 +1006,13 @@ export async function handleBot(c, a) {
   } catch (error) {
     issue = safeIssue(error);
   }
-  if (!historical.has(a.method) && a.method !== "refresh" && inbox && !c.waitingForHello) {
+  if (
+    !historical.has(a.method) &&
+    a.method !== "workbench.stageAttachment" &&
+    a.method !== "refresh" &&
+    inbox &&
+    !c.waitingForHello
+  ) {
     try {
       // A snapshot already in flight could predate the commit.
       await inbox.queue(() => inbox.snapshot());
@@ -909,7 +1023,10 @@ export async function handleBot(c, a) {
   if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.track ||
+    ...(id?.imagePreview ||
+    id?.digest ||
+    id?.rounds ||
+    id?.track ||
     id?.matches ||
     id?.info ||
     id?.history ||

@@ -9,6 +9,7 @@ import SwiftUI
   // Both readers observe exactly one replacement per cursor, including on disconnect.
   let remote = RemotePairing()
   private struct Projection {
+    var routes = [SineItem]()
     var tickets = [SineItem]()
     var ticketNotice = ""
     var jobs = [SineItem]()
@@ -24,12 +25,27 @@ import SwiftUI
   // A local selection or editor change must not redraw every other lane.
   private(set) var trackVersion: UInt64 = 0
   private(set) var attentionIDs = Set<String>()
+  private(set) var cardAlerts = [String:String]()
   @Published private var projection = Projection() {
     didSet {
       trackVersion &+= 1
       attentionIDs = Set(tickets.map { $0["jobId"] }).union(waiting.map(\.id))
+      cardAlerts = [:]
+      for job in jobs where attentionIDs.contains(job.id) && !job["cardId"].isEmpty {
+        let card = job["cardId"]
+        if cardAlerts[card] != "needs_verification" { cardAlerts[card] = job["status"] }
+      }
+      attentionIDs.formUnion(cardAlerts.keys)
+      if let image = ticketImage, !tickets.contains(where: { $0.id == image["ticketId"] }) { ticketImage = nil }
     }
   }
+  var routes: [SineItem] { projection.routes }
+  @Published var collaborationOpen = false
+  @Published var formRows = [SineItem]()
+  @Published var ticketImage: SineItem?
+  @Published var formMore = false
+  @Published var formReceipt = ""
+  var formSource = "", formTarget = "", formBot = ""
   var tickets: [SineItem] { projection.tickets }
   var ticketNotice: String { projection.ticketNotice }
   var jobs: [SineItem] { projection.jobs }
@@ -141,7 +157,26 @@ import SwiftUI
   }
   struct SentDraft {
     let key: String, text: String, effort: String, version: String
+    let attachmentIds: [String], bodyOnly: Bool
     let selection: Int
+
+    init(
+      key: String,
+      text: String,
+      effort: String,
+      version: String,
+      attachmentIds: [String] = [],
+      bodyOnly: Bool = false,
+      selection: Int
+    ) {
+      self.key = key
+      self.text = text
+      self.effort = effort
+      self.version = version
+      self.attachmentIds = attachmentIds
+      self.bodyOnly = bodyOnly
+      self.selection = selection
+    }
   }
   private struct Write {
     let method: String, owner: String, resource: String
@@ -155,6 +190,7 @@ import SwiftUI
   func jobBusy(_ id: String) -> Bool { pending("job:" + id) }
   func draftBusy(_ key: String) -> Bool { pending("draft:" + key) }
   private func resource(_ operation: String, _ fields: DeskObject, _ draft: SentDraft?) -> String {
+    if operation == "workbench.stageAttachment" { return operation + (fields["key"] as? String ?? "") }
     if let draft { return "draft:" + draft.key }
     if let ticket = fields["ticketId"] as? String {
       return "job:" + (tickets.first { $0.id == ticket }?["jobId"] ?? ticket)
@@ -219,6 +255,14 @@ import SwiftUI
     send(model, "workbench.history", ["jobId": target, "beforeId": first.id])
   }
   func cachedJob(_ id: String) -> SineItem? {
+    if let latest = jobs.first(where: { $0["cardId"] == id && $0["cardLatest"] == $0.id && $0.id != id }) {
+      var fields = latest.raw
+      fields["id"] = id
+      fields["latestJobId"] = latest.id
+      fields["shortId"] = latest["cardShort"]
+      if !latest["cardName"].isEmpty { fields["name"] = latest["cardName"] }
+      return SineItem(fields)
+    }
     if let job = jobs.first(where: { $0.id == id }) { return job }
     if let job = detail?.child("job"), job.id == id { return job }
     for lane in browser.lanes.values where lane.displaySet.contains(id) {
@@ -227,19 +271,40 @@ import SwiftUI
     return nil
   }
   func sendTurn(_ model: SineSession, bot: SineItem, previous: String, text: String,
-    draftKey: String, thinking: String = "", bodyOnly: Bool = false) {
+    draftKey: String, thinking: String = "", bodyOnly: Bool = false, attachmentIds: [String]? = nil) {
     guard !draftBusy(draftKey), model.online, !text.trimmed.isEmpty, bot.id == selectedBot, target == previous,
       BotChoice.providers.contains(bot["provider"]), bot["status"] == "active",
+      bot["role"] != "worker",
       draftKey == self.draftKey(bot.id, previous) else { return }
     if !previous.isEmpty {
       guard let job = cachedJob(previous), job["botId"] == bot.id,
         job["status"] == "completed", job["trialId"].isEmpty, history.last?.id == previous else { return }
+    }
+    let resolvedAttachmentIds = attachmentIds ?? composer.attachmentIDs(draftKey)
+    if bodyOnly && !resolvedAttachmentIds.isEmpty {
+      issue = "仅发正文与附件不能同时发送，请先调整。"
+      return
+    }
+    if resolvedAttachmentIds.count > DraftAttachmentLimits.maxCount {
+      issue = "附件数量不能超过 \(DraftAttachmentLimits.maxCount) 个。"
+      return
+    }
+    if resolvedAttachmentIds.contains(where: { UUID(uuidString: $0) == nil }) {
+      issue = "附件标识异常，请移除后重新添加。"
+      return
+    }
+    if !resolvedAttachmentIds.isEmpty,
+      resolvedAttachmentIds.count == composer.attachmentList(draftKey).count,
+      composer.attachmentTotalBytes(draftKey) > DraftAttachmentLimits.maxTotalBytes {
+      issue = "附件总大小超出 16 MiB 上限。"
+      return
     }
     var fields = bot.ownerFields
     fields["previous"] = previous
     fields["prompt"] = text.trimmed
     fields["thinking_level"] = thinking.isEmpty ? "default" : thinking
     if bodyOnly && !previous.isEmpty { fields["bodyOnly"] = true }
+    if !resolvedAttachmentIds.isEmpty { fields["attachmentIds"] = resolvedAttachmentIds }
     guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
     guard let key = composer.submissionKey(draftKey, fields: data),
       let version = composer.submissionVersion(draftKey) else {
@@ -247,8 +312,15 @@ import SwiftUI
       return
     }
     fields["key"] = key
-    let sent = SentDraft(key:draftKey, text:text, effort:composer.efforts[draftKey] ?? "",
-      version:version, selection:selection)
+    let sent = SentDraft(
+      key: draftKey,
+      text: text,
+      effort: composer.efforts[draftKey] ?? "",
+      version: version,
+      attachmentIds: resolvedAttachmentIds,
+      bodyOnly: composer.isBodyOnly(draftKey),
+      selection: selection
+    )
     send(model, "workbench.send", fields, draft:sent)
   }
   private var previousDispatch: (bot: String, prompt: String)?
@@ -273,6 +345,8 @@ import SwiftUI
     reading = ""
   }
   func disconnected() {
+    composer.handleOnlineChanged(false)
+    collaborationOpen = false; formRows = []; formMore = false
     reads.removeAll()
     browser.reset()
     clearProjection()
@@ -308,6 +382,22 @@ import SwiftUI
           if method != "workbench.track" { issue = data["issue"] }
           return
         }
+        if method == "workbench.previewImage" {
+          let item = data.child("imagePreview")
+          if tickets.contains(where: { $0.id == item["ticketId"] }) {
+            ticketImage = item
+          }
+          return
+        }
+        if method == "workbench.listRounds" {
+          guard read.fields["cardId"] as? String == data["cardId"] else { return }
+          let offset = (read.fields["offset"] as? Int) ?? 0
+          guard offset == 0 || offset == formRows.count else { return }
+          if offset == 0 { formRows = [] }
+          formRows += data.items("rounds")
+          formMore = data.flag("more")
+          return
+        }
         if method == "workbench.track" { acceptPage(data, fields: read.fields, model:model); return }
         if method == "workbench.search" { acceptSearch(data, fields: read.fields); return }
       } else {
@@ -316,9 +406,20 @@ import SwiftUI
         if method == "workbench.preferences" { preferenceIssue = failure }
         if method == "workbench.move" { loadTrack(model, requestOwner) }
         if !failure.isEmpty {
+          if method == "workbench.stageAttachment" {
+            _ = composer.failActiveStaging(key: data["key"], message: failure)
+            return
+          }
           if write?.selection == selection || write?.draft == nil { issue = failure }
           return
         }
+      }
+      if ["workbench.configureTrigger","workbench.submitForm","workbench.resolveForm","workbench.retryForm"].contains(method) {
+        formReceipt = data.id
+        if method == "workbench.configureTrigger",let r = routes.first(where: { $0.id == data.id }) {
+          loadTrack(model,r["targetBot"])
+        }
+        return
       }
       if method == "workbench.info" {
         var fields = data.child("info").raw
@@ -334,11 +435,21 @@ import SwiftUI
         }
       } else if method == "bots.setStatus" {
         if bots.first(where: { $0.id == requestOwner })?["status"] == "archived" { editor = nil }
+      } else if method == "workbench.stageAttachment" {
+        _ = composer.completeActiveStaging(response: data)
       } else if method == "workbench.send" {
         guard let sent = write?.draft, !data.id.isEmpty,
           composer.submissionVersion(sent.key) == sent.version else { return }
-        composer.clearIfUnchanged(sent.key, text: sent.text, effort: sent.effort)
-        if selection == sent.selection && selectedBot == requestOwner && composer.texts[sent.key] == nil {
+        composer.clearIfUnchanged(
+          sent.key,
+          text: sent.text,
+          effort: sent.effort,
+          attachmentIds: sent.attachmentIds,
+          bodyOnly: sent.bodyOnly
+        )
+        if selection == sent.selection && selectedBot == requestOwner
+          && composer.texts[sent.key] == nil
+          && composer.attachmentList(sent.key).isEmpty {
           let continuation = !target.isEmpty
           clearReader()
           target = data.id
@@ -433,7 +544,7 @@ import SwiftUI
     if data.flag("reset") { transcripts.removeAll() }
     let previous = notified
     let oldStatus = cachedJob(target)?["status"]
-    projection = Projection(tickets: data.items("tickets"), ticketNotice: data["ticketNotice"], jobs: data.items("jobs"),
+    projection = Projection(routes: data.items("routes"), tickets: data.items("tickets"), ticketNotice: data["ticketNotice"], jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
       handoffs: data.items("handoffs"), trials: data.items("trials"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
@@ -450,8 +561,28 @@ import SwiftUI
     model.app.botNotifications.update(before: stable, after: Set(notified.keys))
     showFinishedTrial(model)
   }
+  func connect(_ model:SineSession,sourceId:String,targetId:String,targetBot:String) {
+    formSource = sourceId; formTarget = targetId; formBot = targetBot
+    formRows = []; formMore = false; formReceipt = ""
+    collaborationOpen = true
+  }
+  func inspectRoute(_ model:SineSession,route:SineItem) {
+    let bot = route["targetBot"], id = route["targetId"]
+    choose(bot)
+    target = id
+    if !lane(bot).contains(where: { $0.id == id }) { loadTrack(model,bot,anchor:id) }
+    if route["mode"] == "reference" { return }
+    connect(model,sourceId:"",targetId:id,targetBot:bot)
+  }
+  func openFormJob(_ model:SineSession,jobId:String) {
+    guard !jobId.isEmpty else { return }
+    collaborationOpen = false
+    clearReader(); target = jobId
+    send(model,"jobs.get",["jobId":jobId])
+    model.showBotReader(tickets.contains(where: { $0["jobId"] == jobId }) ? "botInbox" : "botJobs")
+  }
   func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil) {
-    let read = ["jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
+    let read = ["workbench.previewImage","workbench.listRounds","jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
       "harness.getTrial","harness.listTrials","skills.extractFromJob"].contains(operation)
     let resource = resource(operation, fields, draft)
     guard (read || !pending(resource)), model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
