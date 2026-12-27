@@ -946,6 +946,15 @@ private final class CheckWorkbench: NSObject {
     if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
     report("display")
     if args.contains("--focus") {
+      // An accessory app may have a visible window without keyboard focus.
+      // Start the 300 drags only after AppKit has activated this QA process.
+      NSApp.activate(ignoringOtherApps: true)
+      window.makeKeyAndOrderFront(nil)
+      guard wait(2.5, for: { NSApp.isActive && window.isKeyWindow }) else {
+        print("QA window did not acquire focus")
+        failures += 1
+        return
+      }
       compareFocus()
       return
     }
