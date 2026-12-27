@@ -202,6 +202,7 @@ export function assertAction(s: BotStore, j: Job, provider: Provider, a: Action,
       );
     }
     if (kind === "worktree.merge") {
+      need(!jobScope.verificationOf, stale);
       need(
         s.get(
           `SELECT 1 FROM action_executions WHERE job_id=? AND bot_id=? AND action_kind='sandbox.run'

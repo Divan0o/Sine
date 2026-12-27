@@ -1,5 +1,6 @@
 import { attachmentSchema } from "./attachments.ts";
 import { migrateCards } from "./cards.ts";
+import { evidenceSchema } from "./deliveryEvidence.ts";
 import { deliverySchema } from "./forms.ts";
 import { NodeSqlite, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { assertSafeStoreFile, badFolder, directory, invalid, need } from "./guards.ts";
@@ -98,6 +99,7 @@ export class BotStore {
             db.exec(deliverySchema);
           need(!this.get("PRAGMA foreign_key_check"), invalid);
         }
+        db.exec(evidenceSchema);
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;

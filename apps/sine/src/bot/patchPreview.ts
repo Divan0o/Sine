@@ -1,8 +1,19 @@
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
 import { regularChanges } from "./gitModes.ts";
-import { hash, invalid, knownIssues, localError, need, stale, unsafe } from "./guards.ts";
+import {
+  digestLabel,
+  hash,
+  invalid,
+  knownIssues,
+  localError,
+  need,
+  stale,
+  text,
+  unsafe,
+} from "./guards.ts";
 import { NodeChildProcess, NodeCrypto, NodeFS, NodeOS, NodePath } from "./platform.ts";
 import { managedDocuments, mentionsProtected } from "./protected.ts";
+import { isProtectedCheckPath } from "./sandbox.ts";
 
 export type PatchPreview = { diff: string; tree: string; digest: string; paths: string[] };
 
@@ -106,7 +117,8 @@ function normalizeAllowed(allowed: readonly string[]): { list: string[]; set: Se
         p.length > 0 &&
         p.length <= 240 &&
         p.normalize("NFKC") === p &&
-        !mentionsProtected(p, []),
+        !mentionsProtected(p, []) &&
+        !isProtectedCheckPath(p),
       unsafe,
     );
     const parts = p.split("/");
@@ -273,7 +285,14 @@ function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
     need(!line.includes("\r"), unsafe);
     if (line.startsWith("diff --git ")) {
       const m = /^diff --git a\/([A-Za-z0-9._/-]+) b\/([A-Za-z0-9._/-]+)$/u.exec(line);
-      if (!m || !m[1] || m[1] !== m[2] || !allowed.has(m[1]) || seen.has(m[1]))
+      if (
+        !m ||
+        !m[1] ||
+        m[1] !== m[2] ||
+        !allowed.has(m[1]) ||
+        isProtectedCheckPath(m[1]) ||
+        seen.has(m[1])
+      )
         throw localError(unsafe);
       seen.add((cur = m[1]));
     } else if (cur && (line === "new file mode 100644" || line === "deleted file mode 100644"))
@@ -305,13 +324,54 @@ function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
   return [...seen].sort(byCode);
 }
 
-const digestOf = (
+export const previewDigest = (
   root: string,
   base: string,
   allowed: readonly string[],
   tree: string,
   diff: string,
 ) => hash(JSON.stringify(["sine-patch-preview-v1", root, base, allowed, tree, diff]));
+
+export function verifyAppliedPaths(root: string, tree: string, paths: readonly string[]): void {
+  try {
+    need(
+      typeof root === "string" &&
+        NodePath.isAbsolute(root) &&
+        typeof tree === "string" &&
+        OID.test(tree) &&
+        Array.isArray(paths) &&
+        paths.length > 0 &&
+        !paths.some((p) => typeof p !== "string" || isProtectedCheckPath(p)),
+      invalid,
+    );
+    const st = NodeFS.lstatSync(root, { throwIfNoEntry: false });
+    if (!st || !st.isDirectory() || NodeFS.realpathSync.native(root) !== root)
+      throw localError(invalid);
+    verifyTreeAndDisk(root, tree, paths);
+  } catch (err) {
+    throw controlled(err);
+  }
+}
+
+// Freeze only explicitly selected regular blobs from the clean, pinned
+// baseline. Never dereference a model-supplied path or read working copies.
+export function sourceMaterial(root: string, base: string, paths: readonly string[]) {
+  try {
+    const { list } = normalizeAllowed(paths);
+    need(list.length <= 8, unsafe);
+    verifyRoot(root, base);
+    verifyTreeAndDisk(root, base, list);
+    const lines = ["开发材料 · 基线 " + digestLabel(base)];
+    for (const path of list) {
+      const blob = git(root, ["cat-file", "blob", base + ":" + path]);
+      need(!blob.includes("\0") && !mentionsProtected(blob, []), unsafe);
+      lines.push("获准文件 " + path, text(blob, 2200, true));
+    }
+    return text(lines.join("\n"), 2400, true);
+  } catch (error) {
+    throw controlled(error);
+  }
+}
 
 export function previewPatch(
   root: string,
@@ -360,7 +420,11 @@ export function previewPatch(
     for (let i = 0; i < fields.length; i += 2)
       need(/^:(?:000000 100644|100644 000000|100644 100644) /u.test(fields[i] ?? ""), unsafe);
     const changed = regularChanges(raw);
-    if (!changed || !changed.length || !changed.every((p) => scope.set.has(p)))
+    if (
+      !changed ||
+      !changed.length ||
+      !changed.every((p) => scope.set.has(p) && !isProtectedCheckPath(p))
+    )
       throw localError(unsafe);
     const diff = git(
       root,
@@ -384,7 +448,7 @@ export function previewPatch(
     );
     const paths = validatePatch(diff, scope.set);
     need(paths.length === changed.length && paths.every((p) => changed.includes(p)), unsafe);
-    return { diff, tree, digest: digestOf(root, base, scope.list, tree, diff), paths };
+    return { diff, tree, digest: previewDigest(root, base, scope.list, tree, diff), paths };
   } catch (err) {
     throw controlled(err);
   } finally {
@@ -420,7 +484,7 @@ export function applyPreview(
         !git(root, [...DIFF_ARGS, "--raw", "-z", "--"]),
       stale,
     );
-    verifyTreeAndDisk(root, base, res.paths);
+    verifyTreeAndDisk(root, appliedTree, res.paths);
     return appliedTree;
   } catch (err) {
     throw controlled(err);

@@ -135,6 +135,7 @@ NodeTest.test(
         "card_sequences",
         "daemon_events",
         "form_deliveries",
+        "form_evidence",
         "form_outbox",
         "form_retries",
         "form_submissions",

@@ -16,6 +16,14 @@ export {
 } from "../../../../packages/client-runtime/src/divano/migration.ts";
 
 export const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+// Compact display only. Bind the original digest, never this label.
+export function digestLabel(digest: string) {
+  need(/^[a-f0-9]{40,64}$/u.test(digest), invalid);
+  return digest
+    .slice(0, 10)
+    .toUpperCase()
+    .replace(/[0-9]/gu, (n) => String.fromCharCode(71 + Number(n)));
+}
 export const [
   invalid,
   stale,

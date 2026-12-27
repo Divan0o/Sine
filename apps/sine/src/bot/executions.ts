@@ -158,9 +158,11 @@ export class Executions {
       );
       const now = this.clock();
       const resume = choice === "resend";
+      // Physical verification is mandatory for both completion and replay.
+      if (a.action_kind === "worktree.apply") need(choice === "abort", stale);
       // A merge is provable locally. A manual assertion is never sufficient.
       need(
-        !["worktree.merge", "worktree.apply"].includes(a.action_kind) || choice !== "completed",
+        a.action_kind !== "worktree.merge" || choice !== "completed",
         stale,
       );
       if (JSON.parse(j.scope_json).workerPatch && a.action_kind === "sandbox.run")

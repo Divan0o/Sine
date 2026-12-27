@@ -33,6 +33,7 @@ extension SineItem {
   }
   var completionLabel: String {
     switch self["actionKind"] {
+    case "worktree.apply": return "核验已应用的补丁"
     case "worktree.merge": return "核验目标分支"
     case "sandbox.run": return "已确认隔离检查成功"
     default: return "已确认外部完成"
@@ -47,6 +48,8 @@ extension SineItem {
       return prefix + "请核对本机内容并保留独立修改。不会自动重写。"
     }
     switch self["actionKind"] {
+    case "worktree.apply":
+      return prefix + "先核验隔离工作树。只有与预期树完全一致才能进入独立检查审批。只有干净原始基线允许重试，不会覆盖其他改动。"
     case "worktree.merge":
       return prefix + "请查看已批准的差异。Sine 将在本机核对目标分支、提交和差异，只有一致才能确认合并。"
     case "sandbox.run":

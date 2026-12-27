@@ -1,7 +1,15 @@
+import { checkSelection } from "./deliveryEvidence.ts";
 import { liveDelivery } from "./forms.ts";
 import { requestApproval } from "./approvals.ts";
 import { checkedHistory, saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
-import type { CodeScope } from "./codeJob.ts";
+import {
+  checkLabels,
+  commitVerifiedAction,
+  currentCodeJob,
+  openCodeWorktree,
+  prepareCodeWorktree,
+  type CodeScope,
+} from "./codeJob.ts";
 import {
   actionsFor,
   authorized,
@@ -15,12 +23,13 @@ import {
   type Job,
 } from "./domain.ts";
 import { badCheckpoint, hash, invalid, need, protocolUUID, stale, text, unsafe } from "./guards.ts";
-import { claimAction, localReceipt } from "./ledger.ts";
+import { claimAction, localReceipt, settle } from "./ledger.ts";
 import type { BotEngine } from "./orchestrator.ts";
-import { applyPreview, previewPatch } from "./patchPreview.ts";
+import { applyPreview, previewDigest, previewPatch, verifyAppliedPaths } from "./patchPreview.ts";
 import { fitsBudget, type Level } from "./policy.ts";
-import type { Check } from "./sandbox.ts";
-import { formatDiff, projectTarget, validateTarget, Worktree, type Base } from "./worktree.ts";
+import type { Check, CheckReport } from "./sandbox.ts";
+import { NodeCrypto } from "./platform.ts";
+import { formatDiff, projectTarget, validateTarget, type Base } from "./worktree.ts";
 
 export type WorkerPatchMeta = {
   sourceJobId: string;
@@ -47,11 +56,6 @@ export type WorkerPatchInput = {
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const SHA256 = /^[a-f0-9]{64}$/u;
 const MAX_PATCH_BYTES = 60_000;
-const labels: Record<Check, string> = {
-  test: "运行测试 test.mjs",
-  build: "构建 build.mjs",
-  lint: "静态检查 index.js",
-};
 const levelRank = new Map<Level, number>([
   ["L0_READONLY", 0],
   ["L1A_FILE_IO", 1],
@@ -266,17 +270,16 @@ function formatApplyPreview(base: Base, allowed: readonly string[], diff: string
   );
 }
 
-function current(e: BotEngine, id: string) {
-  need(!e.closing, stale);
-  const j = jobFor(e.s, id);
-  need(
-    tier(e.s, j) !== "L0_READONLY" &&
-      j.status === "running" &&
-      authorized(e.s, j, e.provider) &&
-      validCheckpoint(e.s, j),
-    stale,
+function sameDigest(actual: string, expected: string) {
+  return (
+    SHA256.test(actual) &&
+    SHA256.test(expected) &&
+    NodeCrypto.timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))
   );
-  return j;
+}
+
+function samePaths(a: readonly string[], b: readonly string[]) {
+  return a.length === b.length && a.every((p, i) => p === b[i]);
 }
 
 function claim(
@@ -286,7 +289,160 @@ function claim(
   action: Action,
 ) {
   const { s, provider, clock } = e;
-  return s.tx(() => claimAction(s, current(e, id), provider, action, kind, clock()));
+  return s.tx(() => claimAction(s, currentCodeJob(e, id), provider, action, kind, clock()));
+}
+
+// Resolve an interrupted worktree.apply strictly from local ground truth.
+// "completed" verifies repo/worktree identity baselines, approval digest,
+// patch integrity and exact expected tree, then records a verified receipt
+// so the caller proceeds to an independent sandbox.run approval without
+// replaying or overwriting. "resend" is allowed only on a clean base tree.
+export async function verifyApply(
+  e: BotEngine,
+  a: Action,
+  signal: AbortSignal,
+  choice: "completed" | "resend" = "completed",
+) {
+  need(choice === "completed" || choice === "resend", invalid);
+  const { s, provider, clock } = e;
+  const j = jobFor(s, a.job_id);
+  const scope: CodeScope = JSON.parse(j.scope_json);
+  const wp = scope.workerPatch;
+  const base = scope.base;
+  need(
+    !e.closing &&
+      !signal.aborted &&
+      !isTrialJob(j) &&
+      j.workspace_mode === "git_worktree" &&
+      j.status === "needs_verification" &&
+      !!j.workspace_pin &&
+      tier(s, j) !== "L0_READONLY" &&
+      liveDelivery(s, j) &&
+      authorized(s, j, provider) &&
+      validCheckpoint(s, j) &&
+      a.action_kind === "worktree.apply" &&
+      a.status === "outcome_unknown" &&
+      a.ticket_id !== null &&
+      a.job_id === j.job_id &&
+      a.bot_id === j.bot_id &&
+      a.auth_generation === j.auth_generation &&
+      a.payload_sha256 === hash(a.payload_json) &&
+      scope.prepared === true &&
+      !!base &&
+      !!base.identity &&
+      base.repo === scope.repo &&
+      !!wp &&
+      base.head === wp.baseHead &&
+      OID.test(wp.baseHead) &&
+      OID.test(wp.tree) &&
+      SHA256.test(wp.repoDigest) &&
+      !!wp.worktreeDigest &&
+      SHA256.test(wp.worktreeDigest) &&
+      SHA256.test(wp.patchHash) &&
+      hash(wp.patch) === wp.patchHash &&
+      Array.isArray(wp.paths) &&
+      wp.paths.length > 0,
+    stale,
+  );
+  const ticket = s.get<{ preview_json: string }>(
+    `SELECT preview_json FROM approval_tickets WHERE ticket_id=? AND job_id=? AND bot_id=? AND auth_generation=?
+     AND action_kind='worktree.apply' AND status='approved' AND payload_sha256=? AND payload_json=?`,
+    a.ticket_id,
+    j.job_id,
+    j.bot_id,
+    j.auth_generation,
+    a.payload_sha256,
+    a.payload_json,
+  );
+  need(ticket, stale);
+  const payload = JSON.parse(a.payload_json);
+  const ticketPreview = JSON.parse(ticket.preview_json);
+  need(
+    payload?.kind === "worktree.apply" &&
+      payload?.scope === hash(j.scope_json) &&
+      typeof ticketPreview?.diff === "string",
+    stale,
+  );
+
+  const repoPre = previewPatch(base.repo, base.head, wp.patch, wp.allowed);
+  need(
+    sameDigest(repoPre.digest, wp.repoDigest) &&
+      repoPre.tree === wp.tree &&
+      samePaths(repoPre.paths, wp.paths),
+    stale,
+  );
+  const expectedWorktreeDigest = previewDigest(
+    j.workspace_path,
+    base.head,
+    wp.allowed,
+    repoPre.tree,
+    repoPre.diff,
+  );
+  need(sameDigest(expectedWorktreeDigest, wp.worktreeDigest), stale);
+  const expectedPreview = formatApplyPreview(base, wp.allowed, repoPre.diff);
+  need(ticketPreview.diff === expectedPreview && payload.preview === hash(expectedPreview), stale);
+
+  const workspace = openCodeWorktree(j, signal);
+  if (choice === "completed") {
+    const appliedTree = await workspace.verifyApplied(base, wp.tree);
+    verifyAppliedPaths(j.workspace_path, appliedTree, wp.paths);
+    need(!e.closing && !signal.aborted, stale);
+    commitVerifiedAction(e, j, a, "worktree.apply", (running) => {
+      const nextScope: CodeScope = {
+        ...scope,
+        workerPatch: { ...wp, appliedTree },
+      };
+      s.run(
+        "UPDATE job_runs SET scope_json=? WHERE job_id=?",
+        JSON.stringify(nextScope),
+        running.job_id,
+      );
+      s.event("action", a.action_id, "verified_completed", clock());
+      saveCheckpoint(s, jobFor(s, running.job_id));
+    });
+    return;
+  }
+
+  await workspace.pristine(base);
+  const wtPre = previewPatch(j.workspace_path, base.head, wp.patch, wp.allowed);
+  need(
+    sameDigest(wtPre.digest, wp.worktreeDigest) &&
+      wtPre.tree === wp.tree &&
+      samePaths(wtPre.paths, wp.paths),
+    stale,
+  );
+  need(!e.closing && !signal.aborted, stale);
+  s.tx(() => {
+    const job = jobFor(s, j.job_id);
+    const currentAction = actionsFor(s, j.job_id).find((x) => x.action_id === a.action_id);
+    need(
+      job.status === "needs_verification" &&
+        job.scope_json === j.scope_json &&
+        job.workspace_path === j.workspace_path &&
+        job.workspace_pin === j.workspace_pin &&
+        validCheckpoint(s, job) &&
+        liveDelivery(s, job) &&
+        authorized(s, job, provider) &&
+        currentAction?.status === "outcome_unknown" &&
+        currentAction.attempt_count === a.attempt_count &&
+        currentAction.action_kind === "worktree.apply" &&
+        currentAction.ticket_id === a.ticket_id,
+      stale,
+    );
+    const now = clock();
+    need(
+      s.run(
+        "UPDATE action_executions SET status='pending_exec',updated_at=?,receipt_json=NULL,unknown_reason=NULL WHERE action_id=? AND status='outcome_unknown' AND attempt_count=?",
+        now,
+        a.action_id,
+        a.attempt_count,
+      ) === 1,
+      stale,
+    );
+    s.event("action", a.action_id, "manual_resend", now);
+    transition(s, job, "running", now);
+    saveCheckpoint(s, jobFor(s, j.job_id));
+  });
 }
 
 export async function proposeWorkerPatch(
@@ -299,7 +455,7 @@ export async function proposeWorkerPatch(
     e.projects &&
       protocolUUID(p.jobId) &&
       protocolUUID(p.key) &&
-      Object.hasOwn(labels, p.check) &&
+      Object.hasOwn(checkLabels, p.check) &&
       typeof p.base === "string" &&
       OID.test(p.base),
     invalid,
@@ -326,6 +482,7 @@ export async function proposeWorkerPatch(
   // before allocating any internal work-unit job, worktree, branch or approval ticket.
   const preflight = s.tx(() => {
     const src = verifiedSource(e, p.jobId);
+    checkSelection(s, src, p);
     const root = jobFor(s, src.root_job_id);
     const worker = botFor(s, src.bot_id);
     const effective = intersectTier(delegable(tier(s, src)), delegable(worker.autonomy_tier));
@@ -366,6 +523,7 @@ export async function proposeWorkerPatch(
       return previous.job_id;
     }
     const src = verifiedSource(e, p.jobId);
+    checkSelection(s, src, p);
     const root = jobFor(s, src.root_job_id);
     const worker = botFor(s, src.bot_id);
     const effective = intersectTier(delegable(tier(s, src)), delegable(worker.autonomy_tier));
@@ -379,7 +537,7 @@ export async function proposeWorkerPatch(
     need(src.summary_md === preflight.reply, stale);
 
     const childId = e.enqueue(
-      { botId: src.bot_id, key: p.key, prompt: labels[p.check] },
+      { botId: src.bot_id, key: p.key, prompt: checkLabels[p.check] },
       null,
       "handoff",
     );
@@ -422,7 +580,7 @@ export async function proposeWorkerPatch(
 export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSignal) {
   const { s, clock, projects, sandbox } = e;
   need(projects, invalid);
-  const j = current(e, id);
+  const j = currentCodeJob(e, id);
   const scope: CodeScope = JSON.parse(j.scope_json);
   const wp = scope.workerPatch;
   need(wp && OID.test(wp.baseHead) && OID.test(wp.tree) && SHA256.test(wp.repoDigest), invalid);
@@ -435,9 +593,10 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
   const sandboxAction = actions.find((x) => x.action_kind === "sandbox.run");
   const mergeAction = actions.find((x) => x.action_kind === "worktree.merge");
   const cwd = j.workspace_path;
-  const workspace = new Worktree(cwd, id, signal);
+  const workspace = openCodeWorktree(j, signal);
 
   if (mergeAction) {
+    need(!scope.verificationOf, stale);
     need(
       scope.change &&
         applyAction?.status === "confirmed_success" &&
@@ -451,49 +610,22 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
       need((await workspace.treeOf(scope.change, scope.change.commit)) === wp.tree, stale);
       const key = claim(e, id, "worktree.merge", mergeAction);
       await workspace.merge(scope.change);
-      s.tx(() => localReceipt(s, current(e, id), key, clock()));
+      s.tx(() => localReceipt(s, currentCodeJob(e, id), key, clock()));
     }
-    return e.finishJob(current(e, id));
+    return e.finishJob(currentCodeJob(e, id));
   }
 
-  const persist = () =>
-    s.tx(() => {
-      current(e, id);
-      s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", JSON.stringify(scope), id);
-      saveCheckpoint(s, jobFor(s, id));
-    });
-
-  if (!scope.base) {
-    const base = await workspace.plan(projects, scope.repo);
-    need(base.head === wp.baseHead, stale);
-    scope.base = base;
-    scope.prepared = false;
-    persist();
-  }
-  need(scope.base.repo === scope.repo && scope.base.head === wp.baseHead, stale);
-
-  if (scope.prepared === false) {
-    await workspace.checkout(projects, scope.base);
-    const before = await workspace.checkpoint(scope.repo, "before");
-    scope.checkpoints = before ? { before } : {};
-    scope.prepared = true;
-    persist();
-  }
+  const base = await prepareCodeWorktree(e, id, workspace, scope, wp.baseHead);
 
   // Stage 1: Independent L2 worktree.apply bound to full diff, tree, base and allowed scope.
   if (!applyAction || applyAction.status !== "confirmed_success") {
-    await workspace.pristine(scope.base);
-    const wtPre = previewPatch(cwd, scope.base.head, wp.patch, wp.allowed);
-    need(
-      wtPre.tree === wp.tree &&
-        wtPre.paths.length === wp.paths.length &&
-        wtPre.paths.every((p, i) => p === wp.paths[i]),
-      stale,
-    );
+    await workspace.pristine(base);
+    const wtPre = previewPatch(cwd, base.head, wp.patch, wp.allowed);
+    need(wtPre.tree === wp.tree && samePaths(wtPre.paths, wp.paths), stale);
     if (!applyAction) {
-      const diffPreview = formatApplyPreview(scope.base, wp.allowed, wtPre.diff);
+      const diffPreview = formatApplyPreview(base, wp.allowed, wtPre.diff);
       s.tx(() => {
-        current(e, id);
+        currentCodeJob(e, id);
         scope.workerPatch = { ...wp, worktreeDigest: wtPre.digest };
         s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", JSON.stringify(scope), id);
         requestApproval(s, jobFor(s, id), clock(), undefined, {
@@ -504,21 +636,18 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
       return;
     }
     need(
-      applyAction.ticket_id &&
-        wp.worktreeDigest &&
-        SHA256.test(wp.worktreeDigest) &&
-        wtPre.digest === wp.worktreeDigest,
+      applyAction.ticket_id && wp.worktreeDigest && sameDigest(wtPre.digest, wp.worktreeDigest),
       stale,
     );
-    const repoPre = previewPatch(scope.base.repo, scope.base.head, wp.patch, wp.allowed);
-    need(repoPre.digest === wp.repoDigest && repoPre.tree === wp.tree, stale);
+    const repoPre = previewPatch(base.repo, base.head, wp.patch, wp.allowed);
+    need(sameDigest(repoPre.digest, wp.repoDigest) && repoPre.tree === wp.tree, stale);
     const key = claim(e, id, "worktree.apply", applyAction);
     need(!e.closing && !signal.aborted, stale);
-    const appliedTree = applyPreview(cwd, scope.base.head, wp.patch, wp.allowed, wp.worktreeDigest);
+    const appliedTree = applyPreview(cwd, base.head, wp.patch, wp.allowed, wp.worktreeDigest);
     need(appliedTree === wp.tree, stale);
     if (e.closing || jobFor(s, id).status !== "running") return;
     s.tx(() => {
-      const job = current(e, id);
+      const job = currentCodeJob(e, id);
       localReceipt(s, job, key, clock(), true);
       scope.workerPatch = { ...wp, appliedTree };
       s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", JSON.stringify(scope), id);
@@ -533,13 +662,18 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
   need(activeApply?.status === "confirmed_success" && activeApply.ticket_id, stale);
 
   if (!sandboxAction || sandboxAction.status !== "confirmed_success") {
-    await workspace.verifyApplied(scope.base, wp.tree);
+    await workspace.verifyApplied(base, wp.tree);
+    verifyAppliedPaths(cwd, wp.tree, wp.paths);
     if (!sandboxAction) {
       s.tx(() =>
-        requestApproval(s, current(e, id), clock(), undefined, {
+        requestApproval(s, currentCodeJob(e, id), clock(), undefined, {
           kind: "sandbox.run",
           preview:
-            projectTarget(scope.base!) + " · " + labels[scope.check] + " · " + "只读副本，临时产物单独隔离",
+            projectTarget(base) +
+            " · " +
+            checkLabels[scope.check] +
+            " · " +
+            "只读副本，临时产物单独隔离",
         }),
       );
       return;
@@ -551,28 +685,45 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
       e.block(id);
       return;
     }
-    await workspace.verifyApplied(scope.base, wp.tree);
+    await workspace.verifyApplied(base, wp.tree);
+    verifyAppliedPaths(cwd, wp.tree, wp.paths);
     const key = claim(e, id, "sandbox.run", sandboxAction);
-    const ok = await sandbox.run(cwd, id, scope.check,true);
+    let report: CheckReport | undefined;
+    const ok = await sandbox.run(cwd, id, scope.check, true, (result) => {
+      report = result;
+    });
     if (e.closing || jobFor(s, id).status !== "running") return;
     s.tx(() => {
-      const job = current(e, id);
-      localReceipt(s, job, key, clock(), ok);
+      const job = currentCodeJob(e, id);
+      const receipt = {
+        via: "desktop",
+        id: key.action_id,
+        tree: wp.tree,
+        check: scope.check,
+        exitCode: report?.exitCode ?? null,
+        outputDigest: report?.outputDigest ?? null,
+      };
+      need(settle(s, job, key, clock(), JSON.stringify(receipt), ok), stale);
       if (!ok) transition(s, job, "failed", clock(), "check");
     });
     if (!ok) return;
   }
 
   // Stage 3: Post-check tree verification and separate L2 worktree.merge proposal.
-  await workspace.verifyApplied(scope.base, wp.tree);
-  const result = await workspace.review(projects, scope.base);
+  await workspace.verifyApplied(base, wp.tree);
+  verifyAppliedPaths(cwd, wp.tree, wp.paths);
+  if (scope.verificationOf) {
+    // A test worker receives no merge authority, even on a successful run.
+    return e.finishJob(currentCodeJob(e, id));
+  }
+  const result = await workspace.review(projects, base);
   if (e.closing) return;
   need(result && result.change.head === wp.baseHead, stale);
-  need((await workspace.treeOf(scope.base, result.change.commit)) === wp.tree, stale);
+  need((await workspace.treeOf(base, result.change.commit)) === wp.tree, stale);
   const after = await workspace.checkpoint(scope.repo, "after");
   if (after) scope.checkpoints = { ...scope.checkpoints, after };
   s.tx(() => {
-    current(e, id);
+    currentCodeJob(e, id);
     s.run(
       "UPDATE job_runs SET scope_json=? WHERE job_id=?",
       JSON.stringify({ ...scope, change: result.change }),

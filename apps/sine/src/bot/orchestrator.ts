@@ -17,7 +17,7 @@ import { botViews, pending, recent } from "./projections.ts";
 import { updateUiSynth } from "./tracks.ts";
 import type { JobCli } from "./cli.ts";
 import { settle } from "./ledger.ts";
-import { runCode, verifyMerge } from "./codeJob.ts";
+import { runCode, verifyApply, verifyMerge } from "./codeJob.ts";
 import type { Projects } from "./worktree.ts";
 import { escalate } from "./handoff.ts";
 import { Seatbelt } from "./sandbox.ts";
@@ -29,7 +29,7 @@ import { NodeCrypto } from "./platform.ts";
 import * as DateTime from "effect/DateTime";
 import type { BotSnapshot } from "@t3tools/contracts";
 import { requestApproval, decide, type DecisionRequest } from "./approvals.ts";
-import { validCheckpoint } from "./checkpoint.ts";
+import { validCheckpoint, saveCheckpoint } from "./checkpoint.ts";
 import {
   actionsFor,
   authorized,
@@ -443,6 +443,14 @@ export class BotEngine extends Executions {
         transition(s, j, "blocked", now, "binding");
         return;
       }
+      // A reproduction of an approved artefact has no provider step. It
+      // gets its own checkout, lease and independent apply/check tickets.
+      if (j.workspace_mode === "git_worktree" && JSON.parse(j.scope_json).verificationOf) {
+        transition(s,j,"running",now);
+        saveCheckpoint(s,jobFor(s,id));
+        s.afterCommit(() => this.schedule(id));
+        return;
+      }
       if (!s.get("SELECT 1 FROM task_numbers WHERE job_id=? AND body_only=1", id))
         attachExperience(s, j);
       transition(s, j, "running", now);
@@ -625,6 +633,8 @@ export class BotEngine extends Executions {
     );
     if (a.action_kind === "worktree.merge" && choice === "completed") {
       await verifyMerge(this, a, signal);
+    } else if (a.action_kind === "worktree.apply" && (choice === "completed" || choice === "resend")) {
+      await verifyApply(this, a, signal, choice);
     } else this.verify(id, action, attempt, choice);
     this.schedule(id);
   }

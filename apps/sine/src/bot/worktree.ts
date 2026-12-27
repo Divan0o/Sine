@@ -3,7 +3,7 @@ import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
 import { regularChanges } from "./gitModes.ts";
 import { managedDocuments } from "./protected.ts";
 import { privateDirectoryId } from "./files.ts";
-import { hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
+import { digestLabel, hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
 
 export type Checkpoints = Partial<Record<"before" | "after", string>>;
 export type Projects = {
@@ -432,10 +432,7 @@ export class Worktree {
 // Two workspaces may have the same basename, branch and contents. Provide
 // the same short label on Mac and phone without exposing the enclosing path.
 export function projectTarget(base: Base) {
-  const label = hash(base.identity ?? base.repo)
-    .slice(0, 10)
-    .toUpperCase()
-    .replace(/[0-9]/gu, (n) => String.fromCharCode(71 + Number(n)));
+  const label = digestLabel(hash(base.identity ?? base.repo));
   return "项目 " + NodePath.basename(base.repo) + " · " + label + " · " + base.branch;
 }
 export function formatDiff(diff: string) {
