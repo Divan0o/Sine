@@ -399,43 +399,117 @@ private struct StudioWorkspace: View {
       .help("菜单")
       .accessibilityLabel("菜单")
       .accessibilityIdentifier("gear")
-      .popover(isPresented: $gearOpen, arrowEdge: .bottom) {
-        VStack(alignment: .leading, spacing: 2) {
-          Button {
-            gearOpen = false
-            bots.settingsPage = "通用"
-          } label: {
-            Label("设置", systemImage: "gearshape")
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .buttonStyle(QuietButton(pad: 8))
-          .accessibilityIdentifier("settings")
-
-          Button {
-            gearOpen = false
-            bots.settingsPage = "历史记录"
-          } label: {
-            Label("历史记录", systemImage: "clock.arrow.circlepath")
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .buttonStyle(QuietButton(pad: 8))
-
-          Button {
-            gearOpen = false
-            bots.settingsPage = "帮助与诊断"
-          } label: {
-            Label("帮助与诊断", systemImage: "questionmark.circle")
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .buttonStyle(QuietButton(pad: 8))
-        }
-        .padding(6)
-        .frame(width: 156)
+      .background {
+        WorkbenchMenuAnchor(isPresented: $gearOpen, bots: bots)
+      }
+      .onChange(of: bots.settingsPage) { _, page in
+        if page != nil { gearOpen = false }
       }
     }
     .padding(.horizontal, 14)
     .frame(height: 46)
     .background(Ink.page)
+  }
+}
+
+// An animated popover publishes its AX buttons before they accept mouse input.
+// Keep AppKit's transient dismissal, but enable hit testing on the first frame.
+private struct WorkbenchMenuAnchor: NSViewRepresentable {
+  @Binding var isPresented: Bool
+  let bots: BotSlice
+
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+
+  func updateNSView(_ anchor: Anchor, context: Context) {
+    guard isPresented else { anchor.dismiss(); return }
+    guard anchor.popover == nil, anchor.window != nil, !anchor.bounds.isEmpty else { return }
+    let menu = WorkbenchMenu { page in
+      isPresented = false
+      bots.settingsPage = page
+    }
+    let popover = NSPopover()
+    popover.animates = false
+    popover.behavior = .transient
+    let controller = NSHostingController(rootView: menu)
+    popover.contentViewController = controller
+    popover.contentSize = controller.view.fittingSize
+    popover.delegate = anchor
+    anchor.popover = popover
+    anchor.didDismiss = { isPresented = false }
+    popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    anchor.handleEscape()
+  }
+
+  static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.dismiss() }
+
+  final class Anchor: NSView, NSPopoverDelegate {
+    var popover: NSPopover?
+    var didDismiss: (() -> Void)?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private var escapeMonitor: Any?
+
+    // The gear can keep focus in the main window while the transient menu is up.
+    func handleEscape() {
+      guard popover?.isShown == true else { return }
+      escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        guard let self, event.keyCode == 53, let popover = self.popover,
+          let source = event.window,
+          source === self.window || source === popover.contentViewController?.view.window
+        else { return event }
+        popover.performClose(nil)
+        return nil
+      }
+    }
+
+    func dismiss() {
+      if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+      escapeMonitor = nil
+      popover?.delegate = nil
+      popover?.close()
+      popover = nil
+      didDismiss = nil
+    }
+
+    // Let the gear button toggle the binding once on mouse-up. A transient
+    // close on its mouse-down would make that same click reopen the menu.
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+      guard let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window
+      else { return true }
+      return !bounds.contains(convert(event.locationInWindow, from: nil))
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+      guard notification.object as? NSPopover === popover else { return }
+      popover = nil
+      let finish = didDismiss
+      dismiss()
+      finish?()
+    }
+  }
+}
+
+private struct WorkbenchMenu: View {
+  let select: (String) -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      item("设置", symbol: "gearshape", page: "通用")
+        .accessibilityIdentifier("settings")
+      item("历史记录", symbol: "clock.arrow.circlepath", page: "历史记录")
+      item("帮助与诊断", symbol: "questionmark.circle", page: "帮助与诊断")
+    }
+    .padding(6)
+    .frame(width: 156)
+    .fixedSize()
+  }
+
+  private func item(_ title: String, symbol: String, page: String) -> some View {
+    Button { select(page) } label: {
+      Label(title, systemImage: symbol)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .buttonStyle(QuietButton(pad: 8))
   }
 }
 
