@@ -1,7 +1,7 @@
-import { geminiFrames } from "./geminiFrames.ts";
-import { geminiLaunch, resolveGemini, type GeminiPreferences } from "./gemini.ts";
+import { effortControl } from "../../../../packages/client-runtime/src/divano/effort.ts";
+import { beforeDelivery } from "./executions.ts";
 import { sameBinding } from "./domain.ts";
-import { text } from "./guards.ts";
+
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 import type { ServerProvider } from "@t3tools/contracts";
 import { isTrialJob } from "./domain.ts";
@@ -10,7 +10,7 @@ import { accountStamp, connectionStamp, hash, need, unavailable } from "./guards
 
 // Consume frames while the worker is alive. A reconnect, unknown item or
 // extra turn is terminal even if a later frame would claim success.
-function textFrames() {
+function textFrames(progress?: (body: string) => void) {
   let id = "",
     reply = "",
     began = false,
@@ -30,6 +30,12 @@ function textFrames() {
         began = true;
       } else if (["item.started", "item.updated", "item.completed"].includes(event.type)) {
         if (!event.item) return false;
+        if (
+          event.type === "item.updated" &&
+          event.item.type === "agent_message" &&
+          typeof event.item.text === "string"
+        )
+          progress?.(event.item.text);
         if (event.type === "item.completed" && event.item.type === "agent_message") {
           if (typeof event.item.text !== "string" || !event.item.text) return false;
           reply = event.item.text;
@@ -51,8 +57,8 @@ function textFrames() {
 
 // One explicitly approved, single-turn text request. Never start a shell, consume
 // launch arguments from a job, or inherit tools / hooks from the user's profile.
-export function stageText(binary: string, j: Job): Worker {
-  need(["low", "medium", "high", "xhigh"].includes(j.thinking_level), unavailable);
+export function stageText(binary: string, j: Job, progress?: (body: string) => void): Worker {
+  need(["default", "low", "medium", "high", "xhigh"].includes(j.thinking_level), unavailable);
   const args = [
     "exec",
     "--ignore-user-config",
@@ -73,7 +79,9 @@ export function stageText(binary: string, j: Job): Worker {
       // selection, with no socket fallback or HTTP / stream retries.
       'model_provider="sine_openai_once"',
       'model_providers.sine_openai_once={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false,request_max_retries=0,stream_max_retries=0}',
-      "model_reasoning_effort=" + JSON.stringify(j.thinking_level),
+      ...(j.thinking_level === "default"
+        ? []
+        : ["model_reasoning_effort=" + JSON.stringify(j.thinking_level)]),
       "sandbox_workspace_write.network_access=false",
       "mcp_servers={}",
       "tools.experimental_request_user_input.enabled=false",
@@ -115,7 +123,7 @@ export function stageText(binary: string, j: Job): Worker {
     ].flatMap((flag) => ["--disable", flag]),
     "-",
   ];
-  return pipeText(j, textFrames(), {
+  return pipeText(j, textFrames(progress), {
     binary,
     args,
     cwd: j.workspace_path,
@@ -202,10 +210,8 @@ function pipeText(j: Job, frames: ReturnType<typeof textFrames>, cmd: Launch): W
   return {
     release,
     send: async (a) => {
-      need(
-        !sent && !released && authorizedSend(j, a) && !child.killed && child.exitCode === null,
-        unavailable,
-      );
+      need(!sent && authorizedSend(j, a), unavailable);
+      if (released || child.killed || child.exitCode !== null) throw beforeDelivery;
       sent = true;
       timeout = AbortSignal.timeout(300_000);
       timeout.addEventListener("abort", release, { once: true });
@@ -215,8 +221,7 @@ function pipeText(j: Job, frames: ReturnType<typeof textFrames>, cmd: Launch): W
   };
 }
 
-// In contrast to the local Codex stdin pipe, a fresh Gemini process may
-// authenticate at startup. Do not even spawn it until the claim is durable.
+// Even a local CLI can authenticate at startup. Launch only after a durable claim.
 function deferred(j: Job, launch: () => Worker): Worker {
   let used = false;
   let running: Worker | undefined;
@@ -228,41 +233,14 @@ function deferred(j: Job, launch: () => Worker): Worker {
     send(a) {
       need(!used && authorizedSend(j, a), unavailable);
       used = true;
-      running = launch();
+      try {
+        running = launch();
+      } catch {
+        throw beforeDelivery;
+      }
       return running.send(a);
     },
   };
-}
-
-export function stageGeminiText(
-  binary: string,
-  j: Job,
-  auth: { profile?: string | undefined; key?: string | undefined } = {},
-  progress?: (value: string) => void,
-) {
-  need(j.provider_id === "gemini" && !/^\s*[/!]|@/u.test(j.input_prompt), unavailable);
-  let output = "";
-  const frames = geminiFrames(j.model_id, (delta) => {
-    need(!auth.key || !(output + delta).includes(auth.key), unavailable);
-    output += delta;
-    if (!isTrialJob(j) && progress && output.includes("\n")) {
-      const complete = output.slice(0, output.lastIndexOf("\n"));
-      if (complete.trim()) progress(text(complete, 32768, true));
-    }
-  });
-  return deferred(j, () => {
-    const cmd = geminiLaunch(
-      binary,
-      ["--model", j.model_id, "--output-format", "stream-json", "--approval-mode", "plan"],
-      auth,
-    );
-    try {
-      return pipeText(j, frames, cmd);
-    } catch (error) {
-      cmd.cleanup();
-      throw error;
-    }
-  });
 }
 
 function agyFrames(model: string) {
@@ -307,7 +285,7 @@ function agyFrames(model: string) {
 export class TextProvider implements Provider {
   readonly home: string;
   private readonly binary: string;
-  preferences: () => GeminiPreferences = () => ({ gemini_path: "", auth_mode: "login" });
+
   progress?: (id: string, body: string) => void;
   private get agy() {
     return NodePath.join(this.home, "runtime/agy");
@@ -317,14 +295,15 @@ export class TextProvider implements Provider {
     this.home = home;
     this.binary = binary;
   }
+  efforts(provider: string, model: string) {
+    const entry = this.providers
+      .find((p) => p.instanceId === provider && p.driver === provider)
+      ?.models.find((m) => m.slug === model && !m.isCustom);
+    return effortControl(entry)
+      .choices.map((c) => c.id)
+      .filter((id) => ["low", "medium", "high", "xhigh"].includes(id));
+  }
   binding(provider: string, model: string): Binding | undefined {
-    if (provider === "gemini") {
-      try {
-        return resolveGemini(this.preferences(), model).binding;
-      } catch {
-        return;
-      }
-    }
     const p = this.providers.find(
       (item) => item.instanceId === provider && item.driver === provider,
     );
@@ -354,12 +333,6 @@ export class TextProvider implements Provider {
     }
   }
   prepare(j: Job) {
-    if (j.provider_id === "gemini")
-      return deferred(j, () => {
-        const { binary, auth, binding } = resolveGemini(this.preferences(), j.model_id);
-        need(sameBinding(j, binding), unavailable);
-        return stageGeminiText(binary, j, auth, (value) => this.progress?.(j.job_id, value));
-      });
     if (j.provider_id === "antigravity")
       return deferred(j, () => {
         need(sameBinding(j, this.binding(j.provider_id, j.model_id)), unavailable);
@@ -410,8 +383,7 @@ export class TextProvider implements Provider {
               "--mode",
               "plan",
               "--sandbox",
-              "--effort",
-              j.thinking_level,
+              ...(j.thinking_level === "default" ? [] : ["--effort", j.thinking_level]),
               "--model",
               j.model_id,
               "--output-format",
@@ -438,6 +410,13 @@ export class TextProvider implements Provider {
         }
       });
     need(j.provider_id === "codex", unavailable);
-    return stageText(this.binary, j);
+    return deferred(j, () => {
+      need(sameBinding(j, this.binding(j.provider_id, j.model_id)), unavailable);
+      return stageText(
+        this.binary,
+        j,
+        isTrialJob(j) ? undefined : (body) => this.progress?.(j.job_id, body),
+      );
+    });
   }
 }

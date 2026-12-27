@@ -1,4 +1,4 @@
-import { botFor } from "./domain.ts";
+import { editableBot } from "./domain.ts";
 import { invalid, need } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
@@ -46,7 +46,7 @@ export function updateUiSynth(s: BotStore, input: unknown, clock: () => number) 
   need(typeof botId === "string" && Object.keys(fields).length > 0, invalid);
   const changes = patch(fields);
   return s.tx(() => {
-    const existing = botFor(s, botId);
+    const existing = editableBot(s, botId);
     const next = { ...appearance(existing.ui_synth_json), ...changes };
     s.run("UPDATE bots SET ui_synth_json=? WHERE bot_id=?", JSON.stringify(next), botId);
     s.event("bot", botId, "appearance", clock());

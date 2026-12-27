@@ -1,6 +1,10 @@
 import CryptoKit
 import SwiftUI
 
+@MainActor final class TaskPreview: ObservableObject {
+  @Published var text = ""
+}
+
 @MainActor final class BotSlice: ObservableObject {
   // Both readers observe exactly one replacement per cursor, including on disconnect.
   let remote = RemotePairing()
@@ -17,7 +21,15 @@ import SwiftUI
     var resident = false
     var residentRepair = false
   }
-  @Published private var projection = Projection()
+  // A local selection or editor change must not redraw every other lane.
+  private(set) var trackVersion: UInt64 = 0
+  private(set) var attentionIDs = Set<String>()
+  @Published private var projection = Projection() {
+    didSet {
+      trackVersion &+= 1
+      attentionIDs = Set(tickets.map { $0["jobId"] }).union(waiting.map(\.id))
+    }
+  }
   var tickets: [SineItem] { projection.tickets }
   var ticketNotice: String { projection.ticketNotice }
   var jobs: [SineItem] { projection.jobs }
@@ -54,16 +66,17 @@ import SwiftUI
       send(model, "harness.getTrial", ["trialId": current.id])
     }
   }
-  var resident: Bool { projection.resident }
+  var resident: Bool { loaded ? projection.resident : lastResident }
   var residentRepair: Bool { projection.residentRepair }
   var blockedCount: Int { projection.blockedCount }
   var activeCount: Int { active.filter { $0["status"] != "blocked" }.count + blockedCount }
   @Published var page: SineItem?
-  @Published var detail: SineItem?
+  @Published var detail: SineItem? { didSet { if detail != nil || oldValue != nil { trackVersion &+= 1 } } }
   private var reading = ""
   private var blockedOnly = false
   @Published var draft: SkillDraft.BotSteps?
-  @Published private(set) var pending = ""
+  @Published private var writes = [String: Write]()
+  @Published private(set) var preferenceIssue = ""
   @Published private(set) var issue = ""
   @Published private(set) var granted = ""
   @Published var target = ""
@@ -73,60 +86,222 @@ import SwiftUI
   @Published var loaded = false
   @Published var info = SineItem()
   @Published var history = [SineItem]()
-  private var requestOwner = ""
-  @Published var drafts: [String:String] = [:]
-  private var pendingDraft = ""
-  private var turnRequest: (SHA256.Digest, String)?
-  private var method = ""
-  func choose(_ id: String) {
-    selectedBot = id
-    target = ""
-    clearReader()
+  let layout = WorkbenchLayout()
+  let composer = WorkbenchDrafts()
+  @Published var browser = TrackBrowser() { didSet { trackVersion &+= 1 } }
+  @Published var settingsPage: String?
+  @Published var creating = false
+  @Published var searchFocus = 0
+  @Published private(set) var canLoadOlder = false
+  let progress = TaskPreview()
+  private(set) var preview: String {
+    get { progress.text }
+    set { if progress.text != newValue { progress.text = newValue } }
   }
-  func sendTurn(_ model: SineSession, bot: SineItem, previous: String, text: String, draftKey: String) {
-    guard !text.trimmed.isEmpty else { return }
+  private var retainedBots = [SineItem]()
+  var visibleBots: [SineItem] { loaded ? bots : retainedBots }
+  var readingPositions = [String:String]()
+  var drafts: [String:String] {
+    get { composer.texts }
+    set { composer.texts = newValue }
+  }
+  private var selectedByBot = [String:String]()
+  // A completed turn is immutable. Retain only bounded, read-only transcript pages,
+  // never controls, ticket references, provider handles or partial responses.
+  private struct SavedTranscript {
+    let owner: String
+    let updatedAt: Double
+    let rows: [SineItem]
+    let hasOlder: Bool
+    let bytes: Int
+  }
+  private var transcripts = [SavedTranscript]()
+  private func rememberHistory() {
+    guard loaded, !target.isEmpty, let current = cachedJob(target),
+      current["botId"] == selectedBot, current["status"] == "completed",
+      history.last?.id == target, history.count <= 60 else { return }
+    let bytes = history.reduce(0) { $0 + $1["message"].utf8.count + $1["reply"].utf8.count }
+    guard bytes <= 512 * 1024 else { return }
+    transcripts.removeAll { $0.rows.last?.id == target }
+    transcripts.append(SavedTranscript(owner:selectedBot, updatedAt:current.number("updatedAt"),
+      rows:history, hasOlder:canLoadOlder, bytes:bytes))
+    while transcripts.count > 12 || transcripts.reduce(0, { $0 + $1.bytes }) > 2 * 1024 * 1024 {
+      transcripts.removeFirst()
+    }
+  }
+
+  func restoreHistory() -> Bool {
+    guard loaded, !target.isEmpty, let job = cachedJob(target), job["status"] == "completed",
+      job["botId"] == selectedBot, let saved = transcripts.last(where: {
+        $0.owner == selectedBot && $0.rows.last?.id == target && $0.updatedAt == job.number("updatedAt")
+      }) else { return false }
+    history = saved.rows
+    canLoadOlder = saved.hasOlder
+    return true
+  }
+  struct SentDraft {
+    let key: String, text: String, effort: String, version: String
+    let selection: Int
+  }
+  private struct Write {
+    let method: String, owner: String, resource: String
+    let draft: SentDraft?
+    let selection: Int
+  }
+  private func pending(_ resource: String) -> Bool {
+    writes.values.contains { $0.resource == resource }
+  }
+  func botBusy(_ id: String) -> Bool { pending("bot:" + id) }
+  func jobBusy(_ id: String) -> Bool { pending("job:" + id) }
+  func draftBusy(_ key: String) -> Bool { pending("draft:" + key) }
+  private func resource(_ operation: String, _ fields: DeskObject, _ draft: SentDraft?) -> String {
+    if let draft { return "draft:" + draft.key }
+    if let ticket = fields["ticketId"] as? String {
+      return "job:" + (tickets.first { $0.id == ticket }?["jobId"] ?? ticket)
+    }
+    if let id = fields["jobId"] as? String { return "job:" + id }
+    if let id = fields["botId"] as? String { return "bot:" + id }
+    if let id = fields["trialId"] as? String { return "trial:" + id }
+    return operation
+  }
+  private struct Read {
+    let method: String, owner: String, fields: DeskObject, selection: Int
+  }
+  private var reads = [String: Read]()
+  private var selection = 0
+  private var notified = [String:String]()
+  private var lastUnfinished = 0
+  private var lastResident = false
+  private func clearProjection() {
+    transcripts.removeAll()
+    if loaded { lastUnfinished = unfinishedCount; lastResident = resident; retainedBots = bots }
+    loaded = false
+    projection = Projection()
+  }
+
+  func draftKey(_ id: String, _ job: String) -> String { composer.key(id, job) }
+  func choose(_ id: String) {
+    if !selectedBot.isEmpty { selectedByBot[selectedBot] = target }
+    if id != selectedBot {
+      clearReader()
+      selectedBot = id
+      target = selectedByBot[id] ?? ""
+      _ = restoreHistory()
+    }
+    if layout.collapsed { layout.collapsed = false }
+  }
+  func newTask(_ id: String) {
+    choose(id)
+    clearReader()
+    target = ""
+    composer.newTask(id)
+  }
+  func older(_ model: SineSession) {
+    guard canLoadOlder, let first = history.first else { return }
+    send(model, "workbench.history", ["jobId": target, "beforeId": first.id])
+  }
+  func cachedJob(_ id: String) -> SineItem? {
+    if let job = jobs.first(where: { $0.id == id }) { return job }
+    if let job = detail?.child("job"), job.id == id { return job }
+    for lane in browser.lanes.values where lane.displaySet.contains(id) {
+      if let job = lane.cache[id] { return job }
+    }
+    return nil
+  }
+  func sendTurn(_ model: SineSession, bot: SineItem, previous: String, text: String,
+    draftKey: String, thinking: String = "", bodyOnly: Bool = false) {
+    guard !draftBusy(draftKey), model.online, !text.trimmed.isEmpty, bot.id == selectedBot, target == previous,
+      BotChoice.providers.contains(bot["provider"]), bot["status"] == "active",
+      draftKey == self.draftKey(bot.id, previous) else { return }
+    if !previous.isEmpty {
+      guard let job = cachedJob(previous), job["botId"] == bot.id,
+        job["status"] == "completed", job["trialId"].isEmpty, history.last?.id == previous else { return }
+    }
     var fields = bot.ownerFields
     fields["previous"] = previous
     fields["prompt"] = text.trimmed
+    fields["thinking_level"] = thinking.isEmpty ? "default" : thinking
+    if bodyOnly && !previous.isEmpty { fields["bodyOnly"] = true }
     guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
-    let fingerprint = SHA256.hash(data: data)
-    if turnRequest?.0 != fingerprint { turnRequest = (fingerprint, UUID().uuidString.lowercased()) }
-    fields["key"] = turnRequest?.1
-    pendingDraft = draftKey
-    send(model, "workbench.send", fields)
+    guard let key = composer.submissionKey(draftKey, fields: data),
+      let version = composer.submissionVersion(draftKey) else {
+      issue = "草稿未能安全保存，请核对后重试。"
+      return
+    }
+    fields["key"] = key
+    let sent = SentDraft(key:draftKey, text:text, effort:composer.efforts[draftKey] ?? "",
+      version:version, selection:selection)
+    send(model, "workbench.send", fields, draft:sent)
   }
   private var previousDispatch: (bot: String, prompt: String)?
   private var dispatchKey = UUID().uuidString.lowercased()
   var waiting: [SineItem] { jobs.filter { $0["status"] == "needs_verification" } }
   var active: [SineItem] { jobs.filter { ["running","queued","blocked"].contains($0["status"]) } }
-  var busy: Bool { !pending.isEmpty }
+  var busy: Bool { !writes.isEmpty }
+  var unfinishedCount: Int {
+    if !loaded { return lastUnfinished }
+    let ids = Set(active.map(\.id) + waiting.map(\.id) + tickets.map { $0["jobId"] })
+    return ids.count + max(0, blockedCount - active.filter { $0["status"] == "blocked" }.count)
+  }
 
   func clearReader() {
+    rememberHistory()
+    selection &+= 1
+    preview = ""
+    canLoadOlder = false
     history = []
     page = nil
     detail = nil
     reading = ""
   }
   func disconnected() {
-    loaded = false
+    reads.removeAll()
+    browser.reset()
+    clearProjection()
     info = SineItem()
     remote.clear()
     clearReader()
     comparing = false
     clearTrials()
-    pending = ""
-    projection = Projection()
+    writes.removeAll()
+    preferenceIssue = ""
     granted = ""
     draft = nil
     issue = ""
   }
   func receive(_ event: String, _ data: SineItem, model: SineSession) {
+    if event == "botPreview" {
+      guard data["jobId"] == target, let job = cachedJob(target), job["status"] == "running",
+        job.count("attempt") == data.count("attempt"), !layout.collapsed, settingsPage == nil else { return }
+      preview = data["partial"]
+      return
+    }
     if event == "botResult" {
       if remote.receive(data) { return }
-      guard busy, data["requestId"] == pending else { return }
-      pending = ""
-      issue = data["issue"]
-      guard issue.isEmpty else { return }
+      let id = data["requestId"]
+      let read = reads.removeValue(forKey: id)
+      let write = writes[id]
+      guard let method = read?.method ?? write?.method else { return }
+      let requestOwner = read?.owner ?? write?.owner ?? ""
+      if let read {
+        if ["jobs.get","jobs.list","workbench.history"].contains(method), read.selection != selection { return }
+        if !data["issue"].isEmpty {
+          clearRead(method, fields: read.fields)
+          if method != "workbench.track" { issue = data["issue"] }
+          return
+        }
+        if method == "workbench.track" { acceptPage(data, fields: read.fields, model:model); return }
+        if method == "workbench.search" { acceptSearch(data, fields: read.fields); return }
+      } else {
+        writes[id] = nil
+        let failure = data["issue"]
+        if method == "workbench.preferences" { preferenceIssue = failure }
+        if method == "workbench.move" { loadTrack(model, requestOwner) }
+        if !failure.isEmpty {
+          if write?.selection == selection || write?.draft == nil { issue = failure }
+          return
+        }
+      }
       if method == "workbench.info" {
         var fields = data.child("info").raw
         fields["id"] = requestOwner
@@ -134,18 +309,33 @@ import SwiftUI
       } else if method == "workbench.preferences" {
         send(model, "workbench.info", ["botId":""])
       } else if method == "workbench.create" {
-        if !data.id.isEmpty { choose(data.id) }
+        if !data.id.isEmpty { creating = false; choose(data.id) }
       } else if method == "bots.setStatus" {
-        if editor != nil { editor = nil }
+        if bots.first(where: { $0.id == requestOwner })?["status"] == "archived" { editor = nil }
       } else if method == "workbench.send" {
-        drafts[pendingDraft] = nil
-        turnRequest = nil
-        choose(requestOwner)
-        target = data.id
-        send(model, "workbench.history", ["jobId":target])
+        guard let sent = write?.draft, !data.id.isEmpty,
+          composer.submissionVersion(sent.key) == sent.version else { return }
+        composer.clearIfUnchanged(sent.key, text: sent.text, effort: sent.effort)
+        if selection == sent.selection && selectedBot == requestOwner && composer.texts[sent.key] == nil {
+          let continuation = !target.isEmpty
+          clearReader()
+          target = data.id
+          if continuation { send(model, "workbench.history", ["jobId": target]) }
+        }
       } else if method == "workbench.history" {
-        let rows = data.items("history")
-        if target == requestOwner && rows.last?.id == target { history = rows }
+        guard target == requestOwner else { return }
+        let rows = data.items("history").map { item -> SineItem in
+          var row = item.raw
+          row["botId"] = row["botId"] ?? selectedBot
+          return SineItem(row)
+        }
+        guard rows.allSatisfy({ $0["botId"] == selectedBot }) else { return }
+        if let before = read?.fields["beforeId"] as? String {
+          guard history.first?.id == before else { return }
+          let existing = Set(history.map(\.id))
+          history.insert(contentsOf: rows.filter { !existing.contains($0.id) }, at: 0)
+        } else if rows.last?.id == target { history = rows }
+        canLoadOlder = rows.count == 20
       } else if method == "harness.startTrial" {
         trialRequest = nil
         if comparing {
@@ -169,7 +359,8 @@ import SwiftUI
           (displayedJobs.contains(where: { $0.matchesVersion(job) }) || !displayedJobs.contains(where: { $0.id == job.id })) else { return }
         detail = response
         selectedBot = job["botId"]
-        if !job["previousId"].isEmpty { send(model, "workbench.history", ["jobId":job.id]) }
+        revealSelected(model, selectedBot)
+        if history.last?.id != job.id && (job["status"] == "completed" || !job["previousId"].isEmpty) { send(model, "workbench.history", ["jobId":job.id]) }
       } else if method == "jobs.list" {
         guard reading == "page" else { return }
         var result = data.child("page").raw
@@ -204,28 +395,44 @@ import SwiftUI
       return
     }
     if data.flag("reset") || !data["issue"].isEmpty {
+      reads.removeAll()
       remote.clear()
       clearReader()
       comparing = false
       clearTrials()
     }
     if !data["issue"].isEmpty {
-      projection = Projection()
+      writes.removeAll()
+      browser.reset()
+      clearProjection()
       issue = data["issue"]
       return
     }
-    let previous = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
+    if data.flag("reset") { transcripts.removeAll() }
+    let previous = notified
+    let oldStatus = cachedJob(target)?["status"]
     projection = Projection(tickets: data.items("tickets"), ticketNotice: data["ticketNotice"], jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
       handoffs: data.items("handoffs"), trials: data.items("trials"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
-    loaded = true
-    let current = Set(tickets.map { $0["jobId"] } + waiting.map(\.id))
-    model.app.botNotifications.update(before: previous, after: current)
+    if !loaded { loaded = true; retainedBots = []; issue = "" }
+    refreshTracks(model, reset: data.flag("reset"))
+    if cachedJob(target)?["status"] != "running" { preview = "" }
+    if let item = cachedJob(target), item["status"] == "completed", oldStatus != "completed",
+       history.last?.id != target, !target.isEmpty {
+      send(model,"workbench.history",["jobId":target])
+    }
+    notified = Dictionary(tickets.map { ($0["jobId"],$0.id) } + waiting.map { ($0.id,$0.verificationKey) },
+      uniquingKeysWith:{ _,new in new })
+    let stable = Set(previous.keys.filter { notified[$0] == nil || notified[$0] == previous[$0] })
+    model.app.botNotifications.update(before: stable, after: Set(notified.keys))
     showFinishedTrial(model)
   }
-  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:]) {
-    guard !busy, model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
+  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil) {
+    let read = ["jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
+      "harness.getTrial","harness.listTrials","skills.extractFromJob"].contains(operation)
+    let resource = resource(operation, fields, draft)
+    guard (read || !pending(resource)), model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
       !model.isAuthorizingOrConfirming else { return }
     var body = fields
     if operation == "harness.startTrial" {
@@ -248,13 +455,22 @@ import SwiftUI
       reading = "page"
       blockedOnly = fields["blocked"] as? Bool == true
     }
-    pending = UUID().uuidString.lowercased()
-    issue = ""
-    method = operation
-    requestOwner = fields["botId"] as? String ?? fields["jobId"] as? String ?? ""
+    let id = UUID().uuidString.lowercased()
+    let owner = fields["botId"] as? String ?? fields["jobId"] as? String ?? ""
+    if read {
+      reads = reads.filter { $0.value.method != operation || (operation == "workbench.track" && $0.value.owner != owner) }
+      reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection)
+    } else {
+      if operation == "workbench.preferences" { preferenceIssue = "" }
+      writes[id] = Write(method: operation, owner: owner, resource: resource, draft: draft, selection: selection)
+      issue = ""
+    }
     body["method"] = operation
-    body["requestId"] = pending
-    if !model.send("bot", body) { pending = "" }
+    body["requestId"] = id
+    if !model.send("bot", body) {
+      if read { reads[id] = nil; clearRead(operation, fields: fields) }
+      else { writes[id] = nil }
+    }
   }
   func dispatch(_ model: SineSession) {
     guard !prompt.trimmed.isEmpty, bots.contains(where: { $0.id == selectedBot }) else { return }
@@ -269,7 +485,7 @@ import SwiftUI
     return bots.contains { $0.id == task["botId"] && $0["status"] == "paused" }
   }
   func isAvailable(_ ticket: SineItem) -> Bool {
-    !isPaused(ticket) && !busy && !ticket["ref"].isEmpty && ticket.date("expires") > Date()
+    !isPaused(ticket) && !jobBusy(ticket["jobId"]) && !ticket["ref"].isEmpty && ticket.date("expires") > Date()
       && tickets.contains { $0.id == ticket.id && $0["ref"] == ticket["ref"] }
   }
   func decide(_ model: SineSession, _ ticket: SineItem, _ decision: String) {
@@ -392,12 +608,12 @@ struct BotPanel: View {
             if ["queued","running","needs_approval","blocked"].contains(job["status"]) {
               Button(job["trialId"].isEmpty ? "取消任务" : "取消本组对照") {
                 bots.send(model, "jobs.cancel", ["jobId":job.id])
-              }
+              }.disabled(bots.jobBusy(job.id))
             }
           }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
         }
       }
-    }.disabled(bots.busy || !model.online)
+    }.disabled(!model.online)
   }
   static func statusLabel(_ job: SineItem) -> String {
     if job["status"] == "blocked" && !job["statusNote"].isEmpty { return job["statusNote"] }

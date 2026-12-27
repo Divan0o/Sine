@@ -161,11 +161,26 @@ export function providerFixtures(work, team = false, options = {}) {
       team ? withComputerFixture(instrumented, computerLog, "codex", profile) : instrumented,
     );
     const textPeer = join(work, "harness-fixture.mjs");
-    if (options.bot)
-      NodeFS.copyFileSync(new URL("./harness-fixture.mjs", import.meta.url), textPeer);
+    if (options.bot) {
+      // Record only the synthetic process count and its reasoning setting.
+      const fixture = readFileSync(new URL("./harness-fixture.mjs", import.meta.url), "utf8");
+      const recorder = String.raw`import { appendFileSync as record } from "node:fs";
+record(${JSON.stringify(calls + ".exec")}, JSON.stringify(process.argv.filter(a => a.startsWith("model_reasoning_effort="))) + "\n");
+`;
+      const controlled = fixture.replace(
+        'const raw = NodeFS.readFileSync(0, "utf8");',
+        `$&
+        if (raw === "等待确认") {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+          process.exit(1);
+        }`,
+      );
+      if (controlled === fixture) throw new Error("Missing fixture stdin checkpoint");
+      writeFileSync(textPeer, recorder + controlled);
+    }
     writeFileSync(
       fake,
-      "#!/bin/zsh\n" +
+      "#!/bin/zsh -f\n" +
         (options.bot
           ? `if [[ "$1" == "exec" ]]; then
   print -r -- "$$" > .fixture-pid
@@ -213,7 +228,7 @@ fi
     writeFileSync(
       testAgy,
       [
-        "#!/bin/zsh",
+        "#!/bin/zsh -f",
         mockAgyQuota(),
         "export T3_ACP_AVAILABLE_COMMANDS=goal T3_ACP_ANTIGRAVITY_THOUGHT_LEVEL=1 T3_ACP_MCP_HTTP=1",
         'if [[ "$1" == "--version" ]]; then echo "1.6.1";exit;fi',

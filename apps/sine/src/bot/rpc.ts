@@ -24,7 +24,8 @@ import { dispatchCode } from "./codeJob.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import {
-  quickCreate,
+  createBot,
+  renameBot,
   editLink,
   reorder,
   historyOf,
@@ -32,7 +33,7 @@ import {
   setPreferences,
 } from "./workbench.ts";
 import { botFor } from "./domain.ts";
-import { geminiHealth } from "./gemini.ts";
+import { moveTask, trackPage, searchTasks } from "./taskOrder.ts";
 import { TextProvider } from "./provider.ts";
 import { knownIssues, need, safeIssue, stale } from "./guards.ts";
 
@@ -58,14 +59,16 @@ export const layer = Layer.effect(
     );
     const provider = new TextProvider(config.baseDir, binary);
     const refresh = Effect.gen(function* () {
-      provider.providers = yield* registry.refresh(ProviderDriverKind.make("codex"));
-      const agy = yield* registry
-        .refresh(ProviderDriverKind.make("antigravity"))
-        .pipe(Effect.orElseSucceed(() => []));
-      provider.providers = [
-        ...provider.providers.filter((p) => p.driver !== "antigravity"),
-        ...agy.filter((p) => p.driver === "antigravity"),
-      ];
+      // Publish a single snapshot, even if one driver is offline. Never
+      // retain the previous account's models after a failed refresh.
+      const models = (driver: "codex" | "antigravity") =>
+        registry.refresh(ProviderDriverKind.make(driver)).pipe(
+          Effect.map((rows) => rows.filter((p) => p.driver === driver)),
+          Effect.orElseSucceed(() => []),
+        );
+      const codex = yield* models("codex");
+      const agy = yield* models("antigravity");
+      provider.providers = [...codex, ...agy];
     });
     const engine = yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -78,7 +81,6 @@ export const layer = Layer.effect(
       (e) => Effect.sync(() => e?.close()),
     );
     if (!engine) return null;
-    provider.preferences = () => engine.s.settings();
     provider.progress = (id, body) => engine.stream(id, body);
     const projects = yield* projectLayers(engine.s.root, (parent) =>
       engine.s.ownsVault(parent),
@@ -138,6 +140,7 @@ export function botHandlers(
   localTransport = false,
 ) {
   const allowed =
+    localTransport &&
     session.method === "browser-session-cookie" &&
     session.subject === "one-time-token" &&
     session.scopes.includes(AuthOrchestrationOperateScope) &&
@@ -179,8 +182,20 @@ export function botHandlers(
       "workbench.create": (p) =>
         run((e) => {
           need(localTransport, stale);
-          return quickCreate(e, p.initial);
+          return createBot(e, p);
+        }),
+      "workbench.rename": (p) => run((e) => renameBot(e, p), false),
+      "workbench.track": (p) => read((e) => trackPage(e, p)),
+      "workbench.move": (p) =>
+        run((e) => {
+          moveTask(e, p);
         }, false),
+      "workbench.search": (p) => read((e) => searchTasks(e, p.query)),
+      "workbench.reconnect": (p) =>
+        run((e) => {
+          need(session.scopes.includes(AuthAccessWriteScope), stale);
+          return e.reconnectBot(p.botId, p.generation);
+        }),
       "workbench.reorder": (p) =>
         run((e) => {
           need(localTransport, stale);
@@ -199,7 +214,7 @@ export function botHandlers(
       "workbench.history": (p) =>
         read((e) => {
           need(localTransport, stale);
-          return historyOf(e, p.jobId);
+          return historyOf(e, p.jobId, p.beforeId);
         }),
       "workbench.preferences": (p) =>
         run((e) => {
@@ -212,10 +227,8 @@ export function botHandlers(
           const pref = e.s.settings();
           return {
             root: pref.bots_root,
-            binary: pref.gemini_path,
-            auth: pref.auth_mode,
+
             folder: p.botId ? e.s.vault(botFor(e.s, p.botId)) : "",
-            ...geminiHealth(pref),
           };
         }),
       "bots.list": () => read((e) => botViews(e.s)),
@@ -272,6 +285,30 @@ export function botHandlers(
       "skills.save": (input) => run((e) => saveSkill(e.s, input, e.clock())),
       "jobs.getTrackSnapshot": () => read((e) => e.trackSnapshot()),
       "jobs.listEventsSince": (input) => read((e) => e.s.events(input)),
+      "workbench.previews": () =>
+        engine
+          ? Stream.callback<{ jobId: string; partial: string; attempt: number }>(
+              (queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    const push = (jobId: string, partial: string) => {
+                      const attempt = engine.s.get<{ n: number }>(
+                        "SELECT attempt_count n FROM action_executions WHERE job_id=? AND status='executing' AND action_kind='provider.send'",
+                        jobId,
+                      )?.n;
+                      if (attempt) Queue.offerUnsafe(queue, { jobId, partial, attempt });
+                    };
+                    engine.previews.add(push);
+                    return push;
+                  }),
+                  (push) =>
+                    Effect.sync(() => {
+                      engine.previews.delete(push);
+                    }),
+                ),
+              { bufferSize: 1, strategy: "sliding" },
+            )
+          : Stream.empty,
       "jobs.subscribeDelta": (input) =>
         engine
           ? Stream.callback<ReturnType<typeof engine.s.events>>(

@@ -9,7 +9,7 @@ import {
 } from "./contacts.mjs";
 export { validateLabelText };
 import { isReadOnlyRoom, packets, resolveIssue } from "./timeline.mjs";
-import { checkRunlog, handleBot, openBots } from "./bots.mjs";
+import { checkRunlog, handleBot, openBots, refreshBots } from "./bots.mjs";
 import { rebindGoal } from "./goals.mjs";
 import { recordId } from "../../../packages/client-runtime/src/divano/migration.ts";
 import { graphemePrefix } from "../../../packages/shared/src/graphemePrefix.ts";
@@ -428,8 +428,54 @@ async function quota(c, a) {
   await c.refreshConfig();
   if (a.enabled) await c.refreshModels(id, true);
 }
+async function refreshDesktop(c, includeRoom = false) {
+  // The inbox publishes its own controlled disconnect notice on failure.
+  const bots = refreshBots(c)?.catch(() => {});
+  try {
+    const room = includeRoom && c.store.room(c.selected);
+    if (room) await c.refreshRoom(room);
+    await c.refreshConfig();
+  } finally {
+    await bots;
+  }
+}
+
 export async function handle(c, a) {
   need(c.loaded && !c.closed);
+  if (c.workbenchOnly) {
+    // Explicit surface for signed desktop clients. No legacy contact, team,
+    // dispatch, context mutation or automatic archive/recovery commands.
+    switch (a.op) {
+      case "hello":
+        c.waitingForHello = false;
+        c.lastSent = "";
+        openBots(c);
+        c.publish();
+        return;
+      case "history.list":
+        return c.historyIndex(a);
+      case "history.open":
+        return c.historyRecord(a);
+      case "network":
+        c.online = a.online === true;
+        return;
+      case "wake":
+      case "refresh": {
+        c.lastSent = "";
+        await refreshDesktop(c);
+        return;
+      }
+      case "snapshot":
+        c.lastSent = "";
+        c.publish();
+        return;
+      default:
+        need(
+          ["bot", "models", "login", "quota", "refreshQuota", "revoke"].includes(a.op),
+          "旧会话仅供查阅，请从工作台新建任务。",
+        );
+    }
+  }
   switch (a.op) {
     case "bot":
       return handleBot(c, a);
@@ -821,9 +867,7 @@ export async function handle(c, a) {
       }
       break;
     case "refresh": {
-      const r = c.store.room(c.selected);
-      if (r) await c.refreshRoom(r);
-      await c.refreshConfig();
+      await refreshDesktop(c, true);
       c.lastSent = "";
       break;
     }
@@ -866,11 +910,13 @@ export async function handle(c, a) {
         c.checking.clear();
       }
       return;
-    case "wake":
+    case "wake": {
       c.recover();
       c.maintain();
       c.later("resume", 200, () => c.queue.scan(true));
-      return c.refreshConfig();
+      await refreshDesktop(c);
+      return;
+    }
     default:
       throw localError("无法识别这项操作。");
   }

@@ -203,6 +203,7 @@ struct BotApprovalCard: View {
 
   var body: some View {
     let preview = Self.preview(ticket)
+    let level = ticket["thinking_level"] == "default" ? "模型默认" : ticket["thinking_level"]
     VStack(alignment: .leading, spacing: compact ? 6 : 12) {
       if compact {
         HStack {
@@ -213,7 +214,7 @@ struct BotApprovalCard: View {
         Text(verbatim:ticket["title"]).font(.headline).lineLimit(1)
         ScrollView {
           VStack(alignment:.leading,spacing:5) {
-            Text(verbatim:ticket["provider"] + "  " + ticket["model"] + "  " + ticket["rationale"]).foregroundStyle(Ink.sub)
+            Text(verbatim:ticket["provider"] + "  " + ticket["model"] + (level.isEmpty ? "" : " · 思考 " + level) + "  " + ticket["rationale"]).foregroundStyle(Ink.sub)
             Text(verbatim:ticket["prompt"]).textSelection(.enabled)
           }.frame(maxWidth:.infinity,alignment:.leading)
         }
@@ -242,6 +243,10 @@ struct BotApprovalCard: View {
         Text(verbatim: ReplyCardView.endpointSummary(
         displayName: nil, member: ticket["provider"].or("codex"), model: ticket["model"],
         route: ticket["provider"].or("codex") + ":" + ticket["model"], models: model.models))
+      }
+      if !level.isEmpty {
+        Text(verbatim: "思考强度 · " + level)
+          .font(.callout.weight(.medium))
       }
       if bots.isPaused(ticket) {
         Text("Bot 已暂停。恢复运行后才能处理此审批。").foregroundStyle(Ink.warning)

@@ -16,7 +16,9 @@ import { claimAction, settle } from "./ledger.ts";
 import { hash, invalid, need, stale, text } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
-function receiptData(receipt: Receipt | undefined) {
+// Only a local worker that has not attempted an input write may attest this.
+export const beforeDelivery = new Error("未提交任务。");
+function receiptData(receipt: Receipt | undefined, effort?: string) {
   if (
     !receipt ||
     (receipt.outcome !== "success" && receipt.outcome !== "failed") ||
@@ -31,7 +33,12 @@ function receiptData(receipt: Receipt | undefined) {
       reply = "回复包含敏感内容或无效字符，未保存正文。";
     }
   }
-  return JSON.stringify({ id: receipt.id, outcome: receipt.outcome, reply });
+  return JSON.stringify({
+    id: receipt.id,
+    outcome: receipt.outcome,
+    reply,
+    thinking_level: effort,
+  });
 }
 
 export class Executions {
@@ -107,7 +114,7 @@ export class Executions {
       need(a.status === "executing" || a.status === "outcome_unknown", stale);
       const now = this.clock();
       const j = jobFor(s, a.job_id);
-      const data = receiptData(receipt);
+      const data = receiptData(receipt, j.thinking_level);
       if (!settle(s, j, a, now, data ?? null, receipt?.outcome === "success")) return false;
       if (j.status === "running" || j.status === "blocked" || j.status === "needs_verification") {
         if (!data && j.status !== "needs_verification")
@@ -189,8 +196,26 @@ export class Executions {
     let receipt: Receipt | undefined;
     try {
       receipt = await this.prepare(j).send(a);
-    } catch {
-      /* An exception cannot prove non-delivery. */
+    } catch (error) {
+      if (error === beforeDelivery) {
+        this.s.tx(() => {
+          if (
+            this.s.run(
+              "UPDATE action_executions SET status='cancelled',updated_at=? WHERE action_id=? AND status='executing' AND attempt_count=?",
+              this.clock(),
+              a.action_id,
+              a.attempt_count,
+            )
+          ) {
+            this.s.event("action", a.action_id, "not_sent", this.clock());
+            const current = jobFor(this.s, id);
+            if (current.status === "running")
+              transition(this.s, current, "failed", this.clock(), "not_sent");
+          }
+        });
+        return;
+      }
+      // Any other exception cannot prove non-delivery.
     } finally {
       this.release(id);
     }

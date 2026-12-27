@@ -73,7 +73,7 @@ NodeTest.test(
     for (let turn = 0; turn < 2; turn++) {
       const s = new BotStore(home);
       try {
-        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 4);
+        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 5);
         NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
         NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
         NodeAssert.equal(s.get("SELECT evo_enabled FROM bots").evo_enabled, 0);
@@ -100,13 +100,13 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "empty v4 initializes all dependencies and directly dispatches a manual job",
+  "empty v5 initializes all dependencies and directly dispatches a manual job",
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
       s = e.s;
     const before = s.get("PRAGMA user_version");
-    NodeAssert.equal(before.user_version, 4);
+    NodeAssert.equal(before.user_version, 5);
     for (const [p, n] of Object.entries({
       foreign_keys: 1,
       busy_timeout: 4000,
@@ -124,6 +124,7 @@ NodeTest.test(
       [
         "action_executions",
         "approval_tickets",
+        "bot_creations",
         "bot_folders",
         "bot_routines",
         "bot_skills",
@@ -135,6 +136,8 @@ NodeTest.test(
         "runlog_entries",
         "task_links",
         "task_numbers",
+        "task_order",
+        "task_order_revisions",
         "workbench_settings",
       ],
     );
@@ -1278,10 +1281,10 @@ NodeTest.test(
       e.configure({ ...settings, controlled: true, sandbox: true }, f.botId, 1),
     );
     NodeAssert.throws(() => e.configure({ ...settings, thinking_level: "other" }, f.botId, 1));
-    e.configure({ ...settings, controlled: true, thinking_level: "high", fanout: 7 }, f.botId, 1);
+    e.configure({ ...settings, controlled: true, fanout: 7 }, f.botId, 1);
     const bot = e.snapshot().bots[0];
     NodeAssert.equal(bot.tier, "L2_CONTROLLED");
-    NodeAssert.equal(bot.thinking_level, "high");
+    NodeAssert.equal(bot.thinking_level, "medium");
     NodeAssert.equal(bot.generation, 2);
     NodeAssert.equal(bot.fanout, 7);
     NodeAssert.equal(f.job(id).status, "cancelled");
@@ -1304,7 +1307,7 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "budget and reasoning changes require current authority while mute preserves a pending ticket",
+  "budget changes require current authority, reasoning is frozen per task while mute preserves a pending ticket",
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
@@ -1320,11 +1323,11 @@ NodeTest.test(
     e.configure({ ...settings, fanout: 6 }, botId, 1);
     NodeAssert.equal(e.snapshot().bots[0].generation, 2);
     NodeAssert.throws(() => e.configure({ ...settings, sandbox: true }, botId, 1));
-    e.configure({ ...settings, thinking_level: "high" }, botId, 2);
+    NodeAssert.throws(() => e.configure({ ...settings, thinking_level: "high" }, botId, 2));
     const data = e.snapshot().bots[0];
-    NodeAssert.equal(data.generation, 3);
+    NodeAssert.equal(data.generation, 2);
     NodeAssert.equal(data.fanout, 6);
-    NodeAssert.equal(data.thinking_level, "high");
+    NodeAssert.equal(data.thinking_level, "medium");
   },
 );
 
@@ -1951,7 +1954,7 @@ NodeTest.test(
     await approveLive(e, source);
     const skillId = saveSkill(e.s, extract(e.s, source), f.now);
     const id = r.upsert(plan(f, { skillId }));
-    e.configure({ ...settings, thinking_level: "high" }, f.botId, 1);
+    e.configure({ ...settings, fanout: 5 }, f.botId, 1);
     const old = r.list()[0];
     NodeAssert.equal(old.paused_reason, "revoked");
     NodeAssert.throws(() => r.setEnabled(id, true));

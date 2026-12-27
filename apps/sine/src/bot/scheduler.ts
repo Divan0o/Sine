@@ -1,3 +1,4 @@
+import { editableBot } from "./domain.ts";
 import { NodeCrypto } from "./platform.ts";
 import { botFor, type Bot } from "./domain.ts";
 import { directory, protocolUUID, invalid, need, stale, text } from "./guards.ts";
@@ -73,7 +74,7 @@ export class Routines {
     const { botId, enabled, queued_job_policy } = input;
     need(["cancel_queued", "drain"].includes(queued_job_policy), invalid);
     s.tx(() => {
-      const b = botFor(s, botId);
+      const b = editableBot(s, botId);
       need(b.status === "active" && input.generation === b.auth_generation, stale);
       const now = clock();
       const meta = { operator: "desktop", scope: botId, effective_at: now, queued_job_policy };
@@ -101,7 +102,7 @@ export class Routines {
     const { s, clock } = this.engine;
     const id = p.id ?? NodeCrypto.randomUUID();
     s.tx(() => {
-      const b = botFor(s, p.botId);
+      const b = editableBot(s, p.botId);
       need(b.status === "active" && b.auth_generation === p.generation, stale);
       if (p.id !== undefined) {
         const previous = this.rule(id);

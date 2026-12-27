@@ -78,7 +78,7 @@ extension BotSlice {
     send(model,"jobs.list", fields)
   }
   func readJob(_ model: SineSession, _ job: SineItem) {
-    guard !busy, !job.id.isEmpty, displayedJobs.contains(where: { $0.matchesVersion(job) }) else { return }
+    guard !job.id.isEmpty, cachedJob(job.id)?.matchesVersion(job) == true || displayedJobs.contains(where: { $0.matchesVersion(job) }) else { return }
     detail = nil
     target = job.id
     send(model,"jobs.get",["jobId":job.id])

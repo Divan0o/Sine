@@ -3,7 +3,7 @@ import AppKit
 // Reserve only native panel shortcuts. Text editing stays with the first responder.
 @MainActor final class WorkbenchWindow: NSWindow {
   enum PanelCommand: String {
-    case group = "n"
+    case bot = "n"
     case form = "f"
     case computer = "c"
     case notes = "k"
@@ -21,11 +21,12 @@ import AppKit
     guard event.type == .keyDown, let desk = delegate as? Workbench,
       let command = PanelCommand.match(
         event.charactersIgnoringModifiers, flags: event.modifierFlags),
+      (firstResponder as? NSTextView)?.hasMarkedText() != true,
       attachedSheet == nil || command == .pause
     else { return super.performKeyEquivalent(with: event) }
     if event.isARepeat { return true }
     switch command {
-    case .group: desk.newGroup()
+    case .bot: desk.createBot()
     case .form: desk.showPrivateForm()
     case .computer: desk.showComputer()
     case .notes: desk.showKnowledge()
@@ -66,17 +67,13 @@ extension Workbench {
       keyEquivalent: "q")
     let work = menu("工作台")
     for (title, action, key) in [
-      ("新话题", #selector(newRoom), "n"), ("搜索助手、群聊与话题…", #selector(searchTopics), "k"),
-      ("进行中", #selector(board), "1"),
-      ("全部话题", #selector(team), "2"), ("团队与流程…", #selector(teams), "5"),
+      ("新任务", #selector(startTask), "n"), ("搜索 Bot 或任务…", #selector(searchTasks), "k"),
       ("放大文字", #selector(magnify), "="), ("缩小文字", #selector(reduce), "-"),
       ("还原字号", #selector(resetScale), "0"),
     ] { work.addItem(withTitle: title, action: action, keyEquivalent: key).target = self }
-    let group = work.addItem(withTitle: "新群聊…", action: #selector(newGroup), keyEquivalent: "n")
-    group.keyEquivalentModifierMask = [.command, .shift]
-    group.target = self
-    work.addItem(withTitle: "新助手…", action: #selector(newAssistant), keyEquivalent: "").target =
-      self
+    let bot = work.addItem(withTitle: "新建 Bot…", action: #selector(createBot), keyEquivalent: "n")
+    bot.keyEquivalentModifierMask = [.command, .shift]
+    bot.target = self
     work.addItem(.separator())
     let form = work.addItem(
       withTitle: "安全表单…", action: #selector(showPrivateForm), keyEquivalent: "f")
@@ -135,20 +132,12 @@ extension Workbench {
   }
   @objc func help() {
     tell(
-      "在对话里工作",
+      "使用 Sine 工作台",
       """
-      点「新助手」取名后按回车。点侧栏继续聊天，点标题切换话题。
-
-      选择助手、模型和项目，按回车发送。换行用 ⇧↩。工具审批、追问和最终答复留在原对话。
-
-      输入 / 或点「＋」打开内置技能。用 ↑↓ 选择，回车打开，Esc 收起。安装检查、主持等在「更多工具」。收件人由你选择。
-
-      输入框的圆环显示上下文用量。左下角的圆环显示剩余额度。点「设置 → 内置技能」调整常用顺序和历史轮数。
-
-      ⇧⌘F 安全表单　⇧⌘C 电脑与权限　⌥⌘. 暂停操作
-      ⌘N 新话题　⇧⌘N 新群聊　⌘K 搜索　⌘2 全部话题
-      ⌘5 团队与流程　⇧⌘K 本地知识库
-      ⌘= 放大文字　⌘- 缩小文字　⌘0 还原
+      ⇧⌘N 新建 Bot。创建时选定厂商和模型，之后可以调整每条任务的思考强度。
+      ⌘N 在当前轨道新建任务。完成后可在同一任务上续聊。
+      ⌘K 搜索任务。拖动对话栏边缘调整宽度，双击恢复默认。
+      ⌘, 打开设置。旧会话与草稿保留在「历史记录」中。
       """)
   }
 
@@ -159,44 +148,37 @@ extension Workbench {
   @objc func magnify() { scale(session.scale + 0.1) }
   @objc func reduce() { scale(session.scale - 0.1) }
   @objc func resetScale() { scale(1) }
-  @objc func newRoom() {
-    reveal()
-    session.newRoom()
+  private var canNavigate: Bool {
+    window?.attachedSheet == nil && session.panel == nil &&
+      (window?.firstResponder as? NSTextView)?.hasMarkedText() != true
   }
-  @objc func searchTopics() {
-    guard window?.attachedSheet == nil else { return }
+  @objc func startTask() {
+    guard canNavigate else { return }
     reveal()
-    session.show("search")
+    let bots = session.botSlice
+    bots.settingsPage = nil
+    guard let bot = bots.bots.first(where: { $0.id == bots.selectedBot }) ?? bots.tracks(solo:"").first,
+      bot["status"] == "active", ["codex","antigravity"].contains(bot["provider"]) else {
+      session.note("请先选择可用的 Bot。", temporary:true)
+      return
+    }
+    bots.newTask(bot.id)
   }
-  @objc func newGroup() {
-    guard window?.attachedSheet == nil else { return }
+  @objc func searchTasks() {
+    guard canNavigate else { return }
     reveal()
-    session.show("newGroup")
+    session.botSlice.settingsPage = nil
+    session.botSlice.searchFocus &+= 1
   }
-  @objc func newAssistant() {
-    guard window?.attachedSheet == nil else { return }
+  @objc func createBot() {
+    guard canNavigate else { return }
     reveal()
-    session.startPerson()
+    session.botSlice.creating = true
   }
   @objc func settings() {
-    guard window?.attachedSheet == nil, session.panel == nil else { return }
+    guard canNavigate else { return }
     reveal()
-    session.show("settings")
-  }
-  @objc func board() {
-    guard window?.attachedSheet == nil, session.panel == nil else { return }
-    reveal()
-    session.show("running")
-  }
-  @objc func team() {
-    guard window?.attachedSheet == nil, session.panel == nil else { return }
-    reveal()
-    session.show("recent")
-  }
-  @objc func teams() {
-    guard window?.attachedSheet == nil, session.panel == nil else { return }
-    reveal()
-    session.show("teams")
+    session.botSlice.settingsPage = "通用"
   }
   enum ConnectionAction { case wait, refresh, launch, confirmRestart }
   static func connectionAction(
@@ -211,7 +193,8 @@ extension Workbench {
   @objc func restart() { requestReconnect(force: true) }
 
   private func requestReconnect(force: Bool = false) {
-    let active = busy > 0 || !apiTasks.isEmpty
+    let bots = session.botSlice
+    let active = busy > 0 || !apiTasks.isEmpty || bots.busy || bots.unfinishedCount > 0
     switch Self.connectionAction(
       waiting: waitingForView, running: service.isRunning, busy: active, force: force)
     {
@@ -222,14 +205,16 @@ extension Workbench {
       } else if !online {
         session.note("正在恢复原连接，不会重发任务或代为审批。", temporary: true)
       }
-    case .launch: reconnect()
+    case .launch: if session.botSlice.composer.flush() { reconnect() } else { tell("草稿尚未保存", session.botSlice.composer.issue) }
     case .confirmRestart:
       let title = active ? "仍有任务进行或等待审批" : "重启本机连接？"
       let detail =
         active
         ? "重启可能中断任务。不会重发任务或代为审批，请先核对当前进度。"
         : "请先核对未提交的内容。现有任务不会自动重发。"
-      if confirm(title, detail, choice: "重启连接") { reconnect() }
+      if confirm(title, detail, choice: "重启连接") {
+        if bots.composer.flush() { reconnect() } else { tell("草稿尚未保存", bots.composer.issue) }
+      }
     }
   }
 

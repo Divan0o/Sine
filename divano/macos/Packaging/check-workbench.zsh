@@ -1,0 +1,36 @@
+#!/bin/zsh
+# Build a release-optimized, ad hoc signed test executable against either source tree.
+# Example from the repository root after building SineCards in "$scratch/cards":
+#   cardBin=$(swift build --package-path divano/macos/Cards --scratch-path "$scratch/cards" -c release --show-bin-path)
+#   zsh divano/macos/Packaging/check-workbench.zsh divano/macos "$cardBin" "$scratch/bench"
+#   for size in 24 500 5000; do "$scratch/bench/run" "$size" > "$scratch/$size.jsonl"; done
+#   "$scratch/bench/run" 24 --recent --focus   # switch between two in-process windows
+#   "$scratch/bench/run" 500 --idle
+#   "$scratch/bench/run" 500 --cold  # 100 launches, first click per launch
+# To compare the old UI, supply the original divano/macos as argument one and use
+# --baseline when running. Keep the desktop unobstructed. --smoke uses 4 trials
+# or one second per idle state. --only task bot ... limits scenarios.
+# --recent projects the 32 most recent jobs and serves per-track pages. Default
+# injects all rows at once to stress the view. Missing controls, dropped clicks or
+# wrong content fail the run. --strict also fails on an exceeded performance target.
+set -euo pipefail
+[[ $# -eq 3 ]] || exit 64
+native=${1:A}
+cards=${2:A}
+output=${3:A}
+[[ -f "$native/App.swift" && -f "$cards/libSineCards.a" ]] || exit 64
+mkdir -p "$output"
+swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
+  -O -whole-module-optimization -num-threads 6 -D SINE_CHECKS -D DESK_QA \
+  -framework AppKit -I "$cards" -I "$cards/Modules" -L "$cards" -lSineCards \
+  "$native"/*.swift "${0:A:h}/CheckWorkbench.swift" -o "$output/CheckWorkbench"
+codesign --force --sign - "$output/CheckWorkbench"
+codesign --verify --strict "$output/CheckWorkbench"
+cat > "$output/run" <<'RUN'
+#!/bin/zsh
+set -eu
+home=$(mktemp -d "${0:A:h}/.home.XXXXXXXX")
+trap 'rm -rf "$home"' EXIT
+HOME="$home" CFFIXED_USER_HOME="$home" "${0:A:h}/CheckWorkbench" "$@"
+RUN
+chmod +x "$output/run"

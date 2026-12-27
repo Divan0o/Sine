@@ -42,6 +42,7 @@ function checkpoint(s: BotStore, j: Job) {
     account_stamp: j.account_stamp,
     connection_stamp: j.connection_stamp,
     model_id: j.model_id,
+    ...(j.thinking_level ? { thinking_level: j.thinking_level } : {}),
     auth_generation: j.auth_generation,
     workspace_path: path,
     device: String(stat.dev),
@@ -72,6 +73,7 @@ export function checkedHistory(s: BotStore, j: Job) {
   const saved = JSON.parse(j.checkpoint_json ?? "null");
   need(
     saved?.scope === hash(j.scope_json) &&
+      (!j.thinking_level || saved.thinking_level === j.thinking_level) &&
       saved.session_id === j.thread_id &&
       saved.objective === j.objective_digest &&
       hash(j.input_prompt) === j.objective_digest &&

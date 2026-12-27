@@ -111,7 +111,7 @@ export async function connect(link, port, lost) {
       );
       return () => controller.abort();
     };
-    return { close, request, subscribe, supportsBots: true };
+    return { close, request, subscribe, supportsBots: true, supportsPreviews: true };
   } catch (e) {
     await close();
     throw e;

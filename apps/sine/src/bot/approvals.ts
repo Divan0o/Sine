@@ -56,6 +56,7 @@ export function requestApproval(
     ...(change ? { base: change.base, target: change.target } : {}),
     session: j.thread_id,
     model: j.model_id,
+    ...(j.thinking_level ? { thinking_level: j.thinking_level } : {}),
     objective: j.objective_digest,
   });
   const title = op
@@ -172,11 +173,11 @@ export function decide(
     const t = s.get<Ticket>("SELECT * FROM approval_tickets WHERE ticket_id=?", input.ticketId);
     need(t, stale);
     const j = jobFor(s, t.job_id);
-    const { experience, modelPlan } = JSON.parse(j.scope_json);
+    const { experience, modelPlan, conversation } = JSON.parse(j.scope_json);
     const grant = t.action_kind === "harness.authorize";
     if (grant) need(modelPlan && isTrialJob(j), stale);
     const enriched = t.action_kind === "provider.send" && !!experience;
-    if (enriched || modelPlan) need(typeof request !== "function", stale);
+    if (enriched || modelPlan || conversation) need(typeof request !== "function", stale);
     if (!approved) {
       s.event("ticket", t.ticket_id, status, now);
       transition(s, j, "failed", now, "rejected");
@@ -236,6 +237,7 @@ export function decide(
               : {}),
             session: j.thread_id,
             model: j.model_id,
+            ...(j.thinking_level ? { thinking_level: j.thinking_level } : {}),
             objective: j.objective_digest,
           }),
       invalid,

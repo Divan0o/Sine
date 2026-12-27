@@ -428,10 +428,24 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if pendingTerminate { return .terminateLater }
-    if (busy > 0 && service.ownsServer) || !apiTasks.isEmpty {
+    let bots = session.botSlice
+    while !bots.composer.flush() {
+      let dialog = NSAlert()
+      dialog.messageText = "Bot 草稿尚未保存"
+      dialog.informativeText = bots.composer.issue
+      dialog.addButton(withTitle:"返回继续编辑")
+      dialog.addButton(withTitle:"重试保存")
+      dialog.addButton(withTitle:"放弃未保存的修改")
+      let result = dialog.runModal()
+      if result == .alertThirdButtonReturn { break }
+      if result != .alertSecondButtonReturn { return .terminateCancel }
+    }
+    if (busy > 0 && service.ownsServer) || !apiTasks.isEmpty || bots.busy || bots.unfinishedCount > 0 {
       let dialog = NSAlert()
       dialog.messageText = "还有任务在执行或等待审批"
-      dialog.informativeText = "退出会关闭应用启动的本机服务，可能中断未完成的任务。关闭窗口可以让工作台继续运行。"
+      dialog.informativeText = "未完成的 Bot 任务共 \(bots.unfinishedCount) 个。" +
+        (bots.busy ? "有操作正在提交，请先核对结果。" : "") +
+        (bots.resident ? "常驻服务仍将继续运行。" : "退出可能中断任务。关闭窗口可以让工作台继续运行。")
       dialog.addButton(withTitle: "继续运行")
       dialog.addButton(withTitle: "退出应用")
       if dialog.runModal() != .alertSecondButtonReturn { return .terminateCancel }

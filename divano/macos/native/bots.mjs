@@ -1,3 +1,4 @@
+import { BotReads } from "./botReads.mjs";
 import {
   trialVariants as variants,
   modelPhases as phases,
@@ -50,6 +51,7 @@ function existingRoom(c, job) {
 const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
 const jobKeys = [
+  "thinking_level",
   "shortId",
   "provider",
   "previousId",
@@ -83,6 +85,7 @@ const jobKeys = [
   "receipt",
 ];
 const ticketKeys = [
+  "thinking_level",
   "provider",
   "id",
   "jobId",
@@ -265,7 +268,12 @@ function displayJob(item) {
   if (Array.isArray(item.connections))
     job.connections = item.connections
       .filter((x) => isUUID(x.id) && /^#T-\d+$/u.test(x.shortId))
-      .map((x) => pick(x, ["id", "shortId", "input"]));
+      .map((x) => ({
+        ...pick(x, ["id", "shortId", "input"]),
+        ...(x.input === 1 && ["available", "stale", "unverified"].includes(x.sourceStatus)
+          ? { sourceStatus: x.sourceStatus }
+          : {}),
+      }));
   if (["available", "stale", "unverified"].includes(item.sourceStatus))
     job.sourceStatus = item.sourceStatus;
   if (job.trialId && job.reply) job.reply = readable(job.reply, limits.output);
@@ -302,11 +310,28 @@ export async function checkRunlog(c, rooms) {
     c.loggedThreads = new Set([...inbox.linked, ...inbox.recent]);
   }, false);
 }
+const historical = new Set([
+  "workbench.info",
+  "workbench.history",
+  "workbench.track",
+  "workbench.search",
+  "jobs.get",
+  "jobs.list",
+  "skills.extractFromJob",
+  "harness.listTrials",
+  "harness.getTrial",
+]);
 class Inbox {
+  reads = new BotReads(localError(messages.unavailable));
+  invalidateReads() {
+    this.reads.close();
+    this.reads = new BotReads(localError(messages.unavailable));
+  }
   tickets = new Map();
   linked = new Set();
   recent = [];
   tail = Promise.resolve();
+  refreshing = null;
   constructor(c) {
     this.c = c;
   }
@@ -317,6 +342,26 @@ class Inbox {
     });
     return task;
   }
+  refresh(reset = false) {
+    if (this.c.closed) return Promise.resolve();
+    if (this.refreshing) {
+      if (!reset || this.refreshing.reset) return this.refreshing.promise;
+      const next = this.refreshing.promise.then(
+        () => (this.c.closed ? undefined : this.refresh(true)),
+        () => (this.c.closed ? undefined : this.refresh(true)),
+      );
+      next.catch(() => {});
+      return next;
+    }
+    const entry = { reset, promise: null };
+    const clear = () => {
+      if (this.refreshing === entry) this.refreshing = null;
+    };
+    entry.promise = this.queue(() => this.snapshot(reset).finally(clear)).finally(clear);
+    entry.promise.catch(() => {});
+    this.refreshing = entry;
+    return entry.promise;
+  }
   async snapshot(reset = false) {
     const result = await this.c.rpc.request("jobs.getTrackSnapshot");
     if (this.c.closed) return;
@@ -325,7 +370,7 @@ class Inbox {
       messages.unavailable,
     );
     const snapshot = result.data;
-    const replace = reset || result.daemon_epoch !== this.cursor?.daemon_epoch;
+    const replace = reset || !this.stop || result.daemon_epoch !== this.cursor?.daemon_epoch;
     const next = new Map();
     let ticketNotice;
     const tickets = snapshot.tickets.flatMap((row) => {
@@ -347,12 +392,15 @@ class Inbox {
       need(isUUID(ticket.id) && isUUID(token));
       const old = replace ? null : this.tickets.get(ticket.id);
       const ref = old?.token === token ? old.ref : uuid();
-      next.set(ticket.id, { ref, token });
+      next.set(ticket.id, { ref, token, jobId: ticket.jobId });
       return [{ ...ticket, ref }];
     });
     const cursor = { daemon_epoch: result.daemon_epoch, after_seq: result.cursor_seq };
     const subscribe = !this.stop || replace;
-    if (replace) this.linked.clear();
+    if (replace) {
+      this.linked.clear();
+      if (this.cursor) this.invalidateReads();
+    }
     this.cursor = cursor;
     this.recent = snapshot.loggedThreads ?? [];
     this.c.loggedThreads = new Set([...this.linked, ...this.recent]);
@@ -378,6 +426,26 @@ class Inbox {
       this.stop?.();
       const source = {};
       this.source = source;
+      this.stopPreview?.();
+      this.stopPreview = undefined;
+      if (this.c.rpc.supportsPreviews) {
+        this.stopPreview = this.c.rpc.subscribe(
+          "workbench.previews",
+          {},
+          (frame) => {
+            if (
+              source !== this.source ||
+              this.c.closed ||
+              !isUUID(frame?.jobId) ||
+              !Number.isSafeInteger(frame.attempt) ||
+              typeof frame.partial !== "string"
+            )
+              return;
+            this.c.emit("botPreview", pick(frame, ["jobId", "attempt", "partial"]));
+          },
+          () => {},
+        );
+      }
       this.stop = this.c.rpc.subscribe(
         "jobs.subscribeDelta",
         cursor,
@@ -391,7 +459,7 @@ class Inbox {
   }
   async delta(batch) {
     const cursor = this.cursor;
-    if (batch.resync_required || batch.daemon_epoch !== cursor.daemon_epoch)
+    if (!cursor || batch.resync_required || batch.daemon_epoch !== cursor.daemon_epoch)
       return this.snapshot(true);
     if (batch.cursor_seq <= cursor.after_seq) return;
     // Events only invalidate a projection. Do not publish a partial job/ticket pair.
@@ -400,6 +468,7 @@ class Inbox {
       if (frame.seq <= seq) continue;
       if (frame.seq !== seq + 1) {
         const fill = await this.c.rpc.request("jobs.listEventsSince", cursor);
+        if (this.c.closed) return;
         if (!fill || fill.resync_required || fill.daemon_epoch !== cursor.daemon_epoch)
           return this.snapshot(true);
         for (const event of fill.events) {
@@ -413,20 +482,85 @@ class Inbox {
     return this.snapshot(seq < batch.cursor_seq);
   }
   lost(error) {
+    this.invalidateReads();
+    this.stopPreview?.();
+    this.stopPreview = undefined;
     this.stop?.();
     this.stop = undefined;
     this.source = undefined;
+    this.cursor = undefined;
     this.tickets.clear();
     this.linked.clear();
     this.recent = [];
     this.c.loggedThreads = new Set();
     if (!this.c.closed) this.c.emit("botInbox", { issue: safeIssue(error) });
   }
+  pending = new Set();
+  async write(a) {
+    // Keep metadata mutations ordered. A slow turn must not keep the
+    // projection queue or a different job's approval/cancellation waiting.
+    const job =
+      a.method === "approvals.decide"
+        ? this.tickets.get(a.ticketId)?.jobId
+        : ["jobs.cancel", "jobs.verifyUnknownAction"].includes(a.method)
+          ? a.jobId
+          : undefined;
+    const target = job ? "job:" + job : a.method === "workbench.send" ? "turn:" + a.key : null;
+    if (!target) return this.queue(() => this.act(a), false);
+    need(!this.pending.has(target), messages[0]);
+    this.pending.add(target);
+    try {
+      return await this.act(a);
+    } finally {
+      this.pending.delete(target);
+    }
+  }
   async act(a) {
     let payload;
     switch (a.method) {
       case "workbench.create":
-        payload = { initial: a.initial };
+        payload = pick(a, ["key", "name", "provider", "model", "waveform", "color"]);
+        break;
+      case "workbench.rename":
+        payload = pick(a, ["botId", "name"]);
+        break;
+      case "workbench.reconnect":
+        payload = pick(a, ["botId", "generation"]);
+        break;
+      case "workbench.track": {
+        const page = await this.c.rpc.request(
+          a.method,
+          pick(a, ["botId", "afterId", "anchorId", "revision", "limit"]),
+        );
+        need(Array.isArray(page?.jobs) && Number.isSafeInteger(page.revision), messages[0]);
+        return {
+          track: {
+            jobs: page.jobs.map(displayJob),
+            revision: page.revision,
+            afterId: page.afterId,
+          },
+        };
+      }
+      case "workbench.search": {
+        const rows = await this.c.rpc.request(a.method, { query: a.query });
+        need(Array.isArray(rows), messages[0]);
+        return {
+          matches: rows.map((row) =>
+            pick(row, [
+              "botId",
+              "id",
+              "shortId",
+              "name",
+              "status",
+              "trialId",
+              "trialRound",
+              "variant",
+            ]),
+          ),
+        };
+      }
+      case "workbench.move":
+        payload = pick(a, ["botId", "jobId", "beforeId", "revision"]);
         break;
       case "workbench.link":
         payload = pick(a, ["upstream", "downstream", "remove"]);
@@ -435,22 +569,30 @@ class Inbox {
         payload = { ids: a.ids };
         break;
       case "workbench.send":
-        payload = pick(a, ["botId", "prompt", "key", "previous", "generation"]);
+        payload = pick(a, [
+          "botId",
+          "prompt",
+          "key",
+          "previous",
+          "generation",
+          "thinking_level",
+          "bodyOnly",
+        ]);
         break;
       case "workbench.preferences":
-        payload = pick(a, ["root", "binary", "auth"]);
+        payload = pick(a, ["root"]);
         break;
       case "workbench.info": {
         const info = await this.c.rpc.request(a.method, { botId: a.botId });
         need(info, messages.unavailable);
-        return { info: pick(info, ["root", "binary", "auth", "folder", "ready", "version"]) };
+        return { info: pick(info, ["root", "folder"]) };
       }
       case "workbench.history": {
-        const rows = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        const rows = await this.c.rpc.request(a.method, pick(a, ["jobId", "beforeId"]));
         need(Array.isArray(rows), messages[0]);
         return {
           history: rows.map((row) =>
-            pick(row, ["id", "shortId", "message", "reply", "model", "provider"]),
+            pick(row, ["id", "shortId", "message", "reply", "model", "provider", "thinking_level"]),
           ),
         };
       }
@@ -582,6 +724,7 @@ class Inbox {
         need(a.beforeId === undefined || isUUID(a.beforeId), messages[0]);
         const page = await this.c.rpc.request(a.method, {
           beforeId: a.beforeId,
+          ...(a.botId ? { botId: a.botId } : {}),
           blocked: a.blocked === true,
           limit: 32,
         });
@@ -619,8 +762,6 @@ class Inbox {
         payload = { ticketId: a.ticketId, token: ticket.token, decision: a.decision };
         break;
       }
-      case "refresh":
-        return;
       default:
         throw localError(messages[0]);
     }
@@ -636,8 +777,20 @@ export function openBots(c) {
   if (!c.rpc.supportsBots || connections.has(c)) return;
   const inbox = new Inbox(c);
   connections.set(c, inbox);
-  c.extra.add(() => inbox.stop?.());
-  return inbox.queue(() => inbox.snapshot(true));
+  c.extra.add(() => {
+    inbox.stop?.();
+    inbox.stopPreview?.();
+    inbox.stop = undefined;
+    inbox.stopPreview = undefined;
+    inbox.source = undefined;
+    inbox.reads.close();
+  });
+  return inbox.refresh(true);
+}
+export function refreshBots(c) {
+  const inbox = connections.get(c);
+  if (!inbox || c.closed || c.waitingForHello || !c.rpc?.supportsBots) return;
+  return inbox.refresh();
 }
 const remoteMethods = new Set([
   "remote.getStatus",
@@ -728,31 +881,37 @@ export async function handleBot(c, a) {
   let id, issue;
   try {
     need(inbox && !c.waitingForHello, messages.unavailable);
-    id = await inbox.queue(() => inbox.act(a), false);
+    if (a.method === "refresh") {
+      await inbox.refresh();
+    } else if (historical.has(a.method)) {
+      need(a.priority === undefined || typeof a.priority === "boolean", messages[0]);
+      const priority =
+        typeof a.priority === "boolean" ? a.priority : a.method !== "workbench.track";
+      const key = JSON.stringify(
+        a,
+        Object.keys(a)
+          .filter((k) => k !== "requestId" && k !== "priority")
+          .sort(),
+      );
+      id = await inbox.reads.run(key, () => inbox.act(a), { priority });
+    } else id = await inbox.write(a);
   } catch (error) {
     issue = safeIssue(error);
   }
-  // Historical reads do not mutate or refresh the live approval projection.
-  if (
-    ![
-      "workbench.info",
-      "workbench.history",
-      "jobs.get",
-      "jobs.list",
-      "skills.extractFromJob",
-      "harness.listTrials",
-      "harness.getTrial",
-    ].includes(a.method)
-  ) {
+  if (!historical.has(a.method) && a.method !== "refresh" && inbox && !c.waitingForHello) {
     try {
-      await inbox?.queue(() => inbox.snapshot());
+      // A snapshot already in flight could predate the commit.
+      await inbox.queue(() => inbox.snapshot());
     } catch (error) {
       issue ??= safeIssue(error);
     }
   }
+  if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.info ||
+    ...(id?.track ||
+    id?.matches ||
+    id?.info ||
     id?.history ||
     id?.draft ||
     id?.detail ||

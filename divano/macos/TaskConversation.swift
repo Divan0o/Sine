@@ -5,222 +5,1053 @@ struct TaskConversation: View {
   @ObservedObject var model: SineSession
   @ObservedObject var bots: BotSlice
   let bot: SineItem
+  @ObservedObject private var progress: TaskPreview
+  @SineState private var following = true
+  @SineState private var unread = false
+  @SineState private var readingID: String?
+  init(model: SineSession, bots: BotSlice, bot: SineItem) {
+    self.model = model
+    self.bots = bots
+    self.bot = bot
+    self.progress = bots.progress
+  }
+
   @SineState private var rename = false
   @SineState private var name = ""
-  @SineState private var selection: SineItem?
+  @SineState private var readingTurn: SineItem?
+  @SineState private var bodyOnlyByDraft: [String: Bool] = [:]
+  @SineState private var pendingAnchor = ""
+  @SineState private var pendingCount = 0
+
+  private static let allowedEfforts: Set<String> = ["low", "medium", "high", "xhigh"]
+
+  private var readOnly: Bool {
+    bot["status"] == "archived" || !BotChoice.providers.contains(bot["provider"])
+  }
+  private var isExplicitNew: Bool { bots.target.isEmpty }
+
+  private var rawTargetJob: SineItem? {
+    guard !bots.target.isEmpty else { return nil }
+    if let live = bots.cachedJob(bots.target) {
+      var row = live.raw
+      if let turn = bots.history.last, turn.id == live.id {
+        for key in ["message","reply"] where !turn[key].isEmpty { row[key] = turn[key] }
+      }
+      if live["status"] == "running" && !progress.text.isEmpty { row["partial"] = progress.text }
+      return SineItem(row)
+    }
+    if let detailJob = bots.detail?.child("job"), detailJob.id == bots.target { return detailJob }
+    return nil
+  }
+
   private var job: SineItem? {
-    let item = bots.jobs.first(where: { $0.id == bots.target }) ?? bots.detail?.child("job")
-    return item?.id == bots.target && item?["botId"] == bot.id ? item : nil
+    guard let item = rawTargetJob, item["botId"] == bot.id else { return nil }
+    return item
   }
+
+  private var targetMismatch: Bool {
+    guard let raw = rawTargetJob else { return false }
+    return !raw["botId"].isEmpty && raw["botId"] != bot.id
+  }
+
+  private var canContinue: Bool {
+    guard let job else { return false }
+    return job["status"] == "completed" && job["trialId"].isEmpty
+  }
+
   private var previous: String {
-    guard let job, job["status"] == "completed", job["trialId"].isEmpty else { return "" }
-    return job.id
+    canContinue ? (job?.id ?? "") : ""
   }
-  private var draftKey: String { bot.id + "/" + (job?.id ?? "") }
-  private var draft: Binding<String> {
+
+  private var draftKey: String {
+    bots.draftKey(bot.id, bots.target)
+  }
+
+  private var bodyOnlyBinding: Binding<Bool> {
     let key = draftKey
-    return Binding(get:{ bots.drafts[key] ?? "" },set:{ bots.drafts[key] = $0 })
+    return Binding(
+      get: { bodyOnlyByDraft[key] ?? false },
+      set: { bodyOnlyByDraft[key] = $0 }
+    )
+  }
+
+  private var bodyOnlyValue: Bool {
+    bodyOnlyByDraft[draftKey] ?? false
+  }
+
+  private var matchedModel: SineItem? {
+    let provider = bot["provider"]
+    let modelId = bot["model"]
+    guard !provider.isEmpty, !modelId.isEmpty else { return nil }
+    return model.models.first { $0["member"] == provider && $0["model"] == modelId }
+  }
+
+  private var effortLevels: [SineItem] {
+    guard let matched = matchedModel else { return [] }
+    return matched.items("levels").filter { Self.allowedEfforts.contains($0.id) }
+  }
+
+  private var turns: [SineItem] {
+    var seen = Set<String>()
+    var rows = [SineItem]()
+    for item in bots.history where item["botId"] == bot.id && item.id != job?.id {
+      if seen.insert(item.id).inserted { rows.append(item) }
+    }
+    if let job, seen.insert(job.id).inserted { rows.append(job) }
+    return rows
+  }
+
+  private var upstreamEdges: [SineItem] {
+    job?.items("connections").filter { $0.count("input") == 1 } ?? []
+  }
+
+  private var validUpstreamCount: Int {
+    upstreamEdges.filter { linkStatus($0, jobs: bots.jobs).valid }.count
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      header
+      Divider()
+      contentArea
+      if readOnly {
+        Text(bot["status"] == "archived" ? "已归档 · 仅查看" : "来源已停用 · 仅查看")
+          .font(.callout).foregroundStyle(Ink.sub).padding(12)
+      } else {
+        TaskComposer(
+        model: model,
+        bots: bots,
+        composer: bots.composer,
+        bot: bot,
+        draftKey: draftKey,
+        previous: previous,
+        isExplicitNew: isExplicitNew,
+        targetLoaded: job != nil,
+        targetMismatch: targetMismatch,
+        targetJob: job,
+        hasUpstreamLinks: !upstreamEdges.isEmpty,
+        validUpstreamCount: validUpstreamCount,
+        supportedProvider: BotChoice.providers.contains(bot["provider"]),
+        online: model.online,
+        busy: bots.draftBusy(draftKey),
+        matchedModel: matchedModel,
+        effortLevels: effortLevels,
+        bodyOnly: bodyOnlyBinding
+        )
+      }
+    }
+    .frame(minWidth: 216, maxWidth: .infinity, maxHeight: .infinity)
+    .background(Ink.page)
+    .onChange(of: bot.id) { _, _ in
+      rename = false
+      name = ""
+      readingTurn = nil
+      unread = false
+      following = true
+      pendingAnchor = ""
+      pendingCount = 0
+    }
+    .sheet(item: $readingTurn) { turn in
+      ReplyReadingSheet(turn: turn)
+    }
+    .sheet(isPresented: $bots.comparing, onDismiss: { bots.clearTrials() }) {
+      HarnessSheet(model: model, bots: bots, botId: bot.id)
+    }
+  }
+
+  private var header: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 6) {
+        Circle().fill(bot.trackColor).frame(width: 8, height: 8)
+        Button {
+          name = bot["name"]
+          rename = true
+        } label: {
+          Text(verbatim: bot["name"].or("未命名 Bot"))
+            .font(.system(size: 14, weight: .semibold))
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+        .buttonStyle(.plain)
+        .disabled(readOnly)
+        .help("重命名")
+        .popover(isPresented: $rename) {
+          renamePopover
+        }
+        Spacer(minLength: 4)
+        Menu {
+          if !readOnly {
+          Button {
+            name = bot["name"]
+            rename = true
+          } label: {
+            Label("重命名…", systemImage: "pencil")
+          }
+          Button {
+            bots.newTask(bot.id)
+          } label: {
+            Label("新任务", systemImage: "square.and.pencil")
+          }
+          let saved = bots.composer.savedDrafts(for:bot.id)
+          if !saved.isEmpty {
+            Menu("未发送的草稿") {
+              ForEach(saved,id:\.self) { id in
+                Button(String((bots.drafts[id] ?? "").prefix(28))) {
+                  bots.composer.selectDraft(id,for:bot.id)
+                  bots.clearReader()
+                  bots.target = ""
+                  bots.objectWillChange.send()
+                }
+              }
+            }
+          }
+          }
+          if let job, !job["shortId"].isEmpty {
+            Button {
+              copyText(job["shortId"])
+            } label: {
+              Label("复制任务 ID (\(job["shortId"]))", systemImage: "doc.on.doc")
+            }
+          }
+          Divider()
+          Button {
+            bots.editor = bot
+            model.show("bots")
+          } label: {
+            Label("Bot 设置", systemImage: "slider.horizontal.3")
+          }.disabled(readOnly)
+          Button {
+            bots.layout.collapsed = true
+          } label: {
+            Label("收起面板", systemImage: "sidebar.right")
+          }
+        } label: {
+          Image(systemName: "ellipsis.circle")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(Ink.sub)
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("更多操作")
+        .help("更多操作")
+        SineGlyph("sidebar.right", "收起面板", size: 13) {
+          bots.layout.collapsed = true
+        }.accessibilityIdentifier("collapse-conversation")
+      }
+      HStack(spacing: 6) {
+        if let job {
+          if !job["shortId"].isEmpty {
+            Button {
+              copyText(job["shortId"])
+            } label: {
+              Label(job["shortId"], systemImage: "doc.on.doc")
+                .font(StudioInk.label)
+                .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(bot.trackColor)
+            .help("复制任务 ID")
+          }
+          Text(verbatim: BotPanel.statusLabel(job))
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.sub)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        } else if targetMismatch {
+          Text("任务不属于此 Bot")
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.warning)
+            .lineLimit(1)
+        } else if !isExplicitNew {
+          Text("载入任务中…")
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.sub)
+            .lineLimit(1)
+        } else {
+          Text("新任务")
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.sub)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 4)
+        if !isExplicitNew && !readOnly {
+          Button("新任务") { bots.newTask(bot.id) }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(bot.trackColor)
+            .fixedSize()
+        }
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+  }
+
+  private var renamePopover: some View {
+    HStack(spacing: 8) {
+      TextField("Bot 名称", text: $name)
+        .sineField()
+        .frame(width: 170)
+        .onSubmit { saveRename() }
+      Button("保存") { saveRename() }
+        .disabled(!BotChoice.validName(name) || bots.botBusy(bot.id) || !model.online)
+    }
+    .padding(12)
+  }
+
+  private func saveRename() {
+    let trimmed = name.trimmed
+    guard BotChoice.validName(trimmed), !bots.botBusy(bot.id), model.online else { return }
+    bots.send(model, "workbench.rename", ["botId": bot.id, "name": trimmed])
+    rename = false
+  }
+
+  private var contentArea: some View {
+    // Keep one scroll container when crossing between an empty and a populated lane.
+    historyStream.overlay {
+      if isExplicitNew || targetMismatch { emptyState }
+    }
+  }
+
+  @ViewBuilder
+  private var emptyState: some View {
+    if isExplicitNew {
+      VStack(spacing: 10) {
+        ScopeView(waveform: bot.synth["waveform"], tint: bot.trackColor, animate: false)
+          .frame(width: 64, height: 32)
+        Text("开始一项任务")
+          .font(.system(size: 15, weight: .semibold))
+        Text("在下方输入目标。外发前，你可以核对全文。")
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.sub)
+          .multilineTextAlignment(.center)
+      }
+      .padding(14)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if targetMismatch {
+      VStack(spacing: 10) {
+        Image(systemName: "exclamationmark.triangle")
+          .foregroundStyle(Ink.warning)
+        Text("当前选中的任务不属于此 Bot。")
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.sub)
+          .multilineTextAlignment(.center)
+        Button("开始新任务") { bots.newTask(bot.id) }
+          .buttonStyle(QuietButton())
+      }
+      .padding(14)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+
+  private var historyStream: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 14) {
+          if !isExplicitNew && !targetMismatch {
+          if bots.canLoadOlder {
+            Button {
+              pendingAnchor = turns.first?.id ?? ""
+              pendingCount = turns.count
+              bots.older(model)
+            } label: {
+              HStack(spacing: 6) {
+                if bots.busy && !pendingAnchor.isEmpty {
+                  ProgressView().controlSize(.mini)
+                }
+                Text("加载更早记录")
+              }
+              .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(QuietButton(hot: true))
+            .disabled(bots.busy || !model.online)
+          }
+          if let job {
+            TaskLinks(
+              model: model,
+              bots: bots,
+              job: job,
+              canContinue: canContinue,
+              bodyOnly: bodyOnlyValue,
+              validUpstreamCount: validUpstreamCount
+            ).disabled(readOnly)
+          } else {
+            missingTargetNotice
+          }
+          ForEach(turns) { turn in
+            turnView(turn)
+              .id(turn.id)
+          }
+          if let job {
+            jobFooter(job)
+          }
+          }
+          Color.clear.frame(height:1).id("conversation-bottom")
+            .onAppear { following = true; unread = false }
+            .onDisappear { following = false }
+        }
+        .scrollTargetLayout()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
+      }
+      .scrollPosition(id:$readingID,anchor:.top)
+      .onChange(of:readingID) { _,id in
+        if let id, !bots.target.isEmpty, turns.contains(where:{ $0.id == id }) {
+          bots.readingPositions[bots.target] = id
+        }
+      }
+      .onChange(of:progress.text) { _,text in
+        guard !text.isEmpty else { return }
+        if following { proxy.scrollTo("conversation-bottom",anchor:.bottom) }
+        else { unread = true }
+      }
+      .overlay(alignment:.bottom) {
+        if unread {
+          Button("有新内容 ↓") { proxy.scrollTo("conversation-bottom",anchor:.bottom); unread = false }
+            .padding(6).background(Ink.chip,in:Capsule())
+        }
+      }
+      .onAppear {
+        if pendingAnchor.isEmpty, let id = bots.readingPositions[bots.target] ?? job?.id {
+          let selected = draftKey
+          DispatchQueue.main.async {
+            guard selected == bots.draftKey(bots.selectedBot, bots.target) else { return }
+            proxy.scrollTo(id, anchor: .top)
+          }
+        }
+      }
+      .onChange(of: bots.target) { _, _ in
+        unread = false
+        pendingAnchor = ""
+        pendingCount = 0
+        if let id = bots.readingPositions[bots.target] ?? job?.id {
+          let selected = draftKey
+          DispatchQueue.main.async {
+            guard selected == bots.draftKey(bots.selectedBot, bots.target) else { return }
+            proxy.scrollTo(id, anchor: .top)
+          }
+        }
+      }
+      .onChange(of: turns.map(\.id)) { _, ids in
+        guard !pendingAnchor.isEmpty else { return }
+        if ids.count > pendingCount, ids.contains(pendingAnchor) {
+          let anchor = pendingAnchor
+          pendingAnchor = ""
+          pendingCount = 0
+          let selected = draftKey
+          DispatchQueue.main.async {
+            guard selected == bots.draftKey(bots.selectedBot, bots.target) else { return }
+            proxy.scrollTo(anchor, anchor: .top)
+          }
+        }
+      }
+      .onChange(of: bots.busy) { _, isBusy in
+        if !isBusy && !pendingAnchor.isEmpty && !bots.canLoadOlder {
+          pendingAnchor = ""
+          pendingCount = 0
+        }
+      }
+    }
+  }
+
+  private var missingTargetNotice: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        if bots.busy { ProgressView().controlSize(.mini) }
+        Text(bots.busy ? "正在读取任务详情…" : "尚未取得此任务详情，草稿仍保持在当前任务。")
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.sub)
+      }
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          reloadTargetButton
+          newTaskButton
+        }
+        VStack(alignment: .leading, spacing: 6) {
+          reloadTargetButton
+          newTaskButton
+        }
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Ink.chip, in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  private var reloadTargetButton: some View {
+    Button("重新读取") {
+      guard !bots.target.isEmpty else { return }
+      bots.send(model, "jobs.get", ["jobId": bots.target])
+    }
+    .buttonStyle(QuietButton(pad: 6))
+    .disabled(bots.busy || !model.online || bots.target.isEmpty)
+  }
+
+  private var newTaskButton: some View {
+    Button("新任务") { bots.newTask(bot.id) }
+      .buttonStyle(QuietButton(pad: 6))
+  }
+
+  private func turnView(_ turn: SineItem) -> some View {
+    let promptText = turn["message"].or(turn["prompt"])
+    let replyText = turn["reply"].or(turn["partial"])
+    let isLong = replyText.count > 235 || replyText.filter { $0 == "\n" }.count > 6
+    let streaming = ["running", "queued"].contains(turn["status"])
+    return VStack(alignment: .leading, spacing: 8) {
+      if !promptText.isEmpty {
+        HStack {
+          Spacer(minLength: 14)
+          Text(verbatim: promptText)
+            .font(.system(size: 13))
+            .padding(9)
+            .background(Ink.chip, in: RoundedRectangle(cornerRadius: 10))
+            .textSelection(.enabled)
+        }
+      }
+      HStack(spacing: 6) {
+        Text(verbatim: [turn["shortId"], turn["provider"], turn["model"], turn["thinking_level"]].filter { !$0.isEmpty }.joined(separator: " · "))
+          .font(StudioInk.label)
+          .foregroundStyle(Ink.sub)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 2)
+        if !replyText.isEmpty {
+          SineGlyph("arrow.up.left.and.arrow.down.right", "独立窗口阅读", size: 11) {
+            readingTurn = turn
+          }
+        }
+      }
+      if !replyText.isEmpty {
+        MessageText(value: replyText, font: 13.5, expand: streaming || !isLong)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if isLong {
+          Button {
+            readingTurn = turn
+          } label: {
+            Label("全宽阅读", systemImage: "arrow.up.left.and.arrow.down.right")
+              .font(.system(size: 12, weight: .medium))
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(bot.trackColor)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .textSelection(.enabled)
+  }
+
+  private func jobFooter(_ job: SineItem) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Divider()
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          Text(verbatim: BotPanel.statusLabel(job))
+            .font(.system(size: 12, weight: .medium))
+          Spacer(minLength: 4)
+          attentionAndCancelButtons(job)
+        }
+        VStack(alignment: .leading, spacing: 6) {
+          Text(verbatim: BotPanel.statusLabel(job))
+            .font(.system(size: 12, weight: .medium))
+          attentionAndCancelButtons(job)
+        }
+      }
+      if !job["artifact"].isEmpty {
+        Text(verbatim: "产物 · " + job["artifact"])
+          .font(.system(size: 12))
+          .textSelection(.enabled)
+      }
+      if !job["receipt"].isEmpty {
+        Text(verbatim: job.receiptLabel)
+          .font(.caption)
+          .foregroundStyle(Ink.sub)
+      }
+      if !job["trialId"].isEmpty || job.usableTrialSource(for: bot.id) {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) { trialButtons(job) }
+          VStack(alignment: .leading, spacing: 6) { trialButtons(job) }
+        }
+      }
+      if ["completed", "failed", "needs_verification"].contains(job["status"]) {
+        JobEvidenceSection(model: model, bots: bots, job: job)
+          .id(job.verificationKey)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private func attentionAndCancelButtons(_ job: SineItem) -> some View {
+    if bots.needsAttention(job.id) {
+      Button("查看并确认") { model.showBotReader("botInbox") }
+        .buttonStyle(QuietButton(hot: true, pad: 6))
+    }
+    if ["running", "queued", "needs_approval", "blocked"].contains(job["status"]) && job["trialId"].isEmpty {
+      Button("取消任务") {
+        bots.send(model, "jobs.cancel", ["jobId": job.id])
+      }
+      .buttonStyle(QuietButton(pad: 6))
+      .disabled(bots.jobBusy(job.id) || !model.online)
+    }
+  }
+
+  @ViewBuilder
+  private func trialButtons(_ job: SineItem) -> some View {
+    if job.canImprove(with:bot) {
+      Button("改进回答…") {
+        var fields = HarnessEngine.model.input("", jobId: job.id, adopt: "auto")
+        fields.merge(bot.ownerFields) { _, value in value }
+        fields["once"] = true
+        fields["target"] = "EXPERIENCE.md"
+        fields["mode"] = "parallel"
+        fields["k"] = 1
+        bots.send(model, "harness.startTrial", fields)
+      }
+      .help(HarnessEngine.model.cost(1, readOnly: bot.trackGate == .read))
+      .disabled(bots.jobBusy(job.id) || !model.online)
+    }
+    Button("对照记录") {
+      bots.comparing = true
+      bots.send(model, "harness.listTrials", ["botId": bot.id])
+    }
+    .disabled(!model.online)
+  }
+}
+
+private struct JobEvidenceSection: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let job: SineItem
+  @SineState private var expanded = false
+
+  var body: some View {
+    DisclosureGroup("执行记录", isExpanded: $expanded) {
+      if bots.busy && bots.evidence(for: job) == nil {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.mini)
+          Text("正在读取执行记录…")
+            .font(.caption)
+            .foregroundStyle(Ink.sub)
+        }
+        .padding(.vertical, 4)
+      }
+      JobEvidence(model: model, bots: bots, job: job)
+        .padding(.top, 4)
+    }
+    .font(.system(size: 12, weight: .medium))
+    .onChange(of: expanded) { _, open in
+      if open && bots.evidence(for: job) == nil && !bots.busy && model.online {
+        bots.readJob(model, job)
+      }
+    }
+  }
+}
+
+private struct TaskComposer: View {
+  let model: SineSession
+  let bots: BotSlice
+  @ObservedObject var composer: WorkbenchDrafts
+  let bot: SineItem
+  let draftKey: String
+  let previous: String
+  let isExplicitNew: Bool
+  let targetLoaded: Bool
+  let targetMismatch: Bool
+  let targetJob: SineItem?
+  let hasUpstreamLinks: Bool
+  let validUpstreamCount: Int
+  let supportedProvider: Bool
+  let online: Bool
+  let busy: Bool
+  let matchedModel: SineItem?
+  let effortLevels: [SineItem]
+  @Binding var bodyOnly: Bool
+
+  private var textBinding: Binding<String> {
+    let key = draftKey
+    return Binding(
+      get: { composer.texts[key] ?? "" },
+      set: { composer.texts[key] = $0 }
+    )
+  }
+
+  private var currentText: String { composer.texts[draftKey] ?? "" }
+  private func submit() {
+    guard !sendDisabled else { return }
+    bots.sendTurn(model,bot:bot,previous:previous,text:currentText,draftKey:draftKey,
+      thinking:effectiveEffort,bodyOnly:bodyOnly)
+  }
+  private var storedEffort: String { composer.efforts[draftKey] ?? "" }
+  private var effectiveEffort: String {
+    effortLevels.contains(where: { $0.id == storedEffort }) ? storedEffort : ""
+  }
+
+  private var inactive: Bool { bot["status"] != "active" }
+  private var modelOffline: Bool { !online || matchedModel == nil }
+  private var canContinueTarget: Bool {
+    guard let targetJob else { return false }
+    return targetJob["status"] == "completed" && targetJob["trialId"].isEmpty && bots.history.last?.id == targetJob.id
+  }
+  private var canSendTarget: Bool { isExplicitNew || canContinueTarget }
+
+  private var sendDisabled: Bool {
+    !supportedProvider
+      || inactive
+      || (!storedEffort.isEmpty && effectiveEffort.isEmpty)
+      || modelOffline
+      || !canSendTarget
+      || busy
+      || currentText.trimmed.isEmpty
+      || currentText.utf16.count > 4096
+  }
+
+  private var effortDisabled: Bool {
+    !supportedProvider || inactive || modelOffline || busy || effortLevels.isEmpty
+  }
+
+  private var placeholder: String {
+    if !supportedProvider { return "当前来源暂不支持" }
+    if inactive { return "Bot 已暂停，可先起草" }
+    if isExplicitNew { return "输入新任务…" }
+    if targetMismatch { return "当前任务不属于此 Bot" }
+    if !targetLoaded { return "载入中，可先起草…" }
+    if !canContinueTarget { return "当前任务不可继续，可先起草" }
+    return "继续对话…"
+  }
+
+  private var statusHint: String {
+    if !supportedProvider { return "来源已停用 · 仅查看" }
+    if !composer.issue.isEmpty { return composer.issue }
+    if !storedEffort.isEmpty && effectiveEffort.isEmpty { return "原思考强度不可用，请重新选择。" }
+    if inactive { return bot["status"] == "paused" ? "Bot 已暂停，可先编辑草稿" : "Bot 未启用，可先编辑草稿" }
+    if !online { return "连接已断开，草稿已保留" }
+    if matchedModel == nil { return "当前模型离线，可先编辑草稿" }
+    if targetMismatch { return "任务不属于此 Bot，无法发送" }
+    if !isExplicitNew && !targetLoaded { return "任务详情尚未载入，暂不可发送" }
+    if let targetJob, !targetJob["trialId"].isEmpty { return "对照任务不可继续，请点新任务" }
+    if let targetJob, targetJob["status"] != "completed" {
+      return "任务\(BotPanel.statusLabel(targetJob))，暂不可继续"
+    }
+    if currentText.utf16.count > 4096 { return "已超出 4096 字符上限" }
+    if isExplicitNew {
+      return bodyOnly ? "仅发正文 · 外发必审" : "外发必审"
+    }
+    if bodyOnly {
+      return "仅发正文（不附带历史与上游摘要）· 外发必审"
+    }
+    if validUpstreamCount > 0 {
+      return "可引用 \(validUpstreamCount) 条上游摘要 · 以审批预览为准"
+    }
+    if hasUpstreamLinks {
+      return "上游摘要待核验 · 可选择仅发正文"
+    }
+    return "含历史摘要 · 外发必审"
+  }
+
+  private var effortLabel: String {
+    if let found = effortLevels.first(where: { $0.id == effectiveEffort }) {
+      return found["name"].or(found.id)
+    }
+    return matchedModel?["automatic"].or("默认") ?? "默认"
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      DraftInput(text:textBinding, identity:draftKey, placeholder:placeholder, composer:composer, submit:submit)
+        .frame(minHeight:36,maxHeight:96)
+      HStack(spacing: 5) {
+        if let icon = bot["provider"] == "codex" ? LocalIcons.codex : bot["provider"] == "antigravity" ? LocalIcons.agy : nil {
+          Image(nsImage: icon)
+            .renderingMode(.original)
+            .resizable()
+            .frame(width: 14, height: 14)
+        }
+        Text(verbatim: bot["model"].or("未配置模型"))
+          .font(.system(size: 11.5))
+          .foregroundStyle(matchedModel == nil ? Ink.warning : Ink.sub)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 4)
+        Menu {
+          Button {
+            composer.efforts[draftKey] = ""
+          } label: {
+            let title = matchedModel?["automatic"].or("模型默认") ?? "模型默认"
+            if effectiveEffort.isEmpty {
+              Label(title, systemImage: "checkmark")
+            } else {
+              Text(verbatim: title)
+            }
+          }
+          ForEach(effortLevels) { level in
+            Button {
+              composer.efforts[draftKey] = level.id
+            } label: {
+              let title = level["name"].or(level.id)
+              if level.id == effectiveEffort {
+                Label(title, systemImage: "checkmark")
+              } else {
+                Text(verbatim: title)
+              }
+            }
+          }
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "brain")
+            Text(verbatim: effortLevels.isEmpty ? "默认" : effortLabel)
+              .lineLimit(1)
+          }
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(effortDisabled)
+        .accessibilityLabel("思考强度")
+        .help(effortLevels.isEmpty ? "当前模型使用默认思考强度" : "选择思考强度")
+      }
+      Text(verbatim: statusHint)
+        .font(.system(size: 11))
+        .foregroundStyle(currentText.utf16.count > 4096 || !supportedProvider || inactive || modelOffline || targetMismatch ? Ink.warning : Ink.sub)
+        .fixedSize(horizontal: false, vertical: true)
+      HStack(spacing: 6) {
+        Toggle("仅发正文", isOn: $bodyOnly)
+          .disabled(isExplicitNew)
+          .toggleStyle(.checkbox)
+          .controlSize(.small)
+          .font(.system(size: 11.5))
+          .help("开启后仅发送本次正文，不附带历史或上游连线摘要")
+        Spacer(minLength: 4)
+        Button(action:submit) {
+          Label("发送", systemImage: "arrow.up")
+            .font(.system(size: 12.5, weight: .medium))
+        }
+        .buttonStyle(QuietButton(prominent: true, pad: 8))
+        .disabled(sendDisabled)
+      }
+    }
+    .padding(10)
+    .background(Ink.page, in: RoundedRectangle(cornerRadius: 12))
+    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Ink.sub.opacity(0.55)))
+    .padding(10)
+  }
+}
+
+// The server checks input links against the exact continuation policy, even
+// when the source has fallen outside the recent snapshot. Never infer an
+// available source from the independent Harness eligibility of a live row.
+private func linkStatus(_ edge: SineItem, jobs: [SineItem]) -> (text: String, valid: Bool) {
+  let live = jobs.first { $0.id == edge.id }
+  if !edge["trialId"].isEmpty || !(live?["trialId"] ?? "").isEmpty { return ("对照任务", false) }
+  let status = live?["status"] ?? edge["status"]
+  if !status.isEmpty && status != "completed" { return (BotPanel.statusLabel(live ?? edge), false) }
+  if edge.count("input") != 1 { return ("下游任务", false) }
+  switch edge["sourceStatus"] {
+  case "available": return ("摘要可用", true)
+  case "stale": return ("来源已变更", false)
+  case "unverified": return ("摘要未通过核验", false)
+  default: return ("摘要状态未知", false)
+  }
+}
+
+// Build the picker only when it opens. The track browser already owns the
+// paged task summaries; no eager menu tree on every selection or resize.
+private struct LinkDestinations: View {
+  @ObservedObject var bots: BotSlice
+  let job: SineItem
+  let choose: (String, String) -> Void
+  @SineState private var query = ""
+  private var choices: [SineItem] {
+    var seen = Set(job.items("connections").map(\.id))
+    seen.insert(job.id)
+    let valid = bots.tracks(solo:"").filter { BotChoice.providers.contains($0["provider"]) }
+    let owners = Set(valid.map(\.id))
+    return (bots.jobs + valid.flatMap { bots.lane($0.id) }).filter { row in
+      owners.contains(row["botId"]) && row["trialId"].isEmpty && row["status"] == "completed"
+        && seen.insert(row.id).inserted
+        && (query.trimmed.isEmpty || (row["shortId"] + " " + row["name"] + " " + row["message"])
+          .localizedCaseInsensitiveContains(query.trimmed))
+    }
   }
   var body: some View {
-    VStack(spacing:0) {
-      HStack {
-        Circle().fill(bot.trackColor).frame(width:9,height:9)
-        Button { name = bot["name"]; rename = true } label: {
-          Text(verbatim:bot["name"]).font(.title3.bold()).lineLimit(1)
-        }.buttonStyle(.plain).help("改名")
-          .popover(isPresented:$rename) {
+    VStack(alignment:.leading, spacing:10) {
+      Text("从下次续聊生效，当前审批内容不变。").font(.callout)
+      TextField("筛选已载入的任务或短号",text:$query)
+      let destinations = choices
+      if destinations.isEmpty { Text("暂无匹配的已完成任务").foregroundStyle(Ink.sub) }
+      ScrollView {
+        LazyVStack(alignment:.leading,spacing:10) {
+          ForEach(destinations) { row in
             HStack {
-              TextField("Bot 名称",text:$name).sineField().frame(width:190)
-              Button("保存") {
-                var fields = config
-                fields["name"] = name.trimmed
-                bots.send(model,"bots.update",fields)
-                rename = false
-              }.disabled(name.trimmed.isEmpty || bots.busy || !model.online)
-            }.padding()
-          }
-        if let job {
-          Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(job["shortId"],forType:.string)
-          } label: { Label(job["shortId"], systemImage:"doc.on.doc").font(StudioInk.label) }
-            .buttonStyle(.plain).help("复制任务 ID").foregroundStyle(bot.trackColor)
-        }
-        Spacer()
-        if job != nil { Button("新任务") { bots.choose(bot.id) } }
-        SineGlyph("slider.horizontal.3","Bot 设置") { bots.editor = bot; model.show("bots") }
-      }.padding(16)
-      Divider()
-      if let job {
-        ScrollView {
-          VStack(alignment:.leading,spacing:16) {
-            TaskLinks(model:model,bots:bots,job:job)
-            ForEach(bots.history.filter { $0.id != job.id }) { turn in
-              turnView(turn)
-            }
-            turnView(job)
-            HStack {
-              Text(verbatim:BotPanel.statusLabel(job)).font(.callout.weight(.medium))
-              if bots.needsAttention(job.id) {
-                Button("查看并确认") { model.showBotReader("botInbox") }
-              }
-              if ["running","queued","needs_approval","blocked"].contains(job["status"]) && job["trialId"].isEmpty {
-                Button("取消任务") { bots.send(model,"jobs.cancel",["jobId":job.id]) }
+              Text(verbatim:row["shortId"] + " · " + row["name"].or(row["message"])).lineLimit(1)
+              Spacer()
+              Button("作为上游") { choose(row.id,job.id) }
+                .disabled(row["sourceStatus"] != "available")
+              if job["status"] == "completed" {
+                Button("作为下游") { choose(job.id,row.id) }
+                  .disabled(job["sourceStatus"] != "available")
               }
             }
-            if !job["artifact"].isEmpty { Text(verbatim:"产物 · " + job["artifact"]).textSelection(.enabled) }
-            if !job["receipt"].isEmpty { Text(verbatim:job.receiptLabel).font(.caption) }
-            if !job["trialId"].isEmpty || job.usableTrialSource(for:bot.id) {
-              HStack {
-                if job.usableTrialSource(for:bot.id) && bot.count("fanout") >= 4 {
-                  Button("改进回答…") {
-                    var fields = HarnessEngine.model.input("",jobId:job.id,adopt:"auto")
-                    fields.merge(bot.ownerFields) { _,value in value }
-                    fields["once"] = true
-                    fields["target"] = "EXPERIENCE.md"
-                    fields["mode"] = "parallel"
-                    fields["k"] = 1
-                    bots.send(model,"harness.startTrial",fields)
-                  }.help(HarnessEngine.model.cost(1,readOnly:bot.trackGate == .read))
-                }
-                Button("对照记录") {
-                  bots.comparing = true
-                  bots.send(model,"harness.listTrials",["botId":bot.id])
-                }
-              }
-            }
-            if ["completed","failed","needs_verification"].contains(job["status"]) {
-              DisclosureGroup("执行记录") { JobEvidence(model:model,bots:bots,job:job) }
-            }
-          }.frame(maxWidth:.infinity,alignment:.leading).padding(20)
-        }.id(job.id)
-      } else {
-        VStack(spacing:12) {
-          ScopeView(waveform:bot.synth["waveform"],tint:bot.trackColor,animate:false).frame(width:70,height:35)
-          Text("开始一项任务").font(.title2.weight(.semibold))
-          Text("在下方选择模型并输入目标。外发前，你可以核对全文。")
-            .foregroundStyle(Ink.sub).multilineTextAlignment(.center)
-          if bot["provider"] == "gemini" {
-            Button("检查 Gemini CLI 设置") { bots.editor = nil; model.show("bots") }.buttonStyle(QuietButton())
-          }
-        }.padding().frame(maxWidth:.infinity,maxHeight:.infinity)
-      }
-      composer
-    }.frame(maxWidth:.infinity,maxHeight:.infinity).background(Ink.page)
-      .sheet(isPresented:$bots.comparing,onDismiss:{ bots.clearTrials() }) {
-        HarnessSheet(model:model,bots:bots,botId:bot.id)
-      }
-  }
-  private func turnView(_ turn: SineItem) -> some View {
-    VStack(alignment:.leading,spacing:10) {
-      HStack {
-        Spacer(minLength:28)
-        Text(verbatim:turn["message"].or(turn["prompt"])).padding(12)
-          .background(Ink.chip,in:RoundedRectangle(cornerRadius:12))
-      }
-      Text(verbatim:turn["shortId"] + "   " + turn["provider"] + " · " + turn["model"])
-        .font(StudioInk.label).foregroundStyle(Ink.sub)
-      Text(verbatim:turn["reply"].or(turn["partial"])).lineSpacing(4)
-    }.font(.system(size:15)).textSelection(.enabled)
-  }
-  private var config: DeskObject {
-    bot.trackSettings(gate:bot.trackGate,thinking:bot["thinking_level"],fanout:bot.count("fanout"))
-  }
-  private var choices: [SineItem] {
-    let google = ["gemini-3.5-flash","gemini-2.5-pro","gemini-3-flash-preview","gemini-3.1-pro-preview"]
-    return google.map { SineItem(["member":"gemini","model":$0]) } +
-      model.models.filter { ["codex","antigravity"].contains($0["member"]) && !$0["model"].isEmpty }
-  }
-  private var composer: some View {
-    VStack(alignment:.leading,spacing:10) {
-      let standalone = previous.isEmpty
-      let paused = bot["status"] != "active"
-      TextField(paused ? "Bot 已暂停" : standalone ? "输入新任务…" : "继续对话…",text:draft,axis:.vertical)
-        .lineLimit(2...7).textFieldStyle(.plain).font(.system(size:15)).disabled(bots.busy || paused)
-      HStack {
-        if let icon = bot["provider"] == "codex" ? LocalIcons.codex : bot["provider"] == "gemini" ? LocalIcons.gemini : LocalIcons.agy {
-          Image(nsImage:icon).renderingMode(.original).resizable().frame(width:16,height:16)
-        }
-        driverMenu
-        Spacer()
-        Text(standalone ? "外发必审" : "含历史摘要 · 外发必审").font(.caption).foregroundStyle(Ink.sub)
-        Button {
-          bots.sendTurn(model,bot:bot,previous:previous,text:draft.wrappedValue,draftKey:draftKey)
-        } label: { Label("发送",systemImage:"arrow.up") }.buttonStyle(QuietButton(prominent:true))
-          .disabled(!model.online || paused || bots.busy || draft.wrappedValue.trimmed.isEmpty || draft.wrappedValue.utf16.count > 4096)
-      }
-    }.padding(14).background(Ink.page,in:RoundedRectangle(cornerRadius:14))
-      .overlay(RoundedRectangle(cornerRadius:14).stroke(Ink.sub.opacity(0.65))).padding(16)
-  }
-  private var driverMenu: some View {
-    Menu {
-      ForEach(["gemini","codex","antigravity"],id:\.self) { id in
-        let options = choices.filter { $0["member"] == id }
-        Menu(["gemini":"Gemini CLI","codex":"Codex","antigravity":"Antigravity"][id] ?? id) {
-          if options.isEmpty { Text("暂无可核验的模型") }
-          ForEach(options,id:\.routeID) { item in
-            Button(item["model"]) { selection = item }
           }
         }
-      }
-    } label: {
-      HStack {
-        Text(verbatim:bot["model"]).lineLimit(1)
-      }
-    }.menuStyle(.borderlessButton).frame(maxWidth:190).disabled(bots.busy || !model.online)
-      .confirmationDialog("确认此 Bot 的模型与当前账号",isPresented:Binding(
-        get:{ selection != nil },set:{ if !$0 { selection = nil } }),titleVisibility:.visible,presenting:selection
-      ) { picked in
-        Button("确认绑定") {
-          var fields = config
-          fields["provider"] = picked["member"]
-          fields["model"] = picked["model"]
-          bots.send(model,"bots.update",fields)
-        }
-      } message: { picked in
-        Text(verbatim:picked.routeID + "\n更换账号或模型会停止在途任务、撤销审批并关闭自动触发。")
-      }
+      }.frame(height:200)
+    }.padding(14).frame(width:400)
   }
 }
 
 private struct TaskLinks: View {
+  @SineState private var choosing = false
   let model: SineSession
   @ObservedObject var bots: BotSlice
   let job: SineItem
-  private func edit(_ a:String,_ b:String,_ remove:Bool) {
-    bots.send(model,"workbench.link",["upstream":a,"downstream":b,"remove":remove])
+  let canContinue: Bool
+  let bodyOnly: Bool
+  let validUpstreamCount: Int
+
+  private func edit(_ a: String, _ b: String, _ remove: Bool) {
+    bots.send(model, "workbench.link", ["upstream": a, "downstream": b, "remove": remove])
   }
+
   var body: some View {
     let edges = job.items("connections")
-    VStack(alignment:.leading,spacing:8) {
-      HStack {
-        Text("任务连线").font(.headline)
-        Spacer()
+    let hasInputs = edges.contains { $0.count("input") == 1 }
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Text("任务连线")
+          .font(.system(size: 12, weight: .semibold))
+        Spacer(minLength: 4)
         if job["trialId"].isEmpty {
-          Menu("连接到…") {
-            let destinations = bots.jobs.filter { item in
-              item.id != job.id && item["trialId"].isEmpty && item["status"] == "completed" && !edges.contains { $0.id == item.id }
-            }
-            if destinations.isEmpty { Text("暂无其他已完成任务") }
-            ForEach(destinations) { item in
-              Menu(item["shortId"] + " · " + String(item["name"].prefix(22))) {
-                Button("作为上游") { edit(item.id,job.id,false) }
-                if job["status"] == "completed" {
-                  Button("作为下游") { edit(job.id,item.id,false) }
-                }
+          Button("连接到…") { choosing = true }
+            .popover(isPresented: $choosing) {
+              LinkDestinations(bots: bots, job: job) { from, to in
+                choosing = false
+                guard job.id == bots.target else { return }
+                edit(from, to, false)
               }
             }
-          }.fixedSize().help("下游继续对话时会附带上游摘要，仍需审批")
+          .font(.system(size: 11.5))
+          .fixedSize()
+          .help("下游继续对话时会附带可用上游摘要，仍需审批")
         }
       }
       ForEach(edges) { edge in
         let input = edge.count("input") == 1
-        HStack {
-          Button((input ? "上游 ← " : "下游 → ") + edge["shortId"]) { bots.openClip(model,edge.id) }
-          Button("断开") { edit(input ? edge.id : job.id,input ? job.id : edge.id,true) }.buttonStyle(.plain).foregroundStyle(Ink.sub)
+        let info = linkStatus(edge, jobs: bots.jobs)
+        HStack(spacing: 6) {
+          Button((input ? "← " : "→ ") + edge["shortId"]) {
+            bots.openClip(model, edge.id)
+          }
+          .buttonStyle(.plain)
+          .font(StudioInk.label)
+          .foregroundStyle(Ink.text)
+          .lineLimit(1)
+          Text(verbatim: info.text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(info.valid ? Ink.sub : Ink.warning)
+            .lineLimit(1)
+          Spacer(minLength: 2)
+          Button("断开") {
+            edit(input ? edge.id : job.id, input ? job.id : edge.id, true)
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
         }
       }
-      if !edges.isEmpty { Text("继续下游对话时附带上游摘要，外发前请核对。").font(.caption).foregroundStyle(Ink.sub) }
-    }.disabled(bots.busy || !model.online)
+      if !edges.isEmpty {
+        let note: String = {
+          if bodyOnly && validUpstreamCount > 0 {
+            return "已勾选仅发正文，下次发送不附带上游摘要。"
+          }
+          if canContinue && validUpstreamCount > 0 {
+            return "下次继续对话将附带 \(validUpstreamCount) 条上游摘要，外发前请核对。"
+          }
+          if hasInputs {
+            return "仅已完成、无对照且来源可用的上游摘要会在下次继续对话时附带。"
+          }
+          return "继续下游对话时附带可用上游摘要，外发前请核对。"
+        }()
+        Text(verbatim: note)
+          .font(.system(size: 11))
+          .foregroundStyle(Ink.sub)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .disabled(bots.busy || !model.online)
+  }
+}
+
+private struct ReplyReadingSheet: View {
+  let turn: SineItem
+  @Environment(\.dismiss) private var dismiss
+  @SineState private var copied = false
+
+  private var promptText: String { turn["message"].or(turn["prompt"]) }
+  private var replyText: String { turn["reply"].or(turn["partial"]) }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 10) {
+        Text(verbatim: [turn["shortId"], turn["provider"], turn["model"], turn["thinking_level"]].filter { !$0.isEmpty }.joined(separator: " · "))
+          .font(.system(size: 13, weight: .semibold))
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer()
+        Button {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(replyText, forType: .string)
+          copied = true
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+        } label: {
+          Label(copied ? "已复制" : "复制回复", systemImage: copied ? "checkmark" : "doc.on.doc")
+        }
+        .buttonStyle(QuietButton())
+        .disabled(replyText.isEmpty)
+        Button("关闭") { dismiss() }
+          .buttonStyle(QuietButton())
+          .keyboardShortcut(.cancelAction)
+      }
+      .padding(.horizontal, 18)
+      .padding(.vertical, 12)
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          if !promptText.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              Text("提问")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Ink.sub)
+              Text(verbatim: promptText)
+                .font(.system(size: 14))
+                .textSelection(.enabled)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Ink.chip, in: RoundedRectangle(cornerRadius: 12))
+            }
+          }
+          if !replyText.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              Text("回复")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Ink.sub)
+              MessageText(value: replyText, font: 15, expand: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+      }
+    }
+    .frame(
+      minWidth: 480, idealWidth: 720, maxWidth: .infinity,
+      minHeight: 360, idealHeight: 560, maxHeight: .infinity
+    )
+    .background(Ink.page)
   }
 }

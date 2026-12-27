@@ -67,7 +67,7 @@ NodeTest.test(
     for (let i = 0; i < 2; i++) {
       await f.restart();
       const store = f.engine().s;
-      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 4);
+      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 5);
       NodeAssert.equal(store.get("PRAGMA foreign_keys").foreign_keys, 1);
       NodeAssert.deepEqual(store.all("PRAGMA foreign_key_check"), []);
       NodeAssert.deepEqual(
@@ -518,7 +518,7 @@ for (const what of ["cancel", "shutdown", "account", "deactivate"]) {
       await ready.promise;
       if (what === "cancel") cancelTrial(e, r.trial_id);
       if (what === "shutdown") e.close();
-      if (what === "account") e.configure({ ...settings, thinking_level: "high" }, f.botId, 1);
+      if (what === "account") e.configure({ ...settings, fanout: 5 }, f.botId, 1);
       if (what === "deactivate")
         setEvoEnabled(e, { botId: f.botId, generation: 1, enabled: false });
       await work;

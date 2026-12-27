@@ -50,6 +50,8 @@ for (const key of Object.keys(manifest)) {
 assert(Number.isInteger(manifest.modules) && manifest.modules > 0);
 const requiredSineModules = [
   "apps/sine/src/adapters.ts",
+  "apps/sine/src/bot/taskOrder.ts",
+  "apps/sine/src/bot/workbench.ts",
   "apps/sine/src/clientIdentity.ts",
   "apps/sine/src/drivers.ts",
   "apps/sine/src/launch.ts",
@@ -77,6 +79,7 @@ for (const mod of manifest.sineModules) {
 for (const mod of requiredSineModules) {
   assert(manifest.sineModules.includes(mod), "Missing required Sine module: " + mod);
 }
+assert(!manifest.sineModules.some((mod) => /\/gemini(?:Frames)?\.ts$/u.test(mod)));
 assert.deepEqual(manifest.drivers, ["antigravity", "codex"], "Unexpected bundled driver set");
 const requiredSessionCoreModules = [
   "apps/server/src/SessionLayers.ts",
@@ -150,6 +153,7 @@ for (const v of ["../0.14.0", "1.0", "1.2.3-beta", "1.2.3/other", ["1.2.3"], nul
 const { connect, quotaSummary } = await load("macos/native/rpc.mjs");
 const { Workspace } = await load("macos/native/workspace.mjs");
 const { handle } = await load("macos/native/actions.mjs");
+const { selection } = await load("macos/native/catalog.mjs");
 const release = JSON.parse(read(join(root, "divano/release.json")));
 const plistVersion = NodeChildProcess.execFileSync(
   "/usr/bin/plutil",
@@ -508,7 +512,21 @@ async function verifyStartup(hasCodex, hasAgy) {
     });
     await desk.open();
     await act({ op: "hello", profiles: [], archive: { enabled: false } });
-    assert(state.projects.some((p) => p.scratch));
+    assert.deepEqual(await rpc.request("bots.list"), []);
+    assert(!state.models.some((m) => ["api", "gemini"].includes(m.member)));
+    assert.equal(state.rooms.length, 0);
+    await assert.rejects(act({ op: "newTopic", origin: "", id: crypto.randomUUID() }));
+    await assert.rejects(
+      act({
+        op: "savePerson",
+        person: {
+          name: "离线测试",
+          member: "codex",
+          model: "gpt-test",
+          duty: "",
+        },
+      }),
+    );
     const routes = [];
     if (hasCodex) routes.push({ member: "codex", model: "gpt-test", effort: "high" });
     if (hasAgy) {
@@ -521,26 +539,50 @@ async function verifyStartup(hasCodex, hasAgy) {
         "fixture " + route.member,
       );
       if (!both) continue;
-      const nonce = crypto.randomUUID();
-      const size = state.rows.length;
-      await act({
-        op: "begin",
-        mode: "direct",
-        route,
-        id: state.id,
-        project: state.project,
-        nonce,
-        text: "qa",
-      });
-      const token = events.find((e) => e.name === "prepared" && e.value.nonce === nonce)?.value
-        .token;
-      if (token) await act({ op: "dispatch", nonce, token });
-      await until(
-        () => state.rows.length > size && state.rows.at(-1).state === "completed",
-        "wire " + route.member,
+      // A legacy desktop request cannot launch an assistant. Exercise MCP with
+      // standalone service threads instead, with no assistant or room bindings.
+      const { projectId } = await rpc.request("projects.ensureScratch");
+      await assert.rejects(
+        act({
+          op: "begin",
+          mode: "direct",
+          route,
+          id: "",
+          project: projectId,
+          nonce: crypto.randomUUID(),
+          text: "qa",
+        }),
       );
+      assert(!events.some(({ name }) => ["prepared", "sent", "api"].includes(name)));
+      assert.equal(state.rooms.length, 0);
+      const threadId = crypto.randomUUID();
+      const messageId = crypto.randomUUID();
+      const thread = await rpc.request("orchestration.launchThread", {
+        commandId: crypto.randomUUID(),
+        creationSource: "web",
+        threadId,
+        projectId,
+        title: "设备安全离线测试",
+        generateTitle: false,
+        modelSelection: selection(desk.cfg, [], route).wire,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: { messageId, text: "qa", attachments: [] },
+      });
+      assert.equal(thread.threadId, threadId);
+      await until(async () => {
+        const projection = await rpc.request("orchestration.getThreadProjection", { threadId });
+        const run = projection.runs.find((item) => item.userMessageId === messageId);
+        return run?.status === "completed";
+      }, "isolated MCP " + route.member);
+      assert.equal(state.rooms.length, 0);
     }
     if (both) {
+      probe.verify();
+      console.log(
+        "PASS direct and tool_call MCP, both peers, display metadata, refusal and invalid fields",
+      );
       const botResult = async (method, fields) => {
         const requestId = crypto.randomUUID();
         await act({ op: "bot", requestId, method, ...fields });
@@ -553,29 +595,44 @@ async function verifyStartup(hasCodex, hasAgy) {
       };
       const bot = async (method, fields) => (await botResult(method, fields)).id;
       const inbox = () => events.findLast((e) => e.name === "botInbox")?.value;
-      const botId = await bot("bots.create", {
-        name: "离线助手",
-        slug: "offline",
+      const creation = {
+        key: crypto.randomUUID(),
+        name: "离线测试",
         provider: "codex",
         model: "gpt-test",
+        waveform: "sine",
+        color: "#72D9AF",
+      };
+      const botId = await bot("workbench.create", creation);
+      assert.equal(await bot("workbench.create", creation), botId);
+      const localInfo = (await botResult("workbench.info", { botId })).info;
+      assert.equal(NodePath.dirname(localInfo.folder), join(home, "sine-daemon", "bots"));
+      assert.deepEqual(Object.keys(localInfo).sort(), ["folder", "root"]);
+      assert.equal(NodeFS.statSync(localInfo.folder).mode & 0o777, 0o700);
+      await bot("workbench.rename", { botId, name: "离线改名" });
+      assert.equal(inbox().bots[0].name, "离线改名");
+      assert.equal(inbox().bots[0].generation, 1);
+      assert.deepEqual((await botResult("workbench.info", { botId })).info, localInfo);
+      await bot("workbench.reorder", { ids: [botId] });
+      const created = inbox().bots[0];
+      assert.equal(created.tier, "L0_READONLY");
+      await bot("bots.update", {
+        botId,
+        generation: 1,
+        name: created.name,
+        slug: created.slug,
+        provider: created.provider,
+        model: created.model,
         files: true,
       });
-      // Exercise the desktop bridge and the schema-encoded local workbench APIs.
-      assert.equal(await bot("workbench.create", { initial: true }), botId);
-      const localInfo = (await botResult("workbench.info", { botId })).info;
-      assert.equal(localInfo.auth, "login");
-      assert.equal(NodePath.dirname(localInfo.folder), join(home, "sine-daemon"));
-      assert.deepEqual(Object.keys(localInfo).sort(), [
-        "auth",
-        "binary",
-        "folder",
-        "ready",
-        "root",
-        "version",
-      ]);
-      await bot("workbench.reorder", { ids: [botId] });
-      const jobId = await bot("jobs.dispatch", {
+      const generation = inbox().bots[0].generation;
+      assert.equal(generation, 2);
+      assert.equal(inbox().bots[0].tier, "L1A_FILE_IO");
+      const jobId = await bot("workbench.send", {
         botId,
+        generation,
+        previous: "",
+        thinking_level: "high",
         prompt: "离线收件箱测试",
         key: crypto.randomUUID(),
       });
@@ -583,8 +640,10 @@ async function verifyStartup(hasCodex, hasAgy) {
       const ticket = inbox().tickets[0];
       assert.equal(ticket.jobId, jobId);
       assert.equal(ticket.provider, "codex");
+      assert.equal(ticket.thinking_level, "high");
       const history = (await botResult("workbench.history", { jobId })).history;
       assert.equal(history.at(-1).id, jobId);
+      assert.equal(history.at(-1).thinking_level, "high");
       assert.match(history.at(-1).shortId, /^#T-[0-9]+$/u);
       assert(!("token" in ticket));
       const pending = await rpc.request("approvals.listPending");
@@ -594,10 +653,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert.equal(current.cursor_seq, pending.cursor_seq);
       assert.equal((await rpc.request("bots.get", { botId })).id, botId);
       assert.equal((await rpc.request("bots.list"))[0].id, botId);
-      assert.equal(
-        (await rpc.request("bots.syncMarkdownFiles", { botId, generation: 1 })).ok,
-        true,
-      );
+      assert.equal((await rpc.request("bots.syncMarkdownFiles", { botId, generation })).ok, true);
       assert.equal((await rpc.request("jobs.get", { jobId })).job.status, "needs_approval");
       assert.equal((await rpc.request("jobs.list", { botId, limit: 1 })).jobs[0].id, jobId);
       assert.equal(
@@ -624,10 +680,10 @@ async function verifyStartup(hasCodex, hasAgy) {
         });
         assert.equal(unsafe.ok, false);
       }
-      await bot("bots.setStatus", { botId, generation: 1, status: "paused" });
+      await bot("bots.setStatus", { botId, generation, status: "paused" });
       assert.equal(inbox().bots[0].status, "paused");
-      await bot("bots.setStatus", { botId, generation: 1, status: "active" });
-      assert.equal(inbox().bots[0].generation, 1);
+      await bot("bots.setStatus", { botId, generation, status: "active" });
+      assert.equal(inbox().bots[0].generation, generation);
       assert.equal(inbox().tickets[0].ref, ticket.ref);
       assert.deepEqual(inbox().bots[0].ui_synth_json, appearance);
       console.log("PASS strict appearance RPC, track status and same live approval reference");
@@ -637,10 +693,11 @@ async function verifyStartup(hasCodex, hasAgy) {
       console.log("PASS local bot approval, pinned offline provider and receipt via packaged RPC");
       const continuation = await bot("workbench.send", {
         botId,
-        generation: 1,
+        generation,
         previous: jobId,
         key: crypto.randomUUID(),
         prompt: "继续核对",
+        thinking_level: "low",
       });
       const historyRows = (await botResult("workbench.history", { jobId: continuation })).history;
       assert.deepEqual(
@@ -649,12 +706,52 @@ async function verifyStartup(hasCodex, hasAgy) {
       );
       const queued = inbox().tickets.find((t) => t.jobId === continuation);
       assert(queued && queued.prompt.includes("离线任务已完成") && !("token" in queued));
+      assert.equal(queued.thinking_level, "low");
+      assert.deepEqual(
+        historyRows.map((row) => row.thinking_level),
+        ["high", "low"],
+      );
+      const front = (await botResult("workbench.track", { botId, limit: 1 })).track;
+      assert.deepEqual(
+        front.jobs.map((row) => row.id),
+        [jobId],
+      );
+      assert.equal(front.afterId, jobId);
+      const next = (
+        await botResult("workbench.track", {
+          botId,
+          limit: 1,
+          afterId: front.afterId,
+          revision: front.revision,
+        })
+      ).track;
+      assert.deepEqual(
+        next.jobs.map((row) => row.id),
+        [continuation],
+      );
+      assert.equal(next.afterId, null);
+      const move = { botId, jobId: continuation, beforeId: jobId, revision: front.revision };
+      await bot("workbench.move", move);
+      assert.equal((await rpc.request("workbench.move", move)).ok, false);
+      assert.deepEqual(
+        (await botResult("workbench.track", { botId })).track.jobs.map((row) => row.id),
+        [continuation, jobId],
+      );
+      assert.equal(inbox().tickets.find((t) => t.id === queued.id).ref, queued.ref);
       const edge = { upstream: jobId, downstream: continuation };
       const currentJob = () => inbox().jobs.find((j) => j.id === continuation);
       await bot("workbench.link", { ...edge, remove: false });
       assert.deepEqual(currentJob().connections, [
-        { id: jobId, input: 1, shortId: historyRows[0].shortId },
+        { id: jobId, input: 1, shortId: historyRows[0].shortId, sourceStatus: "available" },
       ]);
+      const found = (await botResult("workbench.search", { query: currentJob().shortId })).matches;
+      const match = found.find((item) => item.id === continuation);
+      assert.equal(match?.status, "needs_approval");
+      assert(!("reply" in match) && !("token" in match) && !("ref" in match));
+      assert.deepEqual(
+        inbox().tickets.find((item) => item.id === queued.id),
+        queued,
+      );
       await bot("workbench.link", { ...edge, remove: true });
       assert.deepEqual(currentJob().connections, []);
       await bot("approvals.decide", { ticketId: queued.id, ref: queued.ref, decision: "reject" });
@@ -666,7 +763,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       const draft = await rpc.request("skills.extractFromJob", { jobId });
       const skillId = await bot("skills.save", draft);
       assert.equal((await rpc.request("skills.list"))[0].id, skillId);
-      const owner = { botId, generation: 1 };
+      const owner = { botId, generation };
       coldOwner = owner;
       const rule = await bot("routines.upsert", {
         ...owner,
@@ -709,7 +806,7 @@ async function verifyStartup(hasCodex, hasAgy) {
         () => inbox().jobs.some((j) => j.id === proposal && j.status === "completed"),
         "memory receipt",
       );
-      const memoryPath = join(home, "sine-daemon", "offline", "MEMORY.md");
+      const memoryPath = join(localInfo.folder, "MEMORY.md");
       assert.equal(read(memoryPath), "偏好简体中文\n");
       const update = await bot("memory.propose", { jobId, addition: "先给出摘要" });
       const second = inbox().tickets.find((item) => item.jobId === update);
@@ -770,7 +867,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       const approval = inbox().tickets.find((t) => t.jobId === projected().rootJobId);
       assert.equal(approval.kind, "experience.append");
       assert(!("token" in approval));
-      const library = join(home, "sine-daemon", "offline", "EXPERIENCE.md");
+      const library = join(localInfo.folder, "EXPERIENCE.md");
       assert.equal(NodeFS.existsSync(library), false);
       await bot("approvals.decide", {
         ticketId: approval.id,
@@ -824,7 +921,7 @@ async function verifyStartup(hasCodex, hasAgy) {
       );
       NodeFS.writeFileSync(
         join(repo, "test.mjs"),
-        'import {writeFileSync} from "node:fs";writeFileSync(".fixture-pid",String(process.pid));Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);',
+        'import {writeFileSync} from "node:fs";writeFileSync(".fixture-pid",String(process.pid));Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,55000);',
       );
       git("add", "build.mjs", "test.mjs");
       git("commit", "-m", "fixture");
@@ -925,16 +1022,16 @@ async function verifyStartup(hasCodex, hasAgy) {
     }
     if (both) {
       probe.verify();
-      console.log(
-        "PASS direct and tool_call MCP, both peers, display metadata, refusal and invalid fields",
-      );
       console.log("PASS provider initialize clientInfo identity", {
         version: release.version,
         codex: codexIdentities.length,
         antigravity: agyIdentities.length,
       });
     }
-    console.log("PASS ready, scratch and provider availability", { hasCodex, hasAgy });
+    console.log("PASS ready, empty workbench, retired actions refused and provider availability", {
+      hasCodex,
+      hasAgy,
+    });
   } catch (error) {
     if (NodeFS.existsSync(markers)) console.log("MCP fixture", read(markers).slice(0, 400));
     throw error;
@@ -1022,7 +1119,7 @@ async function verifyStartup(hasCodex, hasAgy) {
 // Use the packaged WS service, real bridge, and ephemeral CLI protocol with a local text peer.
 async function verifyModelTrial({ bot, botResult, owner, inbox, home, library }) {
   const trace = join(home, "harness-turns.log");
-  const opened = await bot("harness.startTrial", { ...modelRequest(owner), once: false });
+  const opened = await bot("harness.startTrial", { ...modelRequest(owner), ...owner, once: false });
   const trial = () => inbox().trials.find((item) => item.id === opened);
   const pending = () => inbox().tickets.find((item) => item.jobId === trial().rootJobId);
   const approve = ({ id, ref }) =>
@@ -1035,8 +1132,7 @@ async function verifyModelTrial({ bot, botResult, owner, inbox, home, library })
   assert.match(consent.prompt, /已审批经验/u);
   assert(!Object.hasOwn(consent, "token"));
   assert(!NodeFS.existsSync(trace));
-  const staged = (id) =>
-    NodeFS.existsSync(join(home, "sine-daemon", "offline", id, ".fixture-pid"));
+  const staged = (id) => NodeFS.existsSync(join(NodePath.dirname(library), id, ".fixture-pid"));
   const unopened = inbox().jobs.filter((job) => job.trialId === opened);
   assert.equal(unopened.length, 5);
   assert(unopened.every((job) => !staged(job.id)));
@@ -1087,8 +1183,8 @@ async function verifyModelTrial({ bot, botResult, owner, inbox, home, library })
 // Measure from a real desktop cancellation through the packaged RPC to
 // process exit, revoked child tickets and the final atomic inbox replacement.
 async function verifyBotCascade({ bot, home, repo, coder, inbox }) {
-  // The three-process rehearsal requires a worker without contextual data.
-  // Enriched prompts deliberately defer even staging until desktop approval.
+  // Pending delegates must not start a CLI. Run two independent branches:
+  // keep one pending and authorize both descendants of the other.
   const botId = await bot("bots.create", {
     name: "文本助手",
     slug: "worker",
@@ -1114,9 +1210,21 @@ async function verifyBotCascade({ bot, home, repo, coder, inbox }) {
   const give = (parentId, botId) =>
     bot("jobs.handoff", { parentId, botId, key: crypto.randomUUID(), prompt: "等待确认" });
   const worker = await give(parent, botId),
-    grandchild = await give(worker, leaf);
+    grandchild = await give(worker, leaf),
+    waiting = await give(parent, botId),
+    waitingLeaf = await give(waiting, leaf);
   const files = [pid("builder", parent), pid("worker", worker), pid("leaf", grandchild)];
-  await until(() => files.every((file) => NodeFS.existsSync(file)), "three staged workers");
+  const pendingFiles = [pid("worker", waiting), pid("leaf", waitingLeaf)];
+  const notLaunched = (file) => !NodeFS.existsSync(file);
+  assert.equal(inbox().tickets.length, 4);
+  assert([...files.slice(1), ...pendingFiles].every(notLaunched));
+  for (const id of [worker, grandchild]) {
+    const ticket = inbox().tickets.find((t) => t.jobId === id);
+    assert.equal(ticket.kind, "provider.send");
+    await bot("approvals.decide", { ticketId: ticket.id, ref: ticket.ref, decision: "approve" });
+  }
+  await until(() => files.every((file) => NodeFS.existsSync(file)), "three authorized workers");
+  assert(pendingFiles.every(notLaunched));
   const pids = files.map((file) => Number(read(file)));
   const alive = (id) => {
     try {
@@ -1137,22 +1245,25 @@ async function verifyBotCascade({ bot, home, repo, coder, inbox }) {
     () =>
       !pids.some(alive) &&
       inbox().tickets.length === 0 &&
-      [worker, grandchild].every((id) => row(id)?.status === "cancelled") &&
-      row(parent)?.status === "needs_verification",
+      [waiting, waitingLeaf].every((id) => row(id)?.status === "cancelled") &&
+      [parent, worker, grandchild].every((id) => row(id)?.status === "needs_verification"),
     "worker retirement and revocation",
   );
   const elapsed = performance.now() - start;
   assert(elapsed <= 2000, "cancellation exceeded two seconds");
-  assert.equal(row(parent).execution, "outcome_unknown");
-  assert.equal(row(parent).actionKind, "sandbox.run");
-  assert.equal(row(parent).attempt, 1);
-  await bot("jobs.verifyUnknownAction", {
-    jobId: parent,
-    actionId: row(parent).actionId,
-    attempt: 1,
-    choice: "abort",
-  });
-  assert.equal(row(parent).status, "failed");
+  assert(pendingFiles.every(notLaunched));
+  for (const jobId of [grandchild, worker, parent]) {
+    assert.equal(row(jobId).execution, "outcome_unknown");
+    assert.equal(row(jobId).actionKind, jobId === parent ? "sandbox.run" : "provider.send");
+    assert.equal(row(jobId).attempt, 1);
+    await bot("jobs.verifyUnknownAction", {
+      jobId,
+      actionId: row(jobId).actionId,
+      attempt: 1,
+      choice: "abort",
+    });
+    assert.equal(row(jobId).status, "failed");
+  }
   console.log(
     "PASS three live processes stopped and two approvals revoked via packaged RPC in",
     elapsed.toFixed(2),

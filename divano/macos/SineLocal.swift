@@ -19,7 +19,7 @@ extension SineSession {
       if boot { send("hello", ["profiles": [], "archive": archiveStatus]) }
     }
   }
-  func hello() { loadProfiles(boot: true) }
+  func hello() { send("hello", ["profiles": [], "archive": ["enabled": false]]) }
   func readInstallation(_ data: SineItem) {
     guard data["operation"] == InstallRead.operation, UUID(uuidString: data["token"]) != nil else {
       return

@@ -215,6 +215,8 @@ struct CardDraft: Equatable {
   @Published var profiles = [APIProfile]()
   @Published var previous = SineItem()
   @Published var oldDraft = SineItem()
+  @Published var historyIndex = SineItem()
+  @Published var historyRecord = SineItem()
   @Published var context = ContextSession() {
     didSet { if !updating { syncCardSlice() } }
   }
@@ -2338,7 +2340,9 @@ struct CardDraft: Equatable {
   func receive(_ event: String, _ data: DeskObject) {
     let s = SineItem(data)
     switch event {
-    case "botInbox", "botResult":
+    case "historyIndex": historyIndex = s
+    case "historyRecord": historyRecord = s
+    case "botInbox", "botResult", "botPreview":
       guard online || app.waitingForView else { return }
       botSlice.receive(event, s, model: self)
     case "state":

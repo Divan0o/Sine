@@ -5,64 +5,273 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
-import { botFor, actionsFor } from "../apps/sine/src/bot/domain.ts";
-import { geminiFrames } from "../apps/sine/src/bot/geminiFrames.ts";
-import { officialGemini, geminiHealth } from "../apps/sine/src/bot/gemini.ts";
-import { stageGeminiText } from "../apps/sine/src/bot/provider.ts";
-import { startTrial } from "../apps/sine/src/bot/harness.ts";
-import { checkedTrialProof } from "../apps/sine/src/bot/trialProof.ts";
+import { botFor } from "../apps/sine/src/bot/domain.ts";
 import {
-  quickCreate,
+  createBot,
+  renameBot,
   sendTurn,
   historyOf,
   reorder,
   editLink,
   setPreferences,
-  defaultModel,
 } from "../apps/sine/src/bot/workbench.ts";
-import { fixture, approveLive } from "./bot-fixture.mjs";
-import { modelRequest, response } from "./harness-fixture.mjs";
+import { fixture, approveLive, plan, settings } from "./bot-fixture.mjs";
 
 function turn(f, prompt, previous = "", botId = f.botId) {
   return { botId, generation: 1, prompt, previous, key: NodeCrypto.randomUUID() };
 }
+
+function creation(changes = {}) {
+  return {
+    key: NodeCrypto.randomUUID(),
+    name: "整理",
+    provider: "codex",
+    model: settings.model,
+    waveform: "square",
+    color: "#7CB4FF",
+    ...changes,
+  };
+}
+
+for (const status of ["empty", "paused", "archived"]) {
+  NodeTest.test(
+    status + " library survives restarts without implicit Bots or vaults",
+    async (t) => {
+      const f = fixture(t);
+      const { s } = f.engine();
+      if (status === "empty") s.run("DELETE FROM bots");
+      else s.run("UPDATE bots SET status=?", status);
+      const dirs = () =>
+        NodeFS.readdirSync(s.root, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+          .sort();
+      const before = dirs();
+      f.provider.binding = () => undefined;
+      for (let i = 0; i < 2; i++) {
+        await f.restart();
+        const snapshot = f.engine().trackSnapshot().data;
+        NodeAssert.deepEqual(
+          snapshot.bots.map((b) => b.status),
+          status === "empty" ? [] : [status],
+        );
+        NodeAssert.deepEqual(snapshot.jobs, []);
+        NodeAssert.deepEqual(dirs(), before);
+      }
+      NodeAssert.throws(() => createBot(f.engine(), creation()));
+      NodeAssert.deepEqual(dirs(), before);
+      NodeAssert.equal(f.sent.length, 0);
+    },
+  );
+}
+
 NodeTest.test(
-  "no active Bot creates one Gemini assistant offline, unique colours, private root and durable drag order",
+  "explicit creation pins a private read-only folder, appearance and idempotent intent across restarts",
   async (t) => {
     const f = fixture(t),
       e = f.engine();
-    e.s.run("UPDATE bots SET status='paused'");
-    f.provider.binding = () => undefined;
-    const a = quickCreate(e, true);
-    NodeAssert.equal(quickCreate(e, true), a);
+    const request = creation();
+    const a = createBot(e, request);
+    NodeAssert.equal(createBot(e, request), a);
+    for (const changed of [{ name: "另一位" }, { color: "#FA829E" }, { waveform: "noise" }])
+      NodeAssert.throws(() => createBot(e, { ...request, ...changed }));
     const original = botFor(e.s, a);
-    NodeAssert.equal(original.provider_id, "gemini");
+    NodeAssert.equal(original.provider_id, "codex");
+    NodeAssert.equal(original.model_id, request.model);
     NodeAssert.equal(original.autonomy_tier, "L0_READONLY");
+    NodeAssert.equal(original.auto_trigger_enabled, 0);
+    NodeAssert.equal(original.evo_enabled, 0);
+    const look = JSON.parse(original.ui_synth_json);
+    NodeAssert.equal(look.color, request.color);
+    NodeAssert.equal(look.waveform, request.waveform);
     const dir = e.s.vault(original);
+    const exact = "🌊".repeat(30);
+    renameBot(e, { botId: a, name: exact });
+    NodeAssert.equal(botFor(e.s, a).display_name, exact);
+    NodeAssert.throws(() => renameBot(e, { botId: a, name: exact + "x" }));
+    NodeAssert.throws(() => createBot(e, creation({ name: exact + "x" })));
+    renameBot(e, { botId: a, name: request.name });
     NodeAssert.equal(NodeFS.statSync(dir).mode & 0o777, 0o700);
     const root = NodePath.join(f.home, "custom");
     NodeFS.mkdirSync(root, { mode: 0o700 });
     const link = NodePath.join(f.home, "alias");
     NodeFS.symlinkSync(root, link);
-    NodeAssert.throws(() => setPreferences(e, { root: link, binary: "", auth: "login" }));
-    setPreferences(e, { root, binary: "", auth: "login" });
-    const b = quickCreate(e, false);
+    NodeAssert.throws(() => setPreferences(e, { root: link }));
+    NodeAssert.throws(() => setPreferences(e, { root: NodePath.dirname(e.s.root) }));
+    NodeFS.chmodSync(root, 0o755);
+    NodeAssert.throws(() => setPreferences(e, { root }), /隔离目录或文件不安全/u);
+    NodeFS.chmodSync(root, 0o700);
+    NodeAssert.throws(() => setPreferences(e, { root: dir }));
+    setPreferences(e, { root });
+    const b = createBot(e, creation({ name: "复核", color: "#C7A1FA", waveform: "noise" }));
     NodeAssert.equal(NodePath.dirname(e.s.vault(botFor(e.s, b))), root);
     const ids = [b, a, f.botId];
     NodeAssert.throws(() => reorder(e, [b, b, a]));
     reorder(e, ids);
     NodeAssert.equal(new Set(e.snapshot().bots.map((b) => b.ui_synth_json.color)).size, 3);
-    NodeAssert.equal(f.sent.length, 0);
     await f.restart();
+    const next = f.engine();
+    NodeAssert.equal(createBot(next, request), a);
     NodeAssert.deepEqual(
-      f
-        .engine()
-        .snapshot()
-        .bots.map((b) => b.id),
+      next.snapshot().bots.map((b) => b.id),
       ids,
     );
-    NodeAssert.equal(f.engine().s.vault(botFor(f.engine().s, a)), dir);
-    NodeAssert.equal(botFor(f.engine().s, a).auth_generation, 1);
+    NodeAssert.equal(next.s.vault(botFor(next.s, a)), dir);
+    NodeAssert.equal(botFor(next.s, a).auth_generation, 1);
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test("only active drivers can be created, even with a matching provider stub", (t) => {
+  const f = fixture(t),
+    e = f.engine();
+  for (const provider of ["gemini", "custom"]) {
+    f.binding = { ...f.binding, provider_id: provider };
+    NodeAssert.throws(() => createBot(e, creation({ provider })));
+    NodeAssert.throws(() => e.configure({ ...settings, slug: "retired", provider }));
+  }
+  NodeAssert.equal(e.snapshot().bots.length, 1);
+  f.binding = { ...f.binding, provider_id: "antigravity", model_id: "gemini-example" };
+  const id = createBot(e, creation({ provider: "antigravity", model: "gemini-example" }));
+  NodeAssert.equal(botFor(e.s, id).provider_id, "antigravity");
+  NodeAssert.equal(botFor(e.s, id).model_id, "gemini-example");
+  NodeAssert.equal(f.sent.length, 0);
+});
+
+NodeTest.test(
+  "offline rename and appearance preserve the vault, approvals, routines and identity",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      botId = f.botId;
+    e.routines.upsert(plan(f));
+    const id = f.run(),
+      ticket = f.ticket();
+    const before = botFor(e.s, botId),
+      dir = e.s.vault(before);
+    const routines = e.routines.list();
+    const original = f.provider.binding;
+    let probes = 0;
+    f.provider.binding = () => {
+      probes++;
+      return undefined;
+    };
+    renameBot(e, { botId, name: "离线名字" });
+    NodeAssert.equal(botFor(e.s, botId).display_name, "离线名字");
+    f.provider.binding = () => {
+      probes++;
+      return { ...f.binding, account_stamp: "B" };
+    };
+    renameBot(e, { botId, name: "新名字" });
+    e.updateUiSynth({ botId, color: "#7CB4FF", waveform: "square" });
+    NodeAssert.equal(probes, 0);
+    const after = botFor(e.s, botId);
+    NodeAssert.equal(after.display_name, "新名字");
+    for (const key of Object.keys(before)) {
+      if (!["display_name", "ui_synth_json", "updated_at"].includes(key))
+        NodeAssert.equal(after[key], before[key], key);
+    }
+    NodeAssert.equal(e.s.vault(after), dir);
+    NodeAssert.deepEqual(e.routines.list(), routines);
+    NodeAssert.equal(f.ticket().id, ticket.id);
+    NodeAssert.equal(f.ticket().token, ticket.token);
+    NodeAssert.equal(f.job(id).status, "needs_approval");
+    f.provider.binding = original;
+    await f.restart();
+    NodeAssert.equal(f.ticket().id, ticket.id);
+    await approveLive(f.engine(), id);
+    NodeAssert.equal(f.sent.length, 1);
+  },
+);
+
+NodeTest.test(
+  "generic updates cannot replace identity, accept account drift or change per-turn effort",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      botId = f.botId;
+    const id = f.run(),
+      ticket = f.ticket(),
+      before = botFor(e.s, botId);
+    NodeAssert.throws(() =>
+      e.s.run("UPDATE bots SET provider_id='antigravity' WHERE bot_id=?", botId),
+    );
+    NodeAssert.throws(() => e.s.run("UPDATE bots SET model_id='another' WHERE bot_id=?", botId));
+    for (const [change, binding] of [
+      [{ provider: "antigravity" }, { provider_id: "antigravity" }],
+      [{ model: "alternate" }, { model_id: "alternate" }],
+      [{ thinking_level: "high" }, {}],
+      [{ files: false }, { account_stamp: "B" }],
+      [{ fanout: 3 }, { connection_stamp: "D" }],
+    ]) {
+      f.provider.binding = () => ({ ...f.binding, ...binding });
+      NodeAssert.throws(() => e.configure({ ...settings, ...change }, botId, 1));
+      NodeAssert.deepEqual(botFor(e.s, botId), before);
+      NodeAssert.deepEqual(f.ticket(), ticket);
+      NodeAssert.equal(f.job(id).status, "needs_approval");
+    }
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "a failed insert cleans only its own empty vault, never user files or a replacement",
+  (t) => {
+    const f = fixture(t),
+      { s } = f.engine();
+    let mode;
+    s.db.function("interfere", (name) => {
+      const dir = NodePath.join(s.root, name);
+      if (mode === "filled") NodeFS.writeFileSync(NodePath.join(dir, "keep"), "用户文件");
+      if (mode === "replaced") {
+        NodeFS.renameSync(dir, dir + ".moved");
+        NodeFS.mkdirSync(dir, { mode: 0o700 });
+      }
+      return 0;
+    });
+    s.db.exec(`CREATE TEMP TRIGGER forced BEFORE INSERT ON bots BEGIN
+    SELECT interfere(NEW.vault_dir_rel);
+    SELECT RAISE(ABORT, 'forced');
+  END`);
+    for (mode of ["empty", "filled", "replaced"]) {
+      NodeAssert.throws(() => f.engine().configure({ ...settings, slug: mode }));
+      NodeAssert.equal(NodeFS.existsSync(NodePath.join(s.root, mode)), mode !== "empty");
+    }
+    NodeAssert.equal(
+      NodeFS.readFileSync(NodePath.join(s.root, "filled", "keep"), "utf8"),
+      "用户文件",
+    );
+    NodeAssert.equal(s.get("SELECT count(*) n FROM bots").n, 1);
+    s.db.exec("DROP TRIGGER forced");
+    for (const slug of ["empty", "filled", "replaced"]) {
+      const id = f.engine().configure({ ...settings, slug });
+      NodeAssert.equal(botFor(s, id).vault_dir_rel, slug === "empty" ? slug : id);
+    }
+  },
+);
+
+NodeTest.test(
+  "missing archived vault permits a safe new root while its own path remains reserved",
+  (t) => {
+    const f = fixture(t),
+      e = f.engine();
+    const oldRoot = NodePath.join(f.home, "prior");
+    NodeFS.mkdirSync(oldRoot, { mode: 0o700 });
+    setPreferences(e, { root: oldRoot });
+    const id = createBot(e, creation());
+    const old = e.s.vault(botFor(e.s, id));
+    e.setStatus({ botId: id, generation: 1, status: "archived" });
+    NodeFS.renameSync(old, old + ".moved");
+    const root = NodePath.join(f.home, "newroot");
+    NodeFS.mkdirSync(root, { mode: 0o700 });
+    setPreferences(e, { root });
+    NodeAssert.equal(e.s.settings().bots_root, root);
+    NodeAssert.equal(NodeFS.existsSync(old), false);
+    NodeFS.mkdirSync(old, { mode: 0o700 });
+    NodeAssert.throws(() => setPreferences(e, { root: old }));
+    NodeAssert.throws(() => e.s.vault(botFor(e.s, id)));
+    NodeAssert.equal(e.s.settings().bots_root, root);
+    NodeAssert.equal(NodeFS.existsSync(old + ".moved"), true);
   },
 );
 
@@ -83,7 +292,9 @@ NodeTest.test(
     NodeAssert.throws(() => editLink(e, a, b, false));
     const row = e.snapshot().jobs.find((j) => j.id === b);
     NodeAssert.equal(row.shortId, "#T-002");
-    NodeAssert.deepEqual(row.connections, [{ id: a, shortId: "#T-001", input: 1 }]);
+    NodeAssert.deepEqual(row.connections, [
+      { id: a, shortId: "#T-001", input: 1, sourceStatus: "available" },
+    ]);
     const req = turn(f, "继续", b);
     const c = sendTurn(e, req);
     NodeAssert.equal(sendTurn(e, req), c);
@@ -113,141 +324,6 @@ NodeTest.test(
   },
 );
 
-NodeTest.test(
-  "Gemini state machine fails closed on error, tools, second turn, invalid stats and model drift",
-  () => {
-    const init = { type: "init", session_id: "session", model: defaultModel };
-    const delta = { type: "message", role: "assistant", content: "你好", delta: true };
-    const end = { type: "result", status: "success" };
-    for (const bad of [
-      init,
-      { type: "tool_use" },
-      { type: "error" },
-      { ...delta, role: "user" },
-      { ...delta, model: "auto" },
-      { ...delta, tool_calls: [] },
-      { ...end, stats: { tool_calls: 1 } },
-      { ...end, stats: { turns: 2 } },
-      { ...end, stats: { models: { unexpected: {} } } },
-      { ...delta, extra: { toolCall: true } },
-    ]) {
-      const frames = geminiFrames(defaultModel);
-      for (const item of [init, delta, delta]) NodeAssert.ok(frames.accept(JSON.stringify(item)));
-      NodeAssert.equal(frames.accept(JSON.stringify(bad)), false);
-      NodeAssert.equal(frames.accept(JSON.stringify(end)), false);
-      NodeAssert.equal(frames.receipt(), undefined);
-    }
-  },
-);
-const key = "syntheticTestKeyNeverPersisted01";
-function geminiFixture(t, mode = "ok") {
-  const f = fixture(t),
-    e = f.engine();
-  f.binding = { ...f.binding, provider_id: "gemini", model_id: defaultModel };
-  f.botId = quickCreate(e, false);
-  const folder = NodePath.join(f.home, "bundle");
-  NodeFS.mkdirSync(folder);
-  const file = NodePath.join(folder, "gemini.js");
-  NodeFS.writeFileSync(NodePath.join(f.home, "package.json"), "{}");
-  const ready = Promise.withResolvers();
-  const launched = [],
-    progress = [];
-  f.provider.prepare = (j) => {
-    const answer = j.depth === 1 ? response(JSON.parse(j.input_prompt)) : "第一段\n第二段";
-    // Each independent sandbox can read only its own synthetic package.
-    const dir = NodePath.join(f.home, NodeCrypto.randomUUID(), "bundle");
-    NodeFS.mkdirSync(dir, { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(dir, "..", "package.json"), "{}");
-    const script = NodePath.join(dir, "gemini.js");
-    NodeFS.writeFileSync(
-      script,
-      [
-        'const fs=require("fs"), args=process.argv.slice(2);',
-        'const input=fs.readFileSync(0,"utf8"), key=process.env.GEMINI_API_KEY;',
-        "if(!key || !input || args.includes(input) || args.some(s=>s.includes(key)) || process.env.OPENAI_API_KEY) process.exit(2);",
-        'if(args.slice(0,6).join(" ")!=="--model gemini-3.5-flash --output-format stream-json --approval-mode plan" || args[6]!=="--policy") process.exit(3);',
-        'if(!fs.readFileSync(args[7],"utf8").includes("deny") || fs.readFileSync(".gemini/settings.json","utf8").includes(key)) process.exit(4);',
-        "const emit=o=>console.log(JSON.stringify(o));",
-        'emit({type:"init",session_id:require("crypto").randomUUID(),model:args[1]});',
-        'emit({type:"message",role:"user",content:input});',
-        mode === "wait"
-          ? 'emit({type:"message",role:"assistant",delta:true,content:"等待取消\\n"});setInterval(()=>{},5000);'
-          : mode === "ok"
-            ? 'emit({type:"message",role:"assistant",delta:true,content:' +
-              JSON.stringify(typeof answer === "string" ? answer : JSON.stringify(answer)) +
-              '});emit({type:"result",status:"success"});'
-            : (mode === "secret"
-                ? 'emit({type:"message",role:"assistant",content:key});'
-                : "emit({type:" + JSON.stringify(mode) + "});") + "setInterval(()=>{},5000);",
-      ].join("\n"),
-    );
-    const worker = stageGeminiText(script, j, { key }, (v) => {
-      progress.push(v);
-      ready.resolve(v);
-    });
-    return {
-      release: worker.release,
-      send: (a) => {
-        launched.push(a.status);
-        return worker.send(a);
-      },
-    };
-  };
-  NodeFS.writeFileSync(file, "process.exit(0)", { mode: 0o700 });
-  return { f, e, file, launched, progress, ready: ready.promise };
-}
-
-NodeTest.test(
-  "Gemini CLI pin rejects impostors, no dispatch before approval, isolated stdin/stream and receipt",
-  async (t) => {
-    const { f, e, file, launched, progress } = geminiFixture(t);
-    NodeAssert.throws(() => officialGemini(file));
-    NodeAssert.equal(geminiHealth({ gemini_path: file, auth_mode: "environment" }).ready, false);
-    NodeAssert.throws(() => setPreferences(e, { binary: file, root: "", auth: "environment" }));
-    const job = sendTurn(e, turn(f, "只在标准输入中"));
-    NodeAssert.equal(f.ticket().provider, "gemini");
-    NodeAssert.equal(launched.length, 0);
-    NodeAssert.equal(f.action(job), undefined);
-    await approveLive(e, job);
-    NodeAssert.deepEqual(launched, ["executing"]);
-    NodeAssert.equal(f.job(job).summary_md, "第一段\n第二段");
-    NodeAssert.ok(progress.includes("第一段"));
-    NodeAssert.equal(f.action(job).status, "confirmed_success");
-    NodeAssert.equal(JSON.stringify([e.snapshot(), f.action(job)]).includes(key), false);
-  },
-);
-for (const mode of ["tool_use", "error", "secret"])
-  NodeTest.test(
-    "Gemini rejects " + mode + " immediately and never resends",
-    { timeout: 2000 },
-    async (t) => {
-      const { f, e, launched } = geminiFixture(t, mode);
-      const job = sendTurn(e, turn(f, "中断用例"));
-      await approveLive(e, job);
-      NodeAssert.equal(f.action(job).status, "outcome_unknown");
-      NodeAssert.equal(f.job(job).status, "needs_verification");
-      NodeAssert.equal(JSON.stringify([e.snapshot(), f.action(job)]).includes(key), false);
-      await f.restart();
-      NodeAssert.equal(launched.length, 1);
-    },
-  );
-NodeTest.test(
-  "built-in Gemini model contrast uses L3 once and verifies five isolated read-only calls",
-  async (t) => {
-    const { f, e, launched } = geminiFixture(t);
-    const id = startTrial(e, modelRequest(f));
-    const root = e.s.get("SELECT root_job_id FROM harness_trials WHERE trial_id=?", id).root_job_id;
-    NodeAssert.equal(launched.length, 0);
-    NodeAssert.match(f.ticket().prompt, /Gemini CLI/);
-    await approveLive(e, root);
-    await Promise.all(e.active.values());
-    NodeAssert.equal(f.job(root).status, "completed");
-    NodeAssert.equal(launched.length, 5);
-    NodeAssert.ok(checkedTrialProof(e.s, f.job(root)).digest);
-    NodeAssert.equal(actionsFor(e.s, root)[0].action_kind, "harness.authorize");
-    NodeAssert.equal(f.ticket(), undefined);
-  },
-);
 NodeTest.test("one workbench, no exposed engine switches or permanent rack", () => {
   const source = (name) => NodeFS.readFileSync("divano/macos/" + name + ".swift", "utf8");
   NodeAssert.match(source("SineHome"), /BotStudio\(/);
@@ -258,66 +334,6 @@ NodeTest.test("one workbench, no exposed engine switches or permanent rack", () 
     /switchStudio|EvoRack|MasterBus|bots\.setEvoEnabled|classic\(box\)|UNISON|MASTER BUS/,
   );
 });
-
-NodeTest.test(
-  "cancelling a live Gemini stream terminates the group and never retries the send",
-  { timeout: 2000 },
-  async (t) => {
-    const { f, e, ready, launched } = geminiFixture(t, "wait");
-    const job = sendTurn(e, turn(f, "取消测试"));
-    const pending = approveLive(e, job);
-    NodeAssert.equal(await ready, "等待取消");
-    e.cancel(job);
-    await pending;
-    NodeAssert.equal(f.action(job).status, "outcome_unknown");
-    await f.restart();
-    NodeAssert.equal(launched.length, 1);
-    NodeAssert.equal(f.job(job).status, "needs_verification");
-  },
-);
-
-NodeTest.test(
-  "v3 backfill preserves existing job and pending consent across two upgrades",
-  async (t) => {
-    const f = fixture(t);
-    const job = f.run();
-    const ticket = f.ticket();
-    f.engine().s.db.exec(
-      "DROP TRIGGER assign_task_number;DROP TABLE task_links; DROP TABLE task_numbers;DROP TABLE bot_folders;DROP TABLE workbench_settings;PRAGMA user_version=3",
-    );
-    for (let i = 0; i < 2; i++) {
-      await f.restart();
-      NodeAssert.equal(f.engine().s.get("PRAGMA user_version").user_version, 4);
-      NodeAssert.equal(f.ticket().id, ticket.id);
-      NodeAssert.equal(historyOf(f.engine(), job)[0].shortId, "#T-001");
-      NodeAssert.deepEqual(f.engine().s.all("PRAGMA foreign_key_check"), []);
-    }
-    NodeAssert.equal(f.sent.length, 0);
-  },
-);
-
-NodeTest.test(
-  "a clean library initializes its first Gemini Bot once and keeps the folder after rename",
-  async (t) => {
-    const f = fixture(t),
-      e = f.engine();
-    e.s.run("DELETE FROM bots");
-    f.provider.binding = () => undefined;
-    const id = quickCreate(e, true),
-      bot = botFor(e.s, id);
-    NodeAssert.equal(bot.display_name, "默认助手");
-    NodeAssert.equal(quickCreate(e, true), id);
-    const dir = e.s.vault(bot);
-    e.configure(
-      { name: "新名字", slug: bot.slug, files: false, provider: "gemini", model: defaultModel },
-      id,
-      1,
-    );
-    NodeAssert.equal(e.s.vault(botFor(e.s, id)), dir);
-    NodeAssert.equal(botFor(e.s, id).auth_generation, 1);
-    NodeAssert.equal(f.sent.length, 0);
-  },
-);
 
 NodeTest.test(
   "loopback liveness verifies the ECG asset, rejects unrelated icons and redirects",
@@ -338,5 +354,81 @@ NodeTest.test(
     NodeAssert.equal(await live(port), false);
     kind = "redirect";
     NodeAssert.equal(await live(port), false);
+  },
+);
+
+NodeTest.test(
+  "only explicit reauthentication can change binding and it cannot inherit pending consent",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      botId = f.botId;
+    e.routines.upsert(plan(f));
+    e.routines.arm({ botId, generation: 1, enabled: true, queued_job_policy: "drain" });
+    const pending = f.run(),
+      old = f.approval(),
+      before = botFor(e.s, botId);
+    e.reconnectBot(botId, 1);
+    NodeAssert.deepEqual(botFor(e.s, botId), before);
+    NodeAssert.equal(f.ticket().id, old.ticketId);
+    for (const change of [{ model_id: "another" }, { provider_id: "antigravity" }]) {
+      f.provider.binding = () => ({ ...f.binding, ...change });
+      NodeAssert.throws(() => e.reconnectBot(botId, 1));
+      NodeAssert.deepEqual(botFor(e.s, botId), before);
+      NodeAssert.equal(f.ticket().id, old.ticketId);
+    }
+    f.provider.binding = () => ({
+      ...f.binding,
+      account_stamp: "new",
+      connection_stamp: "new-link",
+    });
+    NodeAssert.throws(() => e.reconnectBot(botId, 2));
+    NodeAssert.equal(f.ticket().id, old.ticketId);
+    e.reconnectBot(botId, 1);
+    const after = botFor(e.s, botId);
+    NodeAssert.equal(after.account_stamp, "new");
+    NodeAssert.equal(after.connection_stamp, "new-link");
+    NodeAssert.equal(after.auth_generation, 2);
+    NodeAssert.equal(after.model_id, before.model_id);
+    NodeAssert.equal(after.provider_id, before.provider_id);
+    NodeAssert.equal(after.vault_identity, before.vault_identity);
+    NodeAssert.equal(after.auto_trigger_enabled, 0);
+    NodeAssert.equal(e.routines.list()[0].enabled, false);
+    NodeAssert.equal(f.job(pending).status, "cancelled");
+    NodeAssert.throws(() => e.decide(old));
+    await f.restart();
+    NodeAssert.equal(f.ticket(), undefined);
+    NodeAssert.throws(() => sendTurn(f.engine(), turn(f, "旧草稿")));
+    const fresh = sendTurn(f.engine(), { ...turn(f, "新任务"), generation: 2 });
+    NodeAssert.equal(f.job(fresh).status, "needs_approval");
+    NodeAssert.equal(f.sent.length, 0);
+  },
+);
+
+NodeTest.test(
+  "an interrupted explicit creation rolls back the intent and retries exactly once",
+  async (t) => {
+    const f = fixture(t),
+      e = f.engine(),
+      request = creation();
+    const root = NodePath.join(f.home, "custom");
+    NodeFS.mkdirSync(root, { mode: 0o700 });
+    setPreferences(e, { root });
+    const before = e.s.cursor();
+    e.s.db.exec(`CREATE TEMP TRIGGER fail_binding BEFORE INSERT ON bot_folders
+    BEGIN SELECT RAISE(ABORT,'injected folder failure'); END;`);
+    NodeAssert.throws(() => createBot(e, request), /injected folder failure/);
+    NodeAssert.deepEqual(e.s.cursor(), before);
+    NodeAssert.deepEqual(NodeFS.readdirSync(root), []);
+    NodeAssert.equal(e.snapshot().bots.length, 1);
+    NodeAssert.equal(e.s.get("SELECT count(*) n FROM bot_creations").n, 0);
+    await f.restart();
+    const id = createBot(f.engine(), request);
+    f.provider.binding = () => undefined;
+    NodeAssert.equal(createBot(f.engine(), request), id);
+    NodeAssert.equal(f.engine().snapshot().bots.length, 2);
+    NodeAssert.equal(NodeFS.readdirSync(root).length, 1);
+    NodeAssert.equal(f.engine().s.get("SELECT count(*) n FROM bot_creations").n, 1);
+    NodeAssert.equal(f.sent.length, 0);
   },
 );

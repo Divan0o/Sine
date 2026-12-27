@@ -1,10 +1,18 @@
 import { NodeSqlite, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { assertSafeStoreFile, badFolder, directory, invalid, need } from "./guards.ts";
 import { privateDirectoryId } from "./files.ts";
-import { migrationV1, migrationV2, migrationV3, migrationV4 } from "./migration.ts";
+import {
+  migrationV1,
+  migrationV2,
+  migrationV3,
+  migrationV4,
+  migrateV5,
+  closeRevokedTrials,
+} from "./migration.ts";
 
 export class BotStore {
   onEnd?: (id: string, status: string, now: number) => void;
+  private rollbacks: Array<() => void> = [];
   private committed: Array<() => void> = [];
   afterCommit(callback: () => void) {
     need(this.db.isTransaction, invalid);
@@ -44,7 +52,12 @@ export class BotStore {
           ).run(epoch, epoch, clock());
         }
         need(
-          version === 0 || version === 1 || version === 2 || version === 3 || version === 4,
+          version === 0 ||
+            version === 1 ||
+            version === 2 ||
+            version === 3 ||
+            version === 4 ||
+            version === 5,
           "任务库版本不兼容，已停止写入。",
         );
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
@@ -68,10 +81,12 @@ export class BotStore {
         if (version < 2) db.exec(migrationV2);
         if (version < 3) db.exec(migrationV3);
         if (version < 4) db.exec(migrationV4);
+        if (version < 5) migrateV5(this, clock());
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
           .get()?.daemon_epoch;
         need(typeof epoch === "string", invalid);
+        closeRevokedTrials(this, clock(), epoch);
         if (!build) return epoch;
         need(/^[a-f0-9]{64}$/u.test(build), invalid);
         const previous = this.get<{ entity_id: string }>(
@@ -95,8 +110,8 @@ export class BotStore {
     }
   }
   settings() {
-    return this.get<{ bots_root: string; gemini_path: string; auth_mode: string }>(
-      "SELECT * FROM workbench_settings WHERE singleton=1",
+    return this.get<{ bots_root: string }>(
+      "SELECT bots_root FROM workbench_settings WHERE singleton=1",
     )!;
   }
   ownsVault(path: string) {
@@ -116,7 +131,12 @@ export class BotStore {
     const name = reserved ? id : slug;
     const root = NodePath.join(parent, name);
     NodeFS.mkdirSync(root, { mode: 0o700 });
-    return { name, identity: privateDirectoryId(root) };
+    const identity = privateDirectoryId(root);
+    this.rollbacks.push(() => {
+      // Never recurse: a user file, replaced inode or symlink prevents cleanup.
+      if (privateDirectoryId(root) === identity) NodeFS.rmdirSync(root);
+    });
+    return { name, identity };
   }
   vault(b: { bot_id: string; vault_dir_rel: string; vault_identity: string | null }) {
     need(/^[a-z0-9][a-z0-9_-]*$/u.test(b.vault_dir_rel), badFolder);
@@ -164,9 +184,17 @@ export class BotStore {
       result = fn();
       need(!(result instanceof Promise), invalid);
       this.db.exec("COMMIT");
+      this.rollbacks = [];
     } catch (error) {
       this.committed = [];
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      for (const rollback of this.rollbacks.splice(0).reverse()) {
+        try {
+          rollback();
+        } catch {
+          /* Keep files on any uncertainty. */
+        }
+      }
       throw error;
     }
     // Notification failure after commit cannot roll back a durable approval.
@@ -197,12 +225,12 @@ export class BotStore {
   run(sql: string, ...args: NodeSqlite.SQLInputValue[]) {
     return this.db.prepare(sql).run(...args).changes;
   }
-  event(entity: string, id: string, kind: string, now: number) {
+  event(entity: string, id: string, kind: string, now: number, epoch = this.epoch) {
     need(this.db.isTransaction, invalid);
     this.dirty = true;
     this.run(
       "INSERT INTO daemon_events(daemon_epoch,entity_type,entity_id,event_kind,payload_json,created_at) VALUES(?,?,?,?,'{}',?)",
-      this.epoch,
+      epoch,
       entity,
       id,
       kind,

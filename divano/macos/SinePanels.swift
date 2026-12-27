@@ -118,7 +118,7 @@ struct SinePanels: View {
   }
   private var settings: some View {
     VStack(alignment: .leading, spacing: 11) {
-      panelLink("folder.badge.gearshape", "Bot 目录、Gemini CLI 与远程审批", "bots")
+      panelLink("folder.badge.gearshape", "Bot 目录与远程审批", "bots")
       let drafts = model.state.items("oldDrafts")
       if !drafts.isEmpty {
         panelLink("square.and.pencil", "旧版未发送的草稿", "oldDrafts", String(drafts.count))
@@ -173,18 +173,7 @@ struct SinePanels: View {
   private var grants: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("长期授权仅用于 Sine 的内置安装检查。服务商和 macOS 的授权仍在原处管理。").foregroundStyle(Ink.sub)
-      if model.state.items("grants").isEmpty { Text("还没有长期授权。").card() }
-      ForEach(model.state.items("grants")) { g in
-        HStack {
-          VStack(alignment: .leading, spacing: 6) {
-            Text((Ink.letters[g["target"]] ?? "") + " 安装检查").fontWeight(.semibold)
-            Text(g["assistant"] + " · " + (Ink.letters[g["member"]] ?? "") + " · " + g["project"])
-            Text(g["path"]).font(.system(size: 14)).foregroundStyle(Ink.sub).textSelection(.enabled)
-          }
-          Spacer()
-          Button("撤销") { model.send("revoke", ["grant": g.id]) }.buttonStyle(QuietButton(hot: true))
-        }.card()
-      }
+      ProjectGrantList(model:model).card()
     }
   }
   private var steps: some View {

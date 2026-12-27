@@ -37,11 +37,13 @@ reservation.listen(0, "127.0.0.1");
 await NodeEvents.once(reservation, "listening");
 const port = reservation.address().port;
 const home = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-pipe-"));
-const { fake, testAgy, calls } = providerFixtures(home);
 let child, end;
 try {
   reservation.close();
   await NodeEvents.once(reservation, "close");
+  const { fake, testAgy, calls } = providerFixtures(home, false, { bot: true });
+  NodeFS.mkdirSync(NodePath.join(home, ".codex"), { mode: 0o700 });
+  NodeFS.writeFileSync(NodePath.join(home, ".codex/auth.json"), "{}", { mode: 0o600 });
   const boot =
     'import {serveDesktop} from "./divano/macos/host.mjs"; await serveDesktop(process.env.HOME,' +
     port +
@@ -86,16 +88,10 @@ try {
   end = NodeEvents.once(child, "exit");
   child.stderr.on("data", (d) => process.stderr.write(String(d).slice(0, 390)));
   const input = NodeReadline.createInterface({ input: child.stdout });
+  const packets = input[Symbol.asyncIterator]();
   let state,
-    ready = false,
-    nonce = crypto.randomUUID(),
-    started = false,
-    readContext = false,
-    flushToken = crypto.randomUUID(),
-    flushRevision = crypto.randomUUID(),
-    flushSent = false,
-    flushConfirmed = false,
-    finished = false;
+    inbox,
+    ready = false;
   const profile = {
     id: crypto.randomUUID(),
     name: "Local fixture",
@@ -107,102 +103,139 @@ try {
   const post = (action) => child.stdin.write(JSON.stringify({ type: "native", action }) + "\n");
   const timeout = setTimeout(() => child.stdin.end(), 45_000);
   timeout.unref();
-  for await (const line of input) {
-    const packet = JSON.parse(line);
-    assert(!line.includes("/pair#token=") && !line.includes("wsTicket="));
-    if (packet.type === "error" || packet.event === "issue")
-      throw Error(packet.reason || packet.data.text);
-    if (packet.type === "open") {
-      assert(packet.owned);
-      ready = true;
-      post({ op: "hello", profiles: [profile], archive: { enabled: false } });
-    }
-    if (packet.event === "state") {
-      assert(ready, "a pre-open snapshot could consume a reconnecting draft");
-      assert(
-        packet.data.models.some((model) => model.id === "api:" + profile.id + "/" + profile.model),
-        "the first and subsequent snapshots must include the profiles from hello",
-      );
-      state = packet.data;
-      if (ready && !started && state.models.some((m) => m.model === "gpt-test")) {
-        started = true;
-        const html = await (await fetch("http://127.0.0.1:" + port + "/")).text();
-        assert.equal(html, marker);
-        post({
-          op: "begin",
-          id: "",
-          nonce,
-          text: "离线模拟",
-          project: state.scratch,
-          mode: "direct",
-          route: { member: "codex", model: "gpt-test" },
-        });
+  async function receive(match, label, allowedIssue) {
+    while (true) {
+      const { done, value: line } = await packets.next();
+      assert(!done, "Host ended before " + label);
+      const packet = JSON.parse(line);
+      assert(!line.includes("/pair#token=") && !line.includes("wsTicket="));
+      if (packet.type === "error") throw Error(packet.reason);
+      if (packet.event === "issue") assert.equal(packet.data.op, allowedIssue, label);
+      if (packet.event === "state") {
+        assert(ready, "a pre-open snapshot could consume a reconnecting draft");
+        state = packet.data;
+        assert.equal(state.rooms.length, 0);
+        assert(!state.models.some((model) => ["api", "gemini"].includes(model.member)));
+        assert(!line.includes(profile.id));
       }
-      if (started && !readContext && state.rows.at(-1)?.state === "completed") {
-        assert.equal(state.rows.length, 2);
-        assert.match(state.rows[1].body, /隔离回放已完成/u);
-        readContext = true;
-        post({
-          op: "context",
-          id: state.id,
-          mode: "direct",
-          project: state.project,
-          route: { member: "codex", model: "gpt-test" },
-          assistant: state.primary,
-          nonce,
-        });
+      if (packet.event === "botInbox") {
+        assert(ready);
+        inbox = packet.data;
+        assert.equal(inbox.issue, undefined);
+        assert(!inbox.tickets.some((t) => Object.hasOwn(t, "token")));
       }
-    }
-    if (packet.event === "context") {
-      const report = packet.data;
-      assert.equal(report.id, state.id);
-      assert(report.items.some((i) => i.kind === "reply" && i.anchor === state.rows[1].id));
-      assert(report.token);
-      post({
-        op: "applyContext",
-        id: state.id,
-        mode: "direct",
-        project: state.project,
-        route: { member: "codex", model: "gpt-test" },
-        assistant: state.primary,
-        nonce,
-        choice: { token: report.token, mode: "empty", pins: [], items: [] },
-      });
-    }
-    if (packet.event === "contextApplied") {
-      assert.equal(packet.data.choice.mode, "empty");
-      flushSent = true;
-      post({
-        op: "draft",
-        id: state.id,
-        text: "验收退出前草稿",
-        project: state.project,
-        assistant: state.primary,
-        draftRevision: flushRevision,
-        flushToken,
-      });
-    }
-    if (packet.event === "draftFlushed") {
-      assert(flushSent);
-      assert.equal(packet.data.flushToken, flushToken);
-      assert.equal(packet.data.id, state.id);
-      assert.equal(packet.data.draftRevision, flushRevision);
-      assert.equal("text" in packet.data, false);
-      assert(!line.includes("验收退出前草稿"));
-      flushConfirmed = true;
-      finished = true;
-      break;
-    }
-    if (packet.event === "prepared") {
-      assert.equal(packet.data.nonce, nonce);
-      post({ op: "dispatch", nonce, token: packet.data.token });
+      assert(!["prepared", "sent", "api", "draftFlushed"].includes(packet.event), label);
+      if (match(packet)) return packet.data;
     }
   }
+  async function bot(method, fields, blocked = false) {
+    const requestId = crypto.randomUUID();
+    post({ op: "bot", requestId, method, ...fields });
+    const result = await receive(
+      (p) => p.event === "botResult" && p.data.requestId === requestId,
+      method,
+    );
+    if (blocked) assert(result.issue, method);
+    else assert.equal(result.issue, undefined, method);
+    return result;
+  }
+  await receive((p) => p.type === "open" && p.owned, "owned host");
+  ready = true;
+  post({ op: "hello", profiles: [profile], archive: { enabled: false } });
+  await receive(
+    () => inbox && state?.models.some((m) => m.member === "codex" && m.model === "gpt-test"),
+    "hello",
+  );
+  post({ op: "history.list", query: "", offset: 0 });
+  const index = await receive((p) => p.event === "historyIndex", "empty history");
+  assert.deepEqual(index.items, []);
+  assert.equal(index.more, false);
+  assert.deepEqual(inbox.bots, []);
+  assert.deepEqual(inbox.tickets, []);
+  const html = await (await fetch("http://127.0.0.1:" + port + "/", { redirect: "error" })).text();
+  assert.equal(html, marker);
+  const nonce = crypto.randomUUID();
+  for (const action of [
+    {
+      op: "begin",
+      nonce,
+      id: "",
+      mode: "direct",
+      project: crypto.randomUUID(),
+      text: "已停用",
+      route: { member: "codex", model: "gpt-test" },
+    },
+    { op: "dispatch", nonce, token: crypto.randomUUID() },
+    {
+      op: "draft",
+      id: "",
+      text: "不要写入旧草稿",
+      draftRevision: crypto.randomUUID(),
+      flushToken: crypto.randomUUID(),
+    },
+  ]) {
+    post(action);
+    const refused = await receive((p) => p.event === "issue", action.op, action.op);
+    assert.match(refused.text, /查阅|只读/u);
+    for (const privateField of [action.text, action.token, action.flushToken].filter(Boolean))
+      assert(!JSON.stringify(refused).includes(privateField));
+  }
+  const creation = {
+    key: crypto.randomUUID(),
+    name: "离线回放",
+    provider: "codex",
+    model: "gpt-test",
+    waveform: "sine",
+    color: "#72D9AF",
+  };
+  const botId = (await bot("workbench.create", creation)).id;
+  assert(botId);
+  assert.equal((await bot("workbench.create", creation)).id, botId);
+  assert.deepEqual(
+    inbox.bots.map((b) => b.id),
+    [botId],
+  );
+  const turn = {
+    botId,
+    generation: 1,
+    previous: "",
+    key: crypto.randomUUID(),
+    prompt: "离线收件箱测试",
+    thinking_level: "high",
+  };
+  const jobId = (await bot("workbench.send", turn)).id;
+  assert(jobId);
+  assert.equal((await bot("workbench.send", turn)).id, jobId);
+  assert.equal(inbox.tickets.length, 1);
+  const ticket = inbox.tickets[0];
+  assert.equal(ticket.jobId, jobId);
+  assert.equal(ticket.thinking_level, "high");
+  assert.equal(ticket.prompt, turn.prompt);
+  assert(ticket.ref && ticket.id);
+  const approval = { ticketId: ticket.id, ref: ticket.ref, decision: "approve" };
+  await bot("approvals.decide", { ...approval, ref: crypto.randomUUID() }, true);
+  assert(!NodeFS.existsSync(calls + ".exec"));
+  await bot("approvals.decide", approval);
+  const completed = () => inbox.jobs.find((j) => j.id === jobId)?.status === "completed";
+  if (!completed()) await receive(completed, "approved job");
+  await bot("approvals.decide", approval, true);
+  const { history } = await bot("workbench.history", { jobId });
+  assert.equal(history.length, 1);
+  assert.equal(history[0].message, turn.prompt);
+  assert.equal(history[0].reply, "离线任务已完成");
+  assert.equal(history[0].thinking_level, "high");
+  assert.equal(inbox.tickets.length, 0);
+  assert.deepEqual(
+    NodeFS.readFileSync(calls + ".exec", "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+    [['model_reasoning_effort="high"']],
+  );
+  assert(!NodeFS.readFileSync(calls, "utf8").includes("turn/start"));
   clearTimeout(timeout);
-  assert(finished && flushConfirmed, "No signed round trip or draft flush confirmation");
-  assert.equal(NodeFS.readFileSync(calls, "utf8").split("turn/start").length, 2);
   console.log(
-    "PASS cold boot + hello profiles before broadcast + private pipe + signed runtime + isolated Codex mock + inline reply + context preview and draft + draftFlushed receipt + exactly one dispatch",
+    "PASS private pipe, hello barrier, no old assistant writes, offline Bot creation, effort, single authorized dispatch, duplicate refusal and exact signed history",
   );
 } finally {
   if (child?.exitCode === null) {
