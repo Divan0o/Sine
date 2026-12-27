@@ -250,8 +250,7 @@ struct StudioTrack: View, Equatable {
         configure()
         return
       }
-      bots.choose(bot.id)
-      if !bots.target.isEmpty && bots.history.isEmpty { bots.openClip(model, bots.target) }
+      bots.selectTrack(model, bot.id)
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(bot["name"])

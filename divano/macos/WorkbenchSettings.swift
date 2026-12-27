@@ -599,7 +599,7 @@ private struct SkillsKnowledgeSection: View {
               }
               Spacer()
               Button("定位 Bot") {
-                bots.choose(skill["botId"])
+                bots.selectTrack(model, skill["botId"])
                 bots.settingsPage = nil
               }
               .buttonStyle(QuietButton(hot: true))

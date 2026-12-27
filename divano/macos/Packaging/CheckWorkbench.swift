@@ -300,10 +300,12 @@ private final class CheckWorkbench: NSObject {
       check("highlightDisplay", 50)
       check("historyDisplay", 100)
     }
-    if scenario == "settings" {
+    if scenario == "settings" || scenario == "rapid" {
       check("gearMenuDisplay", 50)
       check("settingsDisplay", 100)
     }
+    if scenario == "collapsed" { check("collapsedSwitch", 50) }
+    if scenario == "dense" { check("denseHistory", 100) }
     if ["scroll", "zoom", "drag"].contains(scenario) {
       check("displayInterval", 16.7)
       if over100 > 0 { exceeded.append("mainOver100") }
@@ -531,12 +533,30 @@ private final class CheckWorkbench: NSObject {
     }
     report("settings")
   }
-  func settingsTrial() -> Bool {
+  // Repeat the short intervals that dropped clicks during the old popover animation.
+  func rapidMenu() {
+    for _ in 0..<(args.contains("--smoke") ? 1 : 5) {
+      for delay in [95, 110, 130] {
+        guard settingsTrial(delay: delay) else { misses += 1; return }
+      }
+    }
+  }
+  func settingsTrial(delay: Int? = nil) -> Bool {
     guard let gear = root.find({ baseline ? $0.label == "设置" : $0.id == "gear" }) else {
       return false
     }
-    var start = now()
-    gear.click()
+    // Reading the SwiftUI AX frame can instantiate offscreen rows. Let that
+    // layout commit before injecting either click. Keep its cost visible and
+    // preserve the original settings benchmark (which includes this work).
+    let lookup = now()
+    let point = gear.center
+    if delay != nil {
+      guard nextDisplay() else { return false }
+      add("locateGearAndLayout", now() - lookup)
+    }
+    var start = delay == nil ? lookup : now()
+    gear.event(.leftMouseDown, at: point)
+    gear.event(.leftMouseUp, at: point)
     if !baseline {
       var option: Element?
       repeat {
@@ -547,6 +567,16 @@ private final class CheckWorkbench: NSObject {
         return false
       }
       add("gearMenuDisplay", now() - start)
+      if let delay {
+        let remaining = Double(delay) - (now() - start)
+        let source = gear.window.convertPoint(toScreen: gear.center)
+        let firstRow = option.window.convertPoint(toScreen: option.center)
+        guard remaining > 0, option.window.isVisible,
+          abs(source.y - firstRow.y) < 3 * gear.rect.height
+        else { return false }
+        pump(until: Date().addingTimeInterval(remaining / 1000))
+        add("clickDelay", now() - start)
+      }
       start = now()
       option.click()
     }
@@ -563,13 +593,141 @@ private final class CheckWorkbench: NSObject {
       guard view.find({ $0.label.contains("模型连接") && $0.enabled }) != nil else { continue }
       back = view.find { (baseline ? $0.label == "关闭" : $0.id == "back") && $0.enabled }
     } while back == nil && now() - start < 2500
-    guard let back else { return false }
+    guard let back, baseline || bots.settingsPage == "通用" else { return false }
     add(baseline ? "gearSheetDisplay" : "settingsDisplay", now() - start)
     back.click()
-    guard wait(2.5, for: { window.attachedSheet == nil && model.panel == nil }),
-      nextDisplay()
+    guard wait(2.5, for: {
+      window.attachedSheet == nil && model.panel == nil && (baseline || bots.settingsPage == nil)
+    }), nextDisplay()
     else { return false }
     return true
+  }
+  func collapsedTracks() -> Bool {
+    // Visit two tasks first, so returning to a track can restore a real selection.
+    for index in [0, 1] {
+      guard let clip = task(index) else { return false }
+      clip.click()
+      guard wait(for: { bots.history.last?.id == "J\(index)" }), nextDisplay() else { return false }
+    }
+    guard let hide = root.pane({ $0.id == "collapse-conversation" }) else { return false }
+    hide.click()
+    guard wait(for: { bots.layout.collapsed }), nextDisplay() else { return false }
+    for step in 0..<n {
+      let index = step % 2
+      guard let header = track(index) else { return false }
+      let start = now()
+      header.click()
+      guard nextDisplay(), bots.selectedBot == "B\(index)", bots.target == "J\(index)",
+        bots.layout.collapsed, root.find({ $0.id == "expand-conversation" }) != nil
+      else { return false }
+      add("collapsedSwitch", now() - start)
+    }
+    guard let expand = root.find({ $0.id == "expand-conversation" }) else { return false }
+    expand.click()
+    guard nextDisplay(), !bots.layout.collapsed,
+      root.pane({ $0.value == "History-1" }) != nil,
+      let hideAgain = root.pane({ $0.id == "collapse-conversation" })
+    else { return false }
+    hideAgain.click()
+    guard nextDisplay(), bots.layout.collapsed, let clip = task(0) else { return false }
+    clip.click()
+    return nextDisplay() && !bots.layout.collapsed && bots.target == "J0"
+      && root.pane({ $0.value == "History-0" }) != nil
+  }
+  // Inspect the real recycled buttons, not off-screen accessibility nodes.
+  private func clips(_ lane: NSScrollView) -> [NSButton] {
+    guard let doc = lane.documentView else { return [] }
+    let buttons = doc.subviews.compactMap { $0 as? NSButton }
+    return buttons
+      .filter { $0.accessibilityIdentifier().hasPrefix("task-J") }
+      .sorted { $0.frame.minX < $1.frame.minX }
+  }
+
+  private func visibleLanes(_ view: NSView) -> [NSScrollView] {
+    if let lane = view as? NSScrollView, !clips(lane).isEmpty {
+      return lane.visibleRect.height >= lane.bounds.height - 1 ? [lane] : []
+    }
+    return view.subviews.flatMap(visibleLanes)
+  }
+
+  private func checkLane(_ lane: NSScrollView, owner: Int) -> Bool {
+    guard let doc = lane.documentView, let header = track(owner),
+      abs(header.center.y - lane.convert(lane.bounds, to: nil).midY) < 1
+    else { return false }
+    let bot = "B\(owner)"
+    let expected = Array(stride(from: owner, to: jobs, by: count))
+    // Reach the end through the ordinary near-edge pagination trigger.
+    while bots.lane(bot).count < expected.count {
+      let before = doc.frame.width
+      doc.scroll(NSPoint(x: before - lane.contentSize.width, y: 0))
+      guard wait(for: { doc.frame.width > before }) else { return false }
+    }
+    guard bots.lane(bot).map(\.id) == expected.map({ "J\($0)" }) else { return false }
+    for column in [0, (expected.count - 1) / 2, expected.count - 1] {
+      let progress = CGFloat(column) / CGFloat(expected.count - 1)
+      doc.scroll(NSPoint(x: progress * (doc.frame.width - lane.contentSize.width), y: 0))
+      let index = expected[column]
+      let target = "task-J\(index)"
+      guard wait(for: { self.clips(lane).contains { $0.accessibilityIdentifier() == target } }),
+        nextDisplay()
+      else { return false }
+      let row = clips(lane)
+      guard let slot = row.firstIndex(where: { $0.accessibilityIdentifier() == target }),
+        row.count > 1, row[slot].frame.width > 0,
+        row.count <= Int(ceil(lane.contentSize.width / row[slot].frame.width)) + 4
+      else { return false }
+      var lastX = -CGFloat.infinity
+      for (position, button) in row.enumerated() {
+        let ordinal = column + position - slot
+        let frame = button.frame
+        guard expected.indices.contains(ordinal),
+          button.accessibilityIdentifier() == "task-J\(expected[ordinal])",
+          frame.width > 0, frame.height > 0, frame.minX >= lastX,
+          abs(frame.midY - row[slot].frame.midY) < 0.5
+        else { return false }
+        lastX = frame.maxX
+      }
+      let clip = Element(node: row[slot], window: window)
+      guard lane.convert(lane.visibleRect, to: nil).contains(clip.center) else { return false }
+      let start = now()
+      clip.click()
+      guard wait(for: { bots.target == "J\(index)" && bots.selectedBot == bot }),
+        nextDisplay(), clip.selected,
+        wait(for: { self.root.pane { $0.value == "History-\(index)" } != nil }),
+        root.pane({ $0.value == "Summary-\(index)" }) != nil
+      else { return false }
+      add("denseHistory", now() - start)
+    }
+    return true
+  }
+
+  private func denseTracks() -> Bool {
+    guard let host = window.contentView, let first = visibleLanes(host).first,
+      let stack = first.enclosingScrollView, let doc = stack.documentView
+    else { return false }
+    var seen = Set<Int>()
+    for _ in 0..<count {
+      let lanes = visibleLanes(host).sorted {
+        $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY
+      }
+      var lastY = -CGFloat.infinity
+      for lane in lanes {
+        let rect = lane.convert(lane.bounds, to: nil)
+        guard rect.minY >= lastY, let name = clips(lane).first?.accessibilityIdentifier(),
+          let id = Int(name.dropFirst("task-J".count))
+        else { return false }
+        lastY = rect.maxY
+        let owner = id % count
+        if seen.insert(owner).inserted && !checkLane(lane, owner: owner) { return false }
+      }
+      if seen.count == count { return true }
+      let visible = stack.documentVisibleRect
+      let y = min(visible.minY + visible.height * 0.75, doc.frame.height - visible.height)
+      guard y > visible.minY else { return false }
+      doc.scroll(NSPoint(x: 0, y: y))
+      guard nextDisplay(), nextDisplay() else { return false }
+    }
+    return false
   }
   func scroll(_ view: NSView) -> NSScrollView? {
     if let scroll = view as? NSScrollView, let doc = scroll.documentView,
@@ -788,18 +946,38 @@ private final class CheckWorkbench: NSObject {
     if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
     report("display")
     if args.contains("--focus") {
+      // An accessory app may have a visible window without keyboard focus.
+      // Start the 300 drags only after AppKit has activated this QA process.
+      NSApp.activate(ignoringOtherApps: true)
+      window.makeKeyAndOrderFront(nil)
+      guard wait(2.5, for: { NSApp.isActive && window.isKeyWindow }) else {
+        print("QA window did not acquire focus")
+        failures += 1
+        return
+      }
       compareFocus()
       return
     }
     var ran = false
     for scenario in [
       "firstTask", "task", "bot", "slow", "stream", "settings", "scroll", "zoom", "drag", "preview",
-      "paint",
+      "paint", "rapid", "collapsed", "dense",
     ] {
+      // These tests need an untouched viewport. Run in a fresh process with --only.
+      if ["rapid", "collapsed", "dense"].contains(scenario) && !args.contains("--only") { continue }
       if baseline && ["zoom", "drag", "paint"].contains(scenario) { continue }
       if args.contains("--only") && !args.contains(scenario) { continue }
       ran = true
       switch scenario {
+      case "dense":
+        if !denseTracks() { misses += 1 }
+        report(scenario)
+      case "rapid":
+        rapidMenu()
+        report(scenario)
+      case "collapsed":
+        if !collapsedTracks() { misses += 1 }
+        report(scenario)
       case "paint": paint()
       case "preview": preview()
       case "settings": panel()
