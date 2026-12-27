@@ -1,6 +1,6 @@
 import { graphemePrefix } from "../../../../packages/shared/src/graphemePrefix.ts";
 import { NodeFS, NodeOS, NodePath } from "./platform.ts";
-import { botFor, editableBot, jobFor, isTrialJob } from "./domain.ts";
+import { botFor, editableBot, jobFor, isTrialJob, type TaskRef } from "./domain.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import {
   contextUnavailable,
@@ -14,6 +14,7 @@ import {
   text,
 } from "./guards.ts";
 import { appearance } from "./tracks.ts";
+import { liveDelivery } from "./deliveryAccess.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 
 import { botViews } from "./projections.ts";
@@ -212,6 +213,7 @@ function source(e: BotEngine, id: string) {
   const j = jobFor(e.s, id);
   need(
     !isTrialJob(j) &&
+      liveDelivery(e.s, j) &&
       !!j.summary_md &&
       botFor(e.s, j.bot_id).status !== "archived" &&
       e.s.get<{ state: string }>(
@@ -310,13 +312,14 @@ function buildContextLines(
   turns: readonly TurnContext[],
   links: readonly LinkContext[],
   budget: number,
-): string[] | null {
+): { lines: string[]; includedLinks: number[] } | null {
   const tryBuild = (
     turnSlice: readonly TurnContext[],
     linkSlice: readonly LinkContext[],
     caps: { msg: number; reply: number; summary: number },
-  ): string[] | null => {
+  ): { lines: string[]; includedLinks: number[] } | null => {
     const lines: string[] = [];
+    const includedLinks: number[] = [];
     let omittedTurns = turns.length - turnSlice.length;
     let omittedLinks = 0;
     let truncated = 0;
@@ -364,6 +367,7 @@ function buildContextLines(
         linkStates.push(`${link.shortId} 纳入`);
       }
       lines.push(link.label + summary.text);
+      includedLinks.push(i);
       keptItems++;
     }
     if (keptItems === 0) return null;
@@ -372,7 +376,7 @@ function buildContextLines(
     if (note) headers.push(note);
     if (linkStates.length > 0) headers.push("上游：" + linkStates.join("，"));
     if (headers.length > 0) lines.unshift(...headers);
-    return lines.join("\n").length <= budget ? lines : null;
+    return lines.join("\n").length <= budget ? { lines, includedLinks } : null;
   };
 
   for (const caps of contextCaps) {
@@ -455,6 +459,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
       need(b.provider_id === "codex", unavailable);
     const attachmentText = formatTextAttachments(staged);
     let prompt = attachmentText ? `${message}\n${attachmentText}` : message;
+    let includedRefs: TaskRef[] = [];
     if (p.previous) {
       const parent = jobFor(s, p.previous);
       need(
@@ -499,6 +504,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
           parent.job_id,
         );
         need(links.length <= 4, contextUnavailable);
+        const linkRefs: TaskRef[] = [];
         const linkContexts: LinkContext[] = links.map((link) => {
           const prev = (() => {
             try {
@@ -507,6 +513,16 @@ export function sendTurn(e: BotEngine, p: Turn) {
               need(false, contextUnavailable);
             }
           })();
+          linkRefs.push({
+            job_id: prev.job_id,
+            bot_id: prev.bot_id,
+            auth_generation: prev.auth_generation,
+            provider_id: prev.provider_id,
+            model_id: prev.model_id,
+            connection_stamp: prev.connection_stamp,
+            account_stamp: prev.account_stamp,
+            summary_sha256: hash(prev.summary_md!),
+          });
           const shortId = "#T-" + String(link.number).padStart(3, "0");
           return {
             shortId,
@@ -519,11 +535,12 @@ export function sendTurn(e: BotEngine, p: Turn) {
         const reserved = attachmentText ? attachmentText.length + 1 : 0;
         const budget = 4096 - (header.length + taskLabel.length + message.length + reserved + 3);
         need(budget > 0, contextUnavailable);
-        const contextLines = buildContextLines(turnContexts, linkContexts, budget);
-        need(contextLines, contextUnavailable);
+        const context = buildContextLines(turnContexts, linkContexts, budget);
+        need(context, contextUnavailable);
+        includedRefs = context.includedLinks.map((i) => linkRefs[i]!);
         prompt = [
           header,
-          ...contextLines,
+          ...context.lines,
           taskLabel,
           message,
           ...(attachmentText ? [attachmentText] : []),
@@ -554,6 +571,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
         JSON.stringify({
           ...current,
           ...(p.previous ? { conversation: hash(checkedPrompt) } : {}),
+          ...(includedRefs.length ? { taskRefs: includedRefs } : {}),
           ...(bound.length ? { attachments: bound } : {}),
         }),
         jobId,

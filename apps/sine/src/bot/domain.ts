@@ -1,5 +1,7 @@
+import { isTrialJob, liveDelivery } from "./deliveryAccess.ts";
+export { isTrialJob } from "./deliveryAccess.ts";
 import type { Level } from "./policy.ts";
-import { need, invalid } from "./guards.ts";
+import { need, invalid, hash } from "./guards.ts";
 import type { BotStore } from "./store.ts";
 
 export type Binding = {
@@ -154,9 +156,6 @@ export function transition(
   if (finished || next === "blocked" || next === "needs_verification")
     s.onEnd?.(j.job_id, next, now);
 }
-export function isTrialJob(j: Job) {
-  return Object.hasOwn(JSON.parse(j.scope_json), "harness");
-}
 export function sameBinding(a: Binding, b: Binding | undefined) {
   return (
     !!b &&
@@ -185,24 +184,86 @@ export function pinnedOwner(s: BotStore, j: Job) {
     sameBinding(j, b)
   );
 }
-export function authorized(s: BotStore, j: Job, provider: Provider) {
-  if (j.parent_job_id) {
-    const parent = jobFor(s, j.parent_job_id);
-    if (
-      parent.depth + 1 !== j.depth ||
-      parent.root_job_id !== j.root_job_id ||
-      ["cancelled", "expired", "failed", "blocked"].includes(parent.status) ||
-      !authorized(s, parent, provider)
-    )
-      return false;
-  }
-  if (!["codex", "antigravity"].includes(j.provider_id)) return false;
+export type TaskRef = Binding & {
+  job_id: string;
+  bot_id: string;
+  auth_generation: number;
+  summary_sha256: string;
+};
+function authorizedRef(
+  s: BotStore,
+  ref: unknown,
+  provider: Provider,
+  visited: Set<string>,
+  verified: Set<string>,
+): boolean {
+  if (typeof ref !== "object" || ref === null || Array.isArray(ref)) return false;
+  const r = ref as TaskRef;
+  if (typeof r.job_id !== "string") return false;
+  const src = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", r.job_id);
   if (
-    j.thinking_level &&
-    j.thinking_level !== "default" &&
-    provider.efforts &&
-    !provider.efforts(j.provider_id, j.model_id).includes(j.thinking_level)
+    !src ||
+    src.status !== "completed" ||
+    src.bot_id !== r.bot_id ||
+    src.auth_generation !== r.auth_generation ||
+    !sameBinding(r, src) ||
+    typeof src.summary_md !== "string" ||
+    hash(src.summary_md) !== r.summary_sha256 ||
+    isTrialJob(src) ||
+    !liveDelivery(s, src)
   )
     return false;
-  return pinnedOwner(s, j) && sameBinding(j, provider.binding(j.provider_id, j.model_id));
+  return authorizedJob(s, src, provider, visited, verified);
+}
+function authorizedJob(
+  s: BotStore,
+  j: Job,
+  provider: Provider,
+  visited: Set<string>,
+  verified: Set<string>,
+): boolean {
+  if (verified.has(j.job_id)) return true;
+  if (visited.has(j.job_id)) return false;
+  visited.add(j.job_id);
+  try {
+    if (j.parent_job_id) {
+      const parent = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", j.parent_job_id);
+      if (
+        !parent ||
+        parent.depth + 1 !== j.depth ||
+        parent.root_job_id !== j.root_job_id ||
+        ["cancelled", "expired", "failed", "blocked"].includes(parent.status) ||
+        !authorizedJob(s, parent, provider, visited, verified)
+      )
+        return false;
+    }
+    if (!["codex", "antigravity"].includes(j.provider_id)) return false;
+    if (
+      j.thinking_level &&
+      j.thinking_level !== "default" &&
+      provider.efforts &&
+      !provider.efforts(j.provider_id, j.model_id).includes(j.thinking_level)
+    )
+      return false;
+    if (!pinnedOwner(s, j) || !sameBinding(j, provider.binding(j.provider_id, j.model_id)))
+      return false;
+    const scope: unknown = JSON.parse(j.scope_json);
+    if (typeof scope !== "object" || scope === null || Array.isArray(scope)) return false;
+    if (Object.hasOwn(scope, "taskRefs")) {
+      const refs = (scope as Record<string, unknown>).taskRefs;
+      if (!Array.isArray(refs) || refs.length === 0 || refs.length > 4) return false;
+      for (const ref of refs) {
+        if (!authorizedRef(s, ref, provider, visited, verified)) return false;
+      }
+    }
+    verified.add(j.job_id);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    visited.delete(j.job_id);
+  }
+}
+export function authorized(s: BotStore, j: Job, provider: Provider) {
+  return authorizedJob(s, j, provider, new Set(), new Set());
 }

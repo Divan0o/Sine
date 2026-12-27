@@ -3,6 +3,16 @@ import type { BotStore } from "./store.ts";
 
 const MAX_UPSTREAMS = 4;
 
+function validPair(sourceId: unknown, targetId: unknown): boolean {
+  return (
+    typeof sourceId === "string" &&
+    typeof targetId === "string" &&
+    sourceId.trim().length > 0 &&
+    targetId.trim().length > 0 &&
+    sourceId !== targetId
+  );
+}
+
 function canonicalCard(s: BotStore, id: string): string {
   return (
     s.get<{ card_id: string }>("SELECT card_id FROM card_attempts WHERE job_id = ?", id)?.card_id ??
@@ -10,19 +20,18 @@ function canonicalCard(s: BotStore, id: string): string {
   );
 }
 
+// Keep canTrigger (canonical card_id graph across task_numbers, task_links,
+// card_edges, handoff_edges and active parent jobs) and canLink (raw job_id
+// task_numbers/task_links graph on DatabaseSync) independent because their
+// node domains are not equivalent (e.g., multiple attempts on one card count
+// as 1 upstream in canTrigger but separately in canLink).
 export function canTrigger(
   s: BotStore,
   sourceId: string,
   targetId: string,
   ignoreEdgeId?: string,
 ): boolean {
-  if (
-    typeof sourceId !== "string" ||
-    typeof targetId !== "string" ||
-    sourceId.trim().length === 0 ||
-    targetId.trim().length === 0 ||
-    sourceId === targetId
-  ) {
+  if (!validPair(sourceId, targetId)) {
     return false;
   }
   if (
@@ -132,13 +141,7 @@ export function canLink(
   upstream: string,
   downstream: string,
 ): boolean {
-  if (
-    typeof upstream !== "string" ||
-    typeof downstream !== "string" ||
-    upstream.trim().length === 0 ||
-    downstream.trim().length === 0 ||
-    upstream === downstream
-  ) {
+  if (!validPair(upstream, downstream)) {
     return false;
   }
 

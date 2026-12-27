@@ -1,3 +1,5 @@
+import { isTrialRef, liveDelivery } from "./deliveryAccess.ts";
+export { liveDelivery } from "./deliveryAccess.ts";
 import { NodeCrypto } from "./platform.ts";
 import {
   authorized,
@@ -118,7 +120,7 @@ function revoke(e: BotEngine, r: Edge) {
     const j = jobFor(s, row.job_id);
     if (["queued", "running", "needs_approval", "blocked"].includes(j.status))
       e.stop(j.job_id, e.clock());
-    else if (j.status === "completed") e.stopDescendants(j.job_id, e.clock());
+    else e.stopDescendants(j.job_id, e.clock());
   }
 }
 export function configureTrigger(e: BotEngine, p: Setup) {
@@ -153,6 +155,7 @@ export function configureTrigger(e: BotEngine, p: Setup) {
       );
     const dst = card(s, id),
       to = botFor(s, dst.bot_id);
+    need(!isTrialRef(s, src.card_id) && !isTrialRef(s, dst.card_id), invalid);
     need(from.bot_id !== to.bot_id && from.status === "active" && to.status === "active", stale);
     if (p.upgradeReference && !old) {
       // Upgrade only the selected direction. A failed cycle check rolls this
@@ -223,21 +226,31 @@ function sourceCard(s: BotStore, id: string) {
     id
   );
 }
-function allowed(e: BotEngine, parent: Job, r: Edge) {
+function edgeCheck(e: BotEngine, parent: Job, r: Edge): "ok" | "paused" | "invalid" | "stale" {
   const { s } = e;
+  if (isTrialJob(parent) || isTrialRef(s, r.source_id) || isTrialRef(s, r.target_id))
+    return "invalid";
   const from = botFor(s, parent.bot_id),
-    to = botFor(s, card(s, r.target_id).bot_id);
-  return (
-    !!r.enabled &&
-    from.status === "active" &&
-    from.bot_id === card(s, r.source_id).bot_id &&
-    to.status === "active" &&
-    from.auth_generation === r.source_gen &&
-    to.auth_generation === r.target_gen &&
-    parent.status === "completed" &&
-    !isTrialJob(parent) &&
-    authorized(s, parent, e.provider)
-  );
+    srcCard = card(s, r.source_id),
+    dstCard = card(s, r.target_id),
+    to = botFor(s, dstCard.bot_id);
+  if (
+    !r.enabled ||
+    from.status !== "active" ||
+    from.bot_id !== srcCard.bot_id ||
+    from.auth_generation !== r.source_gen ||
+    to.auth_generation !== r.target_gen ||
+    parent.status !== "completed" ||
+    !authorized(s, parent, e.provider) ||
+    !liveDelivery(s, parent)
+  )
+    return "stale";
+  if (to.status === "paused") return "paused";
+  if (to.status !== "active") return "stale";
+  return "ok";
+}
+function allowed(e: BotEngine, parent: Job, r: Edge) {
+  return edgeCheck(e, parent, r) === "ok";
 }
 function accept(
   e: BotEngine,
@@ -598,7 +611,14 @@ export function recordOutput(e: BotEngine, id: string, status: string) {
     return;
   }
   const j = jobFor(s, id);
-  if (isTrialJob(j) || JSON.parse(j.scope_json).formSource || !j.summary_md) return;
+  if (
+    isTrialJob(j) ||
+    isTrialRef(s, sourceCard(s, id)) ||
+    !liveDelivery(s, j) ||
+    JSON.parse(j.scope_json).formSource ||
+    !j.summary_md
+  )
+    return;
   if (
     s.run(
       `INSERT OR IGNORE INTO form_outbox(job_id,edge_id,revision)
@@ -650,41 +670,23 @@ export function flushForms(e: BotEngine) {
     });
   }
 }
-export function liveDelivery(s: BotStore, j: Job): boolean {
-  const scope = JSON.parse(j.scope_json);
-  if (scope.workerPatch) {
-    if (!j.parent_job_id || j.parent_job_id !== scope.workerPatch.sourceJobId) return false;
-    const src = jobFor(s, j.parent_job_id);
-    return (
-      src.status === "completed" &&
-      src.bot_id === j.bot_id &&
-      src.depth + 1 === j.depth &&
-      liveDelivery(s, src)
-    );
-  }
-  return (
-    !scope.delivery ||
-    !!s.get(
-      `SELECT 1 FROM form_deliveries d
- JOIN card_edges r ON r.edge_id=d.edge_id AND r.revision=d.edge_rev
- JOIN task_cards c ON c.card_id=d.target_id AND c.revision=d.card_rev
- JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
- JOIN bots b ON b.bot_id=c.bot_id
- JOIN task_cards src ON src.card_id=r.source_id JOIN bots sender ON sender.bot_id=src.bot_id
- WHERE d.id=? AND a.job_id=? AND d.state='accepted' AND r.enabled=1 AND b.auth_generation=r.target_gen
- AND b.status='active' AND sender.auth_generation=r.source_gen AND sender.status='active'`,
-      scope.delivery,
-      j.job_id,
-    )
-  );
-}
 export function takeCard(e: BotEngine, j: Job) {
   const { s } = e,
-    scope = JSON.parse(j.scope_json);
-  if (!scope.delivery) return !scope.workerPatch || liveDelivery(s, j);
+    scope = JSON.parse(j.scope_json) as Record<string, unknown>;
+  if (!Object.hasOwn(scope, "delivery")) {
+    if (!scope.workerPatch && !j.parent_job_id) return true;
+    if (liveDelivery(s, j)) return true;
+    s.tx(() => {
+      const cur = jobFor(s, j.job_id);
+      if (cur.status === "running" || cur.status === "queued") e.stop(cur.job_id, e.clock());
+    });
+    return false;
+  }
   return s.tx(() => {
-    if (!liveDelivery(s, j) || !authorized(s, j, e.provider)) {
-      if (j.status === "running" || j.status === "queued") e.stop(j.job_id, e.clock());
+    const cur = jobFor(s, j.job_id);
+    need(protocolUUID(scope.card) && cur.scope_json === j.scope_json, stale);
+    if (!liveDelivery(s, cur) || !authorized(s, cur, e.provider)) {
+      if (cur.status === "running" || cur.status === "queued") e.stop(cur.job_id, e.clock());
       return false;
     }
     return (
@@ -692,7 +694,7 @@ export function takeCard(e: BotEngine, j: Job) {
         `INSERT INTO card_leases(card_id,job_id) VALUES(?,?)
     ON CONFLICT(card_id) DO UPDATE SET job_id=excluded.job_id WHERE job_id=excluded.job_id`,
         scope.card,
-        j.job_id,
+        cur.job_id,
       ) === 1
     );
   });
