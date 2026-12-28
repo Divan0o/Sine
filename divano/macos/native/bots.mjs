@@ -50,7 +50,9 @@ function existingRoom(c, job) {
 }
 const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
+const projectFields = ["id", "stage", "state", "revision", "round", "paused", "used", "budget"];
 const jobKeys = [
+  "projectId",
   "cardId",
   "cardShort",
   "cardLatest",
@@ -268,6 +270,7 @@ function displayReport(report) {
   };
 }
 const blockedReasons = new Map([
+  ["project_wait", "候选已停驻，等待项目评审。"],
   ["routine_prompt", botIssues[5]],
   ["experience_capacity", botIssues[6]],
   ["library_capacity", botIssues[7]],
@@ -320,6 +323,7 @@ export async function checkRunlog(c, rooms) {
   }, false);
 }
 const historical = new Set([
+  "workbench.getProject",
   "workbench.info",
   "workbench.history",
   "workbench.listRounds",
@@ -443,6 +447,9 @@ class Inbox {
         ]),
       ),
       jobs: snapshot.jobs?.map(displayJob),
+      projects: (snapshot.projects ?? []).map((row) =>
+        pick(row, [...projectFields, "goal", "waiting"]),
+      ),
       trials: snapshot.trials?.map(displayTrial) ?? [],
       tickets,
       ...(ticketNotice ? { ticketNotice } : {}),
@@ -532,7 +539,19 @@ class Inbox {
         : ["jobs.cancel", "jobs.verifyUnknownAction"].includes(a.method)
           ? a.jobId
           : undefined;
-    const target = job ? "job:" + job : ["workbench.send","workbench.submitForm","workbench.proposePatch","workbench.startProject","workbench.confirmPlan","workbench.resolveProject","workbench.setProjectState"].includes(a.method) ? a.method + ":" + a.key : null;
+    const target = job
+      ? "job:" + job
+      : [
+            "workbench.send",
+            "workbench.submitForm",
+            "workbench.proposePatch",
+            "workbench.startProject",
+            "workbench.confirmPlan",
+            "workbench.resolveProject",
+            "workbench.setProjectState",
+          ].includes(a.method)
+        ? a.method + ":" + a.key
+        : null;
     if (!target) return this.queue(() => this.act(a), false);
     need(!this.pending.has(target), messages[0]);
     this.pending.add(target);
@@ -562,6 +581,38 @@ class Inbox {
         need(file?.digest && file?.id, messages[0]);
         return { ...pick(file, ["id", "name", "mime", "size", "digest"]), key: a.key };
       }
+      case "workbench.getProject": {
+        const row = await this.c.rpc.request(a.method, { root: a.root });
+        need(
+          row?.id === a.root &&
+            Array.isArray(row.rows) &&
+            Array.isArray(row.notes) &&
+            row.rows.length <= 20 &&
+            row.notes.length <= 20,
+          messages[0],
+        );
+        return {
+          project: {
+            ...pick(row, [...projectFields, "action", "issue", "received", "total", "plan"]),
+            rows: row.rows.map((r) =>
+              pick(r, ["id", "role", "round", "status", "delivery", "job", "retained"]),
+            ),
+            notes: row.notes.map((n) => pick(n, ["round", "issue", "severity", "finding"])),
+          },
+        };
+      }
+      case "workbench.startProject":
+        need(Array.isArray(a.workers), messages[0]);
+        payload = {
+          ...pick(a, ["botId", "goal", "reviewerId", "repo", "key", "auto", "check"]),
+          workers: a.workers.map((w) => pick(w, ["botId", "files"])),
+        };
+        break;
+      case "workbench.confirmPlan":
+      case "workbench.resolveProject":
+      case "workbench.setProjectState":
+        payload = pick(a, ["key", "root", "revision", "choice"]);
+        break;
       case "workbench.proposePatch":
         payload = pick(a, ["jobId", "repo", "base", "allowed", "check", "key"]);
         break;
@@ -1034,7 +1085,8 @@ export async function handleBot(c, a) {
   if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.imagePreview ||
+    ...(id?.project ||
+    id?.imagePreview ||
     id?.digest ||
     id?.rounds ||
     id?.track ||
@@ -1048,7 +1100,7 @@ export async function handleBot(c, a) {
     id?.trialHistory
       ? id
       : { id }),
-    ...(a.method === "workbench.stageAttachment" && isUUID(a.key) ? { key:a.key } : {}),
+    ...(a.method === "workbench.stageAttachment" && isUUID(a.key) ? { key: a.key } : {}),
     issue,
   });
 }

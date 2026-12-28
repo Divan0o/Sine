@@ -280,12 +280,13 @@ private final class TaskClipButton: NSButton, TaskClipItem {
   required init?(coder: NSCoder) { nil }
 
   func configure(
-    job: SineItem, pending: Bool, alert: String? = nil, selected: Bool, tint: NSColor, canReorder: Bool
+    job: SineItem, pending: Bool, alert: String? = nil, projectStage: String? = nil, selected: Bool, tint: NSColor, canReorder: Bool
   ) {
     interaction.canReorder = canReorder
     let status = alert ?? job["status"]
     let approval = pending && status == "needs_approval"
-    let meta = Self.statusMeta(status: status, approval: approval, tint: tint)
+    let meta = projectStage.map { ($0, "square.stack.3d.up", tint) }
+      ?? Self.statusMeta(status: status, approval: approval, tint: tint)
     let nextSummary: String
     if let rawLinks = job.raw["connections"] as? [DeskObject], !rawLinks.isEmpty {
       nextSummary = rawLinks.map {
@@ -1192,7 +1193,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
           changedGeometry = true
         }
         btn.configure(
-          job: g.job, pending: bots.needsAttention(g.id), alert: bots.cardAlerts[g.id], selected: selected == g.id,
+          job: g.job, pending: bots.needsAttention(g.id), alert: bots.cardAlerts[g.id], projectStage: bots.projectStages[g.id], selected: selected == g.id,
           tint: tintColor, canReorder: canReorder)
         if sizeChanged { btn.needsDisplay = true }
         activeButtons[g.id] = btn

@@ -145,8 +145,15 @@ struct TaskConversation: View {
     VStack(spacing: 0) {
       header
       Divider()
-      contentArea
-      if readOnly {
+      if let job, !job["projectId"].isEmpty, job.id == job["projectId"] {
+        ProjectReader(model: model, bots: bots, root: job.id).id(job.id)
+      } else {
+        contentArea
+      }
+      if let job, !job["projectId"].isEmpty {
+        Button("查看项目与交付") { bots.openProject(model, root: job["projectId"]) }
+          .buttonStyle(QuietButton()).padding(8)
+      } else if readOnly {
         readOnlyFooter(
           icon: bot["status"] == "archived" ? "archivebox" : "exclamationmark.triangle",
           title: bot["status"] == "archived" ? "已归档 · 仅查看" : "来源已停用 · 仅查看",
@@ -1356,6 +1363,9 @@ private struct TaskComposer: View {
           Label("引用已有任务…", systemImage: "link")
         }
         .disabled(!canLinkExistingTask)
+        Button { DispatchQueue.main.async { bots.openProject(model) } } label: {
+          Label("项目协作…", systemImage: "square.stack.3d.up")
+        }
 
         Divider()
 

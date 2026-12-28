@@ -74,6 +74,7 @@ struct BotStudio: View {
       .font(.system(size: 13))
       .background(StudioInk.desk)
       .tint(StudioInk.accent)
+      .sheet(isPresented: $bots.projectsOpen) { ProjectPanel(model: model, bots: bots) }
       .sheet(isPresented: $bots.collaborationOpen) {
         TaskCollaboration(model:model,bots:bots)
       }
@@ -397,6 +398,9 @@ private struct StudioWorkspace: View {
       .frame(height: 28)
       .background(Ink.chip, in: RoundedRectangle(cornerRadius: 7))
 
+      Button { bots.openProject(model, root: bots.projects.first?.id ?? "") } label: {
+        Image(systemName: "square.stack.3d.up")
+      }.buttonStyle(QuietButton(pad: 6)).help("项目协作").accessibilityLabel("项目协作")
       Button {
         bots.connect(model,sourceId:bots.target,targetId:"",targetBot:"")
       } label: { Label("协作",systemImage:"point.3.connected.trianglepath.dotted") }
@@ -559,6 +563,7 @@ private struct WorkbenchInbox: View {
 
   var body: some View {
     let ticketCount = bots.tickets.count
+    let projectCount = bots.projectNeeds.count
     let verificationCount = bots.waiting.count
     let roomCount = rooms.directory.inboxRooms.count
     let amber = Ink.color(0x9A4E00, 0xFFB85C)
@@ -571,7 +576,7 @@ private struct WorkbenchInbox: View {
       HStack(spacing: 10) {
         Label("Needs You", systemImage: "tray")
           .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(ticketCount + verificationCount + roomCount > 0 ? amber : Ink.text)
+          .foregroundStyle(ticketCount + projectCount + verificationCount + roomCount > 0 ? amber : Ink.text)
 
         if !bots.ticketNotice.isEmpty {
           Text(verbatim: bots.ticketNotice)
@@ -580,6 +585,7 @@ private struct WorkbenchInbox: View {
             .lineLimit(1)
         }
 
+        if projectCount > 0 { countBadge("项目", projectCount, tint: amber) }
         countBadge("待审批", ticketCount, tint: amber)
         countBadge("待核对", verificationCount, tint: amber)
         if roomCount > 0 {

@@ -6331,6 +6331,22 @@ import SwiftUI
     var posted = [SineItem]()
     model.post = { posted.append(SineItem($0)); return true }
     model.online = true
+    let project: DeskObject = ["id":"p","state":"confirming","stage":"待确认分工","revision":4,"goal":"离线协作"]
+    model.receive("botInbox",["projects":[project]])
+    precondition(bots.projectStages["p"] == "待确认分工" && bots.projectNeeds.map(\.id) == ["p"])
+    for revision in [3,4] {
+      bots.openProject(model, root: "p")
+      let request = posted.removeLast()
+      precondition(request["method"] == "workbench.getProject" && request["root"] == "p")
+      model.receive("botResult",["requestId":request["requestId"], "project":["id":"p","revision":revision]])
+      precondition((bots.projectDetail.id == "p") == (revision == 4))
+    }
+    bots.projectsOpen = false
+    bots.clearProject("p")
+    precondition(bots.projectDetail.id.isEmpty && bots.projectRoot.isEmpty)
+    model.receive("botInbox",["projects":[["id":"p","state":"completed","stage":"已交付","revision":5]]])
+    precondition(bots.projectNeeds.isEmpty && posted.isEmpty)
+    print("PASS project decisions share the cursor, discard stale details and release on close")
     let waiting: DeskObject = ["id":"check","status":"needs_verification","actionId":"a","attempt":2]
     let pending: [DeskObject] = [
       ["id":"pending-1","jobId":"approve"], ["id":"pending-2","jobId":"approve"],
