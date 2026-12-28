@@ -16,7 +16,7 @@ import {
 import { claimAction, localReceipt } from "./ledger.ts";
 import { protocolUUID, invalid, need, stale } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
-import { planHandoff, type Level } from "./policy.ts";
+import { usedBudget, planHandoff, type Level } from "./policy.ts";
 
 export type Delegation = {
   parentId: string;
@@ -35,6 +35,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
     need(
       protocolUUID(key) &&
         !isTrialJob(parent) &&
+        !JSON.parse(parent.scope_json).project &&
         botFor(s, parent.bot_id).role !== "worker" &&
         ["running", "needs_approval"].includes(parent.status) &&
         botFor(s, parent.bot_id).status === "active" &&
@@ -56,10 +57,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
     if (parent.depth === 1) ancestors.unshift(root.bot_id);
     need(parent.depth === ancestors.length - 1, invalid);
     const budget = JSON.parse(botFor(s, root.bot_id).budget_json);
-    const count = s.get<{ n: number }>(
-      "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
-      root.job_id,
-    )!.n;
+    const count = usedBudget(s, root.job_id);
     const plan = planHandoff({
       caller: delegable(tier(s, parent)),
       target: delegable(target.autonomy_tier),

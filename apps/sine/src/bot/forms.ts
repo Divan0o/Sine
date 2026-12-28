@@ -1,8 +1,10 @@
+import { project, projectReady, type Run, type Step } from "./projectReview.ts";
 import { isTrialRef, liveDelivery } from "./deliveryAccess.ts";
 export { liveDelivery } from "./deliveryAccess.ts";
 import {
   formBody,
   readEvidence,
+  prepareBinding,
   sourceBinding,
   verifiedTree,
   type SourceSelection,
@@ -20,10 +22,10 @@ import {
   type Job,
 } from "./domain.ts";
 import { createReceiver, bindAttempt } from "./cards.ts";
-import { digestLabel, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
+import { digestLabel, OID, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 import { canTrigger } from "./taskLinks.ts";
-import { planHandoff } from "./policy.ts";
+import { usedBudget, planHandoff } from "./policy.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { BotStore } from "./store.ts";
 
@@ -115,6 +117,11 @@ export type Setup = {
 };
 function revoke(e: BotEngine, r: Edge) {
   const { s } = e;
+  const owner = s.get<{ root: string }>(
+    "SELECT root FROM project_steps WHERE edge=? LIMIT 1",
+    r.edge_id,
+  );
+  if (owner) e.coordinator.stop(owner.root, "failed");
   s.run(
     "UPDATE form_deliveries SET state='revoked' WHERE edge_id=? AND state='pending'",
     r.edge_id,
@@ -145,6 +152,8 @@ export function configureTrigger(e: BotEngine, p: Setup) {
           old.target_id === p.targetId,
         stale,
       );
+    // Project edges are governed by project cancellation and revocation.
+    if (old) need(!s.get("SELECT 1 FROM project_steps WHERE edge=? LIMIT 1", old.edge_id), invalid);
     if (p.mode === "remove") {
       need(old, invalid);
       s.run("UPDATE card_edges SET enabled=0,revision=revision+1 WHERE edge_id=?", old.edge_id);
@@ -163,6 +172,20 @@ export function configureTrigger(e: BotEngine, p: Setup) {
       );
     const dst = card(s, id),
       to = botFor(s, dst.bot_id);
+    // Only offerStep can create project routes. Empty receiver cards have
+    // no job attempt yet, so also check their reserved destination.
+    for (const cardId of [src.card_id, dst.card_id])
+      need(
+        !s.get(
+          `SELECT 1 FROM project_steps WHERE job=?
+        UNION ALL SELECT 1 FROM card_attempts a JOIN project_steps p ON p.job=a.job_id WHERE a.card_id=?
+        UNION ALL SELECT 1 FROM card_edges c JOIN project_steps p ON p.edge=c.edge_id WHERE c.target_id=? LIMIT 1`,
+          cardId,
+          cardId,
+          cardId,
+        ),
+        stale,
+      );
     need(!isTrialRef(s, src.card_id) && !isTrialRef(s, dst.card_id), invalid);
     need(from.bot_id !== to.bot_id && from.status === "active" && to.status === "active", stale);
     if (p.upgradeReference && !old) {
@@ -263,6 +286,7 @@ function allowed(e: BotEngine, parent: Job, r: Edge) {
 function accept(
   e: BotEngine,
   d: Delivery,
+  prepared?: ReturnType<typeof sourceBinding>,
   retry?: { attempt: number; previous: string; key: string },
 ) {
   const { s } = e,
@@ -272,9 +296,27 @@ function accept(
     parent = jobFor(s, d.parent_id),
     root = jobFor(s, parent.root_job_id);
   const to = botFor(s, dst.bot_id);
+  const step = s.get<Step>("SELECT * FROM project_steps WHERE delivery=?", d.id);
+  if (JSON.parse(parent.scope_json).project || step) {
+    need(
+      step &&
+        step.root === parent.job_id &&
+        !step.job &&
+        !retry &&
+        step.edge === r.edge_id &&
+        step.bot === to.bot_id,
+      stale,
+    );
+    const run = project(s, step.root);
+    need(
+      run.round === step.round && run.state === (step.role === "V" ? "reviewing" : "working"),
+      stale,
+    );
+    projectReady(s, run, e.provider);
+  }
   need(retry ? d.state === "accepted" : d.state === "pending", stale);
   function refuse(reason: string) {
-    need(!retry, stale);
+    need(!retry && !step, stale);
     s.run(
       "UPDATE form_deliveries SET state='blocked',reason=? WHERE id=? AND state='pending'",
       reason,
@@ -285,10 +327,7 @@ function accept(
   if (r.revision !== d.edge_rev || dst.revision !== d.card_rev || !allowed(e, parent, r))
     return refuse("授权已变化");
   const ancestors = parent.depth === 0 ? [parent.bot_id] : [root.bot_id, parent.bot_id];
-  const count = s.get<{ n: number }>(
-    "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
-    root.job_id,
-  )!.n;
+  const count = usedBudget(s, root.job_id);
   const plan =
     parent.depth < 2 &&
     planHandoff({
@@ -313,7 +352,12 @@ function accept(
     : undefined;
   if (reproduction) need(binding?.digest === reproduction.binding.digest, stale);
   if (binding?.selection)
-    need(sourceBinding(binding.selection).binding.digest === binding.digest, stale);
+    need(
+      prepared &&
+        JSON.stringify(prepared.binding.selection) === JSON.stringify(binding.selection) &&
+        prepared.binding.digest === binding.digest,
+      stale,
+    );
   const prompt = text([dst.instruction, d.body].filter(Boolean).join("\n\n"), 4096, true);
   const round = retry
     ? d.round_no
@@ -338,9 +382,10 @@ function accept(
     "handoff",
   );
   const scope = {
+    ...(step ? { project: step.role } : {}),
     ...(binding?.selection ? { selection: binding.selection } : {}),
     ...(reproduction ? { ...reproduction.code, verificationOf: binding!.verificationOf } : {}),
-    effective: plan.effective,
+    effective: step?.role === "V" ? "L0_READONLY" : plan.effective,
     delivery: d.id,
     card: dst.card_id,
     roundNo: round,
@@ -368,7 +413,7 @@ function accept(
     parent.bot_id,
     to.bot_id,
     JSON.stringify({
-      effective: plan.effective,
+      effective: scope.effective,
       delivery: d.id,
       card: dst.card_id,
       roundNo: round,
@@ -379,6 +424,17 @@ function accept(
     now,
   );
   bindAttempt(s, dst.card_id, id, round, attempt);
+  if (step) {
+    need(
+      s.run(
+        "UPDATE project_steps SET job=?,state='active' WHERE delivery=? AND job IS NULL",
+        id,
+        d.id,
+      ) === 1,
+      stale,
+    );
+    s.run("UPDATE project_runs SET revision=revision+1,updated=? WHERE root=?", now, step.root);
+  }
   if (retry) s.run("INSERT INTO form_retries VALUES(?,?,?)", retry.key, retry.previous, id);
   s.event("handoff", id, "dispatched", now);
   s.afterCommit(() => e.begin(id));
@@ -398,6 +454,22 @@ export type Submission = {
   newWork: boolean;
 };
 export function submitForm(e: BotEngine, p: Submission, automatic = false) {
+  const prepared = p.selection ? sourceBinding(p.selection) : undefined;
+  return commitForm(e, p, automatic, prepared);
+}
+
+export async function submitLive(e: BotEngine, p: Submission, signal: AbortSignal) {
+  const prepared = p.selection ? await prepareBinding(p.selection, signal) : undefined;
+  need(!signal.aborted && !e.closing, stale);
+  return commitForm(e, p, false, prepared);
+}
+
+function commitForm(
+  e: BotEngine,
+  p: Submission,
+  automatic: boolean,
+  prepared?: ReturnType<typeof sourceBinding>,
+) {
   const { s } = e;
   return s.tx(() => {
     need(
@@ -410,6 +482,7 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
     const src = jobFor(s, p.jobId),
       origin = sourceCard(s, p.jobId),
       bot = botFor(s, src.bot_id);
+    need(!JSON.parse(src.scope_json).project, stale);
     const requestKey = automatic ? "receipt:" + p.key : p.key;
     const targetList = p.targets.map((t) => [t.edgeId, t.revision]);
     const fingerprint = hash(
@@ -475,7 +548,7 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
     need(!p.newWork || (!automatic && bot.role !== "worker" && src.depth === 0), invalid);
     need(!p.newWork || rows.some((row) => !row.paused), stale);
     const evidence = p.selection
-      ? sourceBinding(p.selection)
+      ? prepared
       : p.proofJobId
         ? verifiedTree(e, src, p.proofJobId)
         : undefined;
@@ -553,19 +626,46 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
         +auto,
         r.mode === "auto" && !auto ? "自动接收已关闭" : "",
       );
-      if (auto) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", did)!);
+      if (auto) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", did)!, prepared);
     }
     s.event("workbench", id, "submitted", now);
     return id;
   });
 }
-export function resolveForm(e: BotEngine, p: { id: string; accept: boolean }) {
+function selectionFor(s: BotStore, id: string) {
+  const d = s.get<Delivery>(byDelivery + " WHERE d.id=?", id);
+  return d && readEvidence(s, id, d.body)?.selection;
+}
+type Resolution = { id: string; accept: boolean };
+type Retry = { jobId: string; key: string };
+export function resolveForm(e: BotEngine, p: Resolution) {
+  const pick = p.accept && selectionFor(e.s, p.id);
+  return commitResolution(e, p, pick ? sourceBinding(pick) : undefined);
+}
+export function retryForm(e: BotEngine, p: Retry) {
+  const pick = selectionFor(e.s, JSON.parse(jobFor(e.s, p.jobId).scope_json).delivery ?? "");
+  return commitRetry(e, p, pick ? sourceBinding(pick) : undefined);
+}
+export async function resolveLive(e: BotEngine, p: Resolution | Retry, signal: AbortSignal) {
+  const pick =
+    "id" in p
+      ? p.accept && selectionFor(e.s, p.id)
+      : selectionFor(e.s, JSON.parse(jobFor(e.s, p.jobId).scope_json).delivery ?? "");
+  const prepared = pick ? await prepareBinding(pick, signal) : undefined;
+  need(!signal.aborted && !e.closing, stale);
+  return "id" in p ? commitResolution(e, p, prepared) : commitRetry(e, p, prepared);
+}
+function commitResolution(
+  e: BotEngine,
+  p: Resolution,
+  prepared?: ReturnType<typeof sourceBinding>,
+) {
   const { s } = e;
   return s.tx(() => {
     const d = s.get<Delivery>(byDelivery + " WHERE d.id=?", p.id);
     need(d, invalid);
     if (d.state !== "pending") return d.id;
-    if (p.accept) accept(e, d);
+    if (p.accept) accept(e, d, prepared);
     else
       need(
         s.run(
@@ -574,11 +674,13 @@ export function resolveForm(e: BotEngine, p: { id: string; accept: boolean }) {
         ) === 1,
         stale,
       );
+    if (!p.accept && JSON.parse(jobFor(s, d.parent_id).scope_json).project)
+      s.afterCommit(() => e.coordinator.wake(d.parent_id));
     s.event("workbench", d.id, "resolved", e.clock());
     return d.id;
   });
 }
-export function retryForm(e: BotEngine, p: { jobId: string; key: string }) {
+function commitRetry(e: BotEngine, p: Retry, prepared?: ReturnType<typeof sourceBinding>) {
   const { s } = e;
   return s.tx(() => {
     need(protocolUUID(p.key), invalid);
@@ -612,11 +714,12 @@ export function retryForm(e: BotEngine, p: { jobId: string; key: string }) {
       stale,
     );
     need(liveDelivery(s, j), stale);
-    return accept(e, d, { previous: j.job_id, key: p.key, attempt: scope.attempt + 1 });
+    return accept(e, d, prepared, { previous: j.job_id, key: p.key, attempt: scope.attempt + 1 });
   });
 }
 
 type Route = {
+  projectId?: string;
   id: string;
   sourceId: string;
   targetId: string;
@@ -644,6 +747,7 @@ export function routeViews(s: BotStore) {
     .all<Route>(
       `SELECT r.edge_id id,source_id sourceId,target_id targetId,src.bot_id sourceBot,dst.bot_id targetBot,
  src.short_id sourceShort,dst.short_id targetShort,r.mode,r.auto_submit autoSubmit,r.revision,
+ coalesce((SELECT root FROM project_steps ps WHERE ps.edge=r.edge_id LIMIT 1),'') projectId,
  (SELECT count(*) FROM form_deliveries WHERE edge_id=r.edge_id AND state='pending') pending,
  coalesce((SELECT j.status FROM form_deliveries d
  JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
@@ -651,7 +755,9 @@ export function routeViews(s: BotStore) {
  ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'needs_verification' THEN 1 WHEN 'needs_approval' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END,
  d.round_no DESC,a.attempt_no DESC LIMIT 1),'idle') status
  FROM card_edges r JOIN task_cards src ON src.card_id=r.source_id JOIN task_cards dst ON dst.card_id=r.target_id
- WHERE r.enabled=1 ORDER BY r.rowid`,
+ WHERE r.enabled=1 AND NOT EXISTS (
+ SELECT 1 FROM project_steps ps JOIN project_runs pr ON pr.root=ps.root
+ WHERE ps.edge=r.edge_id AND pr.state IN ('failed','completed','cancelled')) ORDER BY r.rowid`,
     )
     .map((r) => {
       if (r.pending && !["running", "needs_verification", "needs_approval"].includes(r.status))
@@ -698,10 +804,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
     if (!row.jobId) continue;
     const job = jobFor(s, row.jobId);
     const root = jobFor(s, job.root_job_id);
-    const used = s.get<{ n: number }>(
-      "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
-      root.job_id,
-    )!.n;
+    const used = usedBudget(s, root.job_id);
     const limit = JSON.parse(botFor(s, root.bot_id).budget_json).fanout;
     row.budget =
       "根任务已用 " +
@@ -712,6 +815,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       Math.max(0, limit - used) +
       (job.depth >= 2 ? " · 已达层级上限，不能再派单或生成补丁" : "");
     row.canProposePatch =
+      !JSON.parse(job.scope_json).project &&
       job.status === "completed" &&
       job.depth < 2 &&
       used < limit &&
@@ -719,6 +823,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       tier(s, job) !== "L0_READONLY" &&
       liveDelivery(s, job);
     row.retryable =
+      !JSON.parse(job.scope_json).project &&
       ["failed", "expired", "cancelled"].includes(job.status) &&
       !s.get("SELECT 1 FROM form_retries WHERE previous_id=?", job.job_id) &&
       !actionsFor(s, job.job_id).some((a) =>
@@ -736,18 +841,20 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       `SELECT p.job_id id,p.status state,a.receipt_json receipt,json_extract(p.scope_json,'$.check') kind,
         json_extract(p.scope_json,'$.workerPatch.tree') tree,json_extract(p.scope_json,'$.verificationOf') verify
        FROM job_runs p JOIN action_executions a ON p.job_id=a.job_id
-       WHERE (p.parent_job_id=? OR p.job_id=?) AND json_extract(p.scope_json,'$.workerPatch') IS NOT NULL
+       WHERE ((p.parent_job_id=? AND json_extract(p.scope_json,'$.verificationOf') IS NULL)
+         OR (p.job_id=? AND json_extract(p.scope_json,'$.verificationOf') IS NOT NULL)) AND json_extract(p.scope_json,'$.workerPatch') IS NOT NULL
          AND a.action_kind='sandbox.run' AND a.status IN ('confirmed_success','confirmed_failed')
        ORDER BY p.rowid DESC LIMIT 1`,
       job.job_id,
       job.job_id,
     );
     if (proof) {
+      row.canProposePatch = false;
       const receipt = JSON.parse(proof.receipt ?? "null");
       if (
         !receipt ||
         !["test", "lint", "build"].includes(proof.kind) ||
-        !/^[a-f0-9]{40,64}$/u.test(proof.tree) ||
+        !OID.test(proof.tree) ||
         receipt.tree !== proof.tree
       )
         continue;
@@ -775,7 +882,14 @@ export function listRounds(s: BotStore, id: string, offset: number) {
 // scans historical answers and cannot apply newly created routes to old jobs.
 export function recordOutput(e: BotEngine, id: string, status: string) {
   const { s } = e;
-  if (status !== "completed") {
+  if (
+    JSON.parse(jobFor(s, id).scope_json).project ||
+    status !== "completed" ||
+    s.get(
+      "SELECT 1 FROM action_executions WHERE job_id=? AND json_extract(receipt_json,'$.artifact') IN ('filtered','oversized')",
+      id,
+    )
+  ) {
     s.run(
       "UPDATE form_deliveries SET state='revoked' WHERE state='pending' AND submission_id IN (SELECT id FROM form_submissions WHERE parent_id=?)",
       id,
@@ -886,4 +1000,85 @@ export function releaseCard(e: BotEngine, id: string) {
     id,
   );
   if (next) e.schedule(next.job_id);
+}
+
+// Only called in the coordinator's confirmed, version-checked transaction.
+// The same delivery, revision, lease and attempt rules govern manual acceptance.
+export function offerStep(
+  e: BotEngine,
+  r: Run,
+  role: string,
+  bot: string,
+  body: string,
+  auto: boolean,
+  pick?: ReturnType<typeof sourceBinding>,
+) {
+  const { s } = e;
+  need(s.db.isTransaction, invalid);
+  const parent = jobFor(s, r.root),
+    target = botFor(s, bot);
+  const prior = s.get<Step>(
+    "SELECT * FROM project_steps WHERE root=? AND role=? ORDER BY round DESC,attempt DESC LIMIT 1",
+    r.root,
+    role,
+  );
+  const route = prior?.edge ?? uuid();
+  if (!prior) {
+    const dst = createReceiver(s, bot, role === "V" ? "独立评审" : "项目 · " + role, "");
+    need(canTrigger(s, r.root, dst), invalid);
+    s.run(
+      "INSERT INTO card_edges VALUES(?,?,?,?,1,1,0,?,?)",
+      route,
+      r.root,
+      dst,
+      auto ? "auto" : "manual",
+      parent.auth_generation,
+      target.auth_generation,
+    );
+  }
+  const edgeRow = edge(s, route);
+  need(allowed(e, parent, edgeRow) && edgeRow.revision === 1, stale);
+  const dst = card(s, edgeRow.target_id);
+  const submission = uuid(),
+    delivery = uuid();
+  const armed = auto && edgeRow.mode === "auto" && !!target.auto_trigger_enabled;
+  s.run(
+    "INSERT INTO form_submissions VALUES(?,?,?,?,?,?,?)",
+    submission,
+    r.root,
+    uuid(),
+    hash(body),
+    r.root,
+    body,
+    e.clock(),
+  );
+  if (pick)
+    s.run(
+      "INSERT INTO form_evidence VALUES(?,?,?)",
+      submission,
+      JSON.stringify(pick.binding),
+      hash(body),
+    );
+  s.run(
+    "INSERT INTO form_deliveries(id,submission_id,edge_id,edge_rev,target_id,card_rev,state,automatic) VALUES(?,?,?,?,?,?,'pending',?)",
+    delivery,
+    submission,
+    route,
+    edgeRow.revision,
+    dst.card_id,
+    dst.revision,
+    +armed,
+  );
+  s.run(
+    "INSERT INTO project_steps(root,round,role,bot,delivery,edge,state,attempt) VALUES(?,?,?,?,?,?,'offered',?)",
+    r.root,
+    r.round,
+    role,
+    bot,
+    delivery,
+    route,
+    prior?.round === r.round ? prior.attempt + 1 : 1,
+  );
+  if (armed) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", delivery)!, pick);
+  s.event("workbench", submission, "submitted", e.clock());
 }

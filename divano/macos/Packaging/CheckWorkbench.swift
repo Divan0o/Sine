@@ -285,7 +285,7 @@ private final class CheckWorkbench: NSObject {
   var over100 = 0
   var misses = 0
   var samples = [String: [Double]]()
-  var n: Int { args.contains("--smoke") ? 4 : 100 }
+  var n: Int { args.contains("--retention") ? 800 : args.contains("--smoke") ? 4 : 100 }
   var baseline: Bool { args.contains("--baseline") }
   @objc func display(_ link: CADisplayLink) {
     tick += 1
@@ -402,18 +402,18 @@ private final class CheckWorkbench: NSObject {
       refresh()
     }
     var inputCount = 0
-    for step in 0..<(scenario == "firstTask" ? 1 : n) {
+    func selectOne(_ step: Int) -> Bool {
       if slow && !slowPending {
         bots.send(model, "workbench.info", ["botId": "B0"])
         if !slowPending {
           misses += 1
-          break
+          return false
         }
       }
       let index = bot ? (bots.selectedBot == "B0" ? 1 : 0) : (bots.target == "J0" ? count : 0)
       guard let button = bot ? track(index) : task(index) else {
         misses += 1
-        break
+        return false
       }
       let target = bot ? "B\(index)" : "J\(index)"
       func correct() -> Bool {
@@ -430,13 +430,13 @@ private final class CheckWorkbench: NSObject {
       if !correct() { _ = wait(slow ? 0.04 : 0.7, for: correct) }
       if !correct() {
         misses += 1
-        continue
+        return true
       }
       add("eventSelection", now() - start)
       layout()
       guard nextDisplay(), correct() else {
         misses += 1
-        continue
+        return true
       }
       let shown = now() - start
       let marker =
@@ -455,7 +455,7 @@ private final class CheckWorkbench: NSObject {
           _ = wait { outstanding == 0 }
           guard nextDisplay() else {
             misses += 1
-            continue
+            return true
           }
           history = now() - start
         }
@@ -471,6 +471,14 @@ private final class CheckWorkbench: NSObject {
         }
       }
       if !correct() { misses += 1 }
+      return true
+    }
+    let retention = args.contains("--retention")
+    for step in 0..<(scenario == "firstTask" ? 1 : n) {
+      // A normal NSApplication event drains temporary AppKit objects on
+      // return. This stress loop otherwise holds all 1,600 events at once.
+      let proceed = retention ? autoreleasepool { selectOne(step) } : selectOne(step)
+      if !proceed { break }
     }
     if slow { if !wait(3, for: { !slowPending }) { misses += 1 } }
     if stream {
@@ -1058,6 +1066,46 @@ private final class CheckWorkbench: NSObject {
     add("screenMaxHz", Double(window.screen?.maximumFramesPerSecond ?? 0))
     if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
     report("display")
+    if args.contains("--retention") {
+      func resident(_ label: String) {
+        var info = mach_task_basic_info()
+        var words = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+          ptr.withMemoryRebound(to: integer_t.self, capacity: Int(words)) {
+            task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &words)
+          }
+        }
+        if result != KERN_SUCCESS { misses += 1 }
+        add(label, Double(info.resident_size))
+      }
+      // Same window and task selection harness as the latency tests.
+      resident("initialBytes")
+      selection("task")
+      selection("bot", bot: true)
+      pump(until: Date().addingTimeInterval(3))
+      resident("beforePanelBytes")
+      #if SINE_PROJECTS
+      for _ in 0..<30 {
+        autoreleasepool {
+          bots.openProject(model)
+          if !nextDisplay() { misses += 1 }
+          bots.projectsOpen = false
+          if !nextDisplay() { misses += 1 }
+        }
+      }
+      if !bots.projectRoot.isEmpty || !bots.projectDetail.id.isEmpty { misses += 1 }
+      #endif
+      pump(until: Date().addingTimeInterval(3))
+      var usage = rusage()
+      getrusage(RUSAGE_SELF, &usage)
+      if outstanding != 0 { misses += 1 }
+      resident("rssBytes")
+      add("peakBytes", Double(usage.ru_maxrss))
+      add("pending", Double(outstanding))
+      add("fds", Double((try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1))
+      report("retention")
+      return
+    }
     if args.contains("--focus") {
       // An accessory app may have a visible window without keyboard focus.
       // Start the 300 drags only after AppKit has activated this QA process.

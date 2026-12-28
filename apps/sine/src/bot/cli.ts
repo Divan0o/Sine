@@ -115,7 +115,9 @@ export class JobCli {
     const { s, provider } = this.e;
     const j = jobFor(s, id);
     need(
-      botFor(s, j.bot_id).role !== "worker" && !isTrialJob(j) &&
+      botFor(s, j.bot_id).role !== "worker" &&
+        !isTrialJob(j) &&
+        !JSON.parse(j.scope_json).project &&
         ["needs_approval", "running"].includes(j.status) &&
         authorized(s, j, provider) &&
         validCheckpoint(s, j),

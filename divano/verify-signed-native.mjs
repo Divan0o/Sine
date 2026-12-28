@@ -232,6 +232,64 @@ try {
       .map((line) => JSON.parse(line)),
     [['model_reasoning_effort="high"']],
   );
+  // Exercise the signed host, scoped WS route and ticket projection together.
+  // This run stops before the planning call, even with automatic handoffs opted in.
+  const worker = async (name) =>
+    (
+      await bot("workbench.create", {
+        ...creation,
+        key: crypto.randomUUID(),
+        name,
+        role: "worker",
+      })
+    ).id;
+  const request = {
+    key: crypto.randomUUID(),
+    botId,
+    goal: "离线协作检查",
+    workers: [{ botId: await worker("离线执行"), files: [] }],
+    reviewerId: await worker("离线评审"),
+    repo: "",
+    check: "test",
+    auto: true,
+  };
+  const { preflight } = await bot("workbench.startProject", { ...request, previewOnly: true });
+  assert.equal(preflight.first, 2);
+  assert.equal(preflight.sends, 3);
+  assert.equal(inbox.tickets.length, 0);
+  assert.equal(inbox.projects.length, 0);
+  request.expected = preflight.pin;
+  const root = (await bot("workbench.startProject", request)).id;
+  assert(root);
+  assert.equal((await bot("workbench.startProject", request)).id, root);
+  const { expected: pin, ...lostAck } = request;
+  assert.equal(pin, preflight.pin);
+  assert.equal((await bot("workbench.startProject", { ...lostAck, previewOnly: true })).id, root);
+  const summary = inbox.projects.find((item) => item.id === root);
+  assert.equal(summary.state, "planning");
+  assert.equal(inbox.tickets.length, 1);
+  assert.equal(inbox.tickets[0].jobId, root);
+  const { project } = await bot("workbench.getProject", { root });
+  assert.equal(project.rows.length, 1);
+  assert.equal(project.revision, summary.revision);
+  assert(!/token|repo|config|binding|scope_json|\/Users\//i.test(JSON.stringify(project)));
+  await bot("workbench.setProjectState", {
+    root,
+    key: crypto.randomUUID(),
+    revision: project.revision,
+    choice: "cancel",
+  });
+  assert.equal(inbox.projects.find((item) => item.id === root).state, "cancelled");
+  assert.equal(inbox.tickets.length, 0);
+  assert.equal(
+    NodeFS.readFileSync(calls + ".exec", "utf8")
+      .trim()
+      .split("\n").length,
+    1,
+  );
+  console.log(
+    "PASS signed project planning, idempotent authorization, local detail and zero-send cancellation",
+  );
   assert(!NodeFS.readFileSync(calls, "utf8").includes("turn/start"));
   clearTimeout(timeout);
   console.log(

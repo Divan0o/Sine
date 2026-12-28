@@ -128,21 +128,28 @@ export function inbox(e: BotEngine, access: Access, check: () => void) {
     const bots = botViews(e.s)
       .filter(
         (b) =>
-          b.role !== "worker" && b.status === "active" && ["codex", "antigravity"].includes(b.provider) && recordId(b.id),
+          b.role !== "worker" &&
+          b.status === "active" &&
+          ["codex", "antigravity"].includes(b.provider) &&
+          recordId(b.id),
       )
       .map((b) => ({ id: b.id, name: label(b.name) }));
-    const tickets = pendingReviews(e.s, now).map((t) => review(t, access));
-    const jobs = recent(e.s).jobs.map((j) => {
-      need(
-        recordId(j.id) &&
-          Number.isSafeInteger(j.updatedAt) &&
-          /^(queued|running|blocked|needs_approval|needs_verification|completed|failed|cancelled|expired)$/u.test(
-            j.status,
-          ),
-        invalid,
-      );
-      return { id: j.id, bot: label(j.name), status: j.status, updatedAt: j.updatedAt };
-    });
+    const tickets = pendingReviews(e.s, now)
+      .filter((t) => !t.projectOnly)
+      .map((t) => review(t, access));
+    const jobs = recent(e.s)
+      .jobs.filter((j) => !j.projectId)
+      .map((j) => {
+        need(
+          recordId(j.id) &&
+            Number.isSafeInteger(j.updatedAt) &&
+            /^(queued|running|blocked|needs_approval|needs_verification|completed|failed|cancelled|expired)$/u.test(
+              j.status,
+            ),
+          invalid,
+        );
+        return { id: j.id, bot: label(j.name), status: j.status, updatedAt: j.updatedAt };
+      });
     return { ...e.s.cursor(), bots, tickets, jobs };
   });
 }

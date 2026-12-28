@@ -1,6 +1,6 @@
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
-import { regularChanges } from "./gitModes.ts";
+import { BAD_CFG, regularChanges } from "./gitModes.ts";
 import { managedDocuments } from "./protected.ts";
 import { privateDirectoryId } from "./files.ts";
 import { digestLabel, hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
@@ -45,7 +45,7 @@ export function validateTarget(repo: string) {
   );
   text(NodePath.basename(repo), 160);
 }
-function repositoryIdentity(repo: string) {
+export function repositoryIdentity(repo: string) {
   validateTarget(repo);
   const st = NodeFS.lstatSync(NodePath.join(repo, ".git"), { bigint: true });
   return st.dev + "-" + st.ino;
@@ -103,12 +103,7 @@ export class Worktree {
       "--name-only",
       "--list",
     );
-    need(
-      !/^(?:include|hook\.|core\.(?:fsmonitor|worktree|attributesfile|hookspath|alternaterefscommand)|filter\.|diff\.external|diff\..*\.(?:command|textconv)|branch\..*\.mergeoptions|merge\..*\.driver|extensions\.worktreeconfig)/imu.test(
-        config,
-      ),
-      invalid,
-    );
+    need(!BAD_CFG.test(config), invalid);
     need((await this.git(repo, "rev-parse", "--show-toplevel")).trim() === repo, invalid);
   }
   private async head(repo: string, branch: string) {

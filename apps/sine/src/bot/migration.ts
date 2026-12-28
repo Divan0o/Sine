@@ -330,3 +330,49 @@ export function closeRevokedTrials(s: BotStore, now: number, epoch: string) {
     s.event("harness_trial", trial.trial_id, "cancelled", now, epoch);
   }
 }
+
+// Project metadata shares the approval/receipt transaction. An attempt is
+// immutable once it has a job. A new round never rewrites its predecessors.
+export const migrationV7 = `
+CREATE TABLE project_runs(
+ root TEXT PRIMARY KEY REFERENCES job_runs(job_id), state TEXT NOT NULL,
+ revision INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1 CHECK(round BETWEEN 1 AND 2),
+ paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)), issue TEXT NOT NULL DEFAULT '',
+ config TEXT NOT NULL CHECK(json_valid(config)), updated INTEGER NOT NULL
+);
+CREATE INDEX project_active ON project_runs(updated) WHERE state NOT IN ('completed','failed','cancelled');
+CREATE TABLE project_plans(
+ root TEXT NOT NULL REFERENCES project_runs(root), version INTEGER NOT NULL,
+ body TEXT NOT NULL CHECK(json_valid(body)), digest TEXT NOT NULL, PRIMARY KEY(root,version)
+);
+CREATE TABLE project_steps(
+ root TEXT NOT NULL REFERENCES project_runs(root), round INTEGER NOT NULL, role TEXT NOT NULL,
+ bot TEXT NOT NULL REFERENCES bots(bot_id), job TEXT UNIQUE REFERENCES job_runs(job_id),
+ delivery TEXT UNIQUE REFERENCES form_deliveries(id), edge TEXT REFERENCES card_edges(edge_id),
+ attempt INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL, candidate TEXT, preview TEXT,
+ PRIMARY KEY(root,round,role,attempt)
+);
+CREATE INDEX project_owner ON project_steps(bot,root);
+CREATE INDEX project_routes ON project_steps(edge);
+CREATE INDEX project_recent ON project_runs(state IN ('completed','cancelled','failed'),updated DESC);
+CREATE INDEX project_jobs ON job_runs(root_job_id,status);
+CREATE TABLE project_inputs(
+ root TEXT NOT NULL REFERENCES project_runs(root), round INTEGER NOT NULL, consumer TEXT NOT NULL,
+ source TEXT NOT NULL REFERENCES job_runs(job_id), bot TEXT NOT NULL REFERENCES bots(bot_id),
+ generation INTEGER NOT NULL, evidence TEXT NOT NULL, edge TEXT, edge_rev INTEGER,
+ PRIMARY KEY(root,round,consumer,source)
+);
+CREATE INDEX project_sources ON project_inputs(source,root);
+CREATE INDEX project_edges ON project_inputs(edge,root);
+CREATE INDEX project_senders ON project_inputs(bot,root);
+CREATE TABLE project_findings(
+ root TEXT NOT NULL REFERENCES project_runs(root), round INTEGER NOT NULL, issue TEXT NOT NULL,
+ owner TEXT NOT NULL, severity TEXT NOT NULL, finding TEXT NOT NULL, review TEXT NOT NULL REFERENCES job_runs(job_id),
+ PRIMARY KEY(root,round,issue)
+);
+CREATE TABLE project_decisions(
+ key TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES project_runs(root), revision INTEGER NOT NULL,
+ choice TEXT NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL
+);
+CREATE INDEX project_history ON project_decisions(root,revision);
+`;

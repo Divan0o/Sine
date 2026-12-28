@@ -786,3 +786,72 @@ NodeTest.test(
     }
   },
 );
+
+NodeTest.test(
+  "project summaries and on-demand details never include paths, tokens or implicit permissions",
+  async () => {
+    const root = NodeCrypto.randomUUID(),
+      events = [],
+      calls = [];
+    const secret = NodeCrypto.randomUUID(),
+      privatePath = "/Users/example/hidden";
+    const row = {
+      id: root,
+      revision: 2,
+      state: "confirming",
+      stage: "待确认分工",
+      round: 1,
+      paused: false,
+      used: 0,
+      budget: 4,
+      waiting: 0,
+      goal: "核对",
+      repo: privatePath,
+      token: secret,
+    };
+    const c = {
+      extra: new Set(),
+      emit(event, value) {
+        events.push({ event, value });
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe() {
+          return () => {};
+        },
+        async request(method, fields) {
+          if (method === "jobs.getTrackSnapshot")
+            return { daemon_epoch: root, cursor_seq: 1, data: { projects: [row], tickets: [] } };
+          calls.push([method, fields]);
+          if (method === "workbench.getProject")
+            return {
+              ...row,
+              action: "confirm",
+              plan: "核对计划",
+              rows: [{ id: root, role: "R", token: secret }],
+              notes: [],
+            };
+          return { ok: true, id: root };
+        },
+      },
+    };
+    await openBots(c);
+    NodeAssert.equal(events.at(-1).value.projects[0].id, root);
+    const send = (method, fields) =>
+      handleBot(c, { method, requestId: NodeCrypto.randomUUID(), ...fields });
+    await send("workbench.getProject", { root, repo: privatePath });
+    NodeAssert.equal(
+      events.findLast((e) => e.event === "botResult").value.project.action,
+      "confirm",
+    );
+    const input = { root, choice: "confirm", revision: 2, key: NodeCrypto.randomUUID() };
+    await send("workbench.confirmPlan", { ...input, token: secret, auto: true, repo: privatePath });
+    NodeAssert.deepEqual(calls, [
+      ["workbench.getProject", { root }],
+      ["workbench.confirmPlan", input],
+    ]);
+    NodeAssert.ok(
+      !JSON.stringify(events).includes(secret) && !JSON.stringify(events).includes(privatePath),
+    );
+  },
+);

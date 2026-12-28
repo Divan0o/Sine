@@ -14,7 +14,11 @@ export function claimFolder(e: BotEngine, root: string, id: string) {
   const create = (path: string) => {
     need(target === path, badFolder);
     NodeFS.mkdirSync(path, { mode: 0o700 });
-    return privateDirectoryId(path);
+    const pin = privateDirectoryId(path);
+    e.s.onRollback(() => {
+      if (privateDirectoryId(path) === pin) NodeFS.rmdirSync(path);
+    });
+    return pin;
   };
   const lease = e.projects?.claim
     ? e.projects.claim(root, id, create)
@@ -47,11 +51,23 @@ export class WorkspaceCleanup {
           /* Leave ambiguous ownership intact. */
         }
         if (!e.closing)
-          e.s.run(
-            "UPDATE job_runs SET workspace_release=? WHERE job_id=? AND " + retired,
-            released ? "released" : "retained",
-            id,
-          );
+          e.s.tx(() => {
+            const updated = e.s.run(
+              "UPDATE job_runs SET workspace_release=? WHERE job_id=? AND " + retired,
+              released ? "released" : "retained",
+              id,
+            );
+            if (updated) {
+              const step = e.s.get<{ root: string }>(
+                "SELECT root FROM project_steps JOIN project_runs USING(root) WHERE job=? AND role='I' AND project_runs.state IN ('completed','cancelled','failed')",
+                id,
+              );
+              if (step) {
+                e.s.run("UPDATE project_runs SET revision=revision+1 WHERE root=?", step.root);
+                e.s.event("workbench", step.root, "workspace", e.clock());
+              }
+            }
+          });
       })
       .catch(() => {
         /* A failed bookkeeping write is retried on restart. */

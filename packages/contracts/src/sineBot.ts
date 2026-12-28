@@ -88,6 +88,7 @@ const botView = Schema.Struct({
   fanout: Schema.Int,
 });
 const jobView = Schema.Struct({
+  projectId: Schema.optional(Schema.NullOr(Schema.String)),
   cardId: Schema.optional(optionalText),
   cardShort: Schema.optional(optionalText),
   cardLatest: Schema.optional(optionalText),
@@ -202,6 +203,7 @@ const trialFields = {
 const trials = Schema.Array(Schema.Struct(trialFields));
 const trialKey = Schema.Struct({ trialId: Schema.String });
 const routeView = Schema.Struct({
+  projectId: Schema.optional(Schema.String),
   id: Schema.String,
   sourceId: Schema.String,
   targetId: Schema.String,
@@ -233,7 +235,47 @@ const roundView = Schema.Struct({
   retryable: Schema.optional(Schema.Boolean),
   canProposePatch: Schema.optional(Schema.Boolean),
 });
+const projectFields = {
+  id: Schema.String,
+  state: Schema.String,
+  stage: Schema.String,
+  revision: Schema.Int,
+  round: Schema.Int,
+  paused: Schema.Boolean,
+  used: Schema.Int,
+  budget: Schema.Int,
+};
+const projectDetail = Schema.Struct({
+  ...projectFields,
+  action: Schema.String,
+  issue: Schema.String,
+  plan: Schema.String,
+  received: Schema.Int,
+  total: Schema.Int,
+  rows: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      role: Schema.String,
+      round: Schema.Int,
+      status: Schema.String,
+      delivery: Schema.NullOr(Schema.String),
+      job: Schema.NullOr(Schema.String),
+      retained: Schema.Int,
+    }),
+  ),
+  notes: Schema.Array(
+    Schema.Struct({
+      round: Schema.Int,
+      issue: Schema.String,
+      severity: Schema.String,
+      finding: Schema.String,
+    }),
+  ),
+});
 export const BotSnapshot = Schema.Struct({
+  projects: Schema.optional(
+    Schema.Array(Schema.Struct({ ...projectFields, goal: Schema.String, waiting: Schema.Int })),
+  ),
   routes: Schema.optional(Schema.Array(routeView)),
   trials,
   loggedThreads: Schema.Array(Schema.String),
@@ -282,6 +324,36 @@ export const SineBotRpcGroup = RpcGroup.make(
   Rpc.make("remote.createPairSession", management),
   Rpc.make("remote.listDevices", management),
   Rpc.make("remote.revokeDevice", management),
+  Rpc.make("workbench.startProject", {
+    payload: Schema.Unknown,
+    success: Schema.Struct({
+      ...result.fields,
+      preflight: Schema.optional(
+        Schema.Struct({
+          pin: Schema.String,
+          branch: Schema.String,
+          baseLabel: Schema.String,
+          reviewChars: Schema.Int,
+          reviewFixed: Schema.Int,
+          reviewReserve: Schema.Int,
+          reviewAfterRepair: Schema.Int,
+          bytes: Schema.Int,
+          limit: Schema.Int,
+          first: Schema.Int,
+          oneFix: Schema.Int,
+          allFix: Schema.Int,
+          sends: Schema.Int,
+        }),
+      ),
+    }),
+  }),
+  Rpc.make("workbench.getProject", {
+    payload: Schema.Struct({ root: Schema.String }),
+    success: Schema.NullOr(projectDetail),
+  }),
+  Rpc.make("workbench.confirmPlan", { payload: Schema.Unknown, success: result }),
+  Rpc.make("workbench.resolveProject", { payload: Schema.Unknown, success: result }),
+  Rpc.make("workbench.setProjectState", { payload: Schema.Unknown, success: result }),
   Rpc.make("workbench.previewImage", {
     payload: Schema.Struct({ ticketId: Schema.String, index: Schema.Int }),
     success: Schema.NullOr(
@@ -342,11 +414,13 @@ export const SineBotRpcGroup = RpcGroup.make(
       constraints: Schema.String,
       includeResult: Schema.Boolean,
       newWork: Schema.Boolean,
-      selection: Schema.optional(Schema.Struct({
-        repo: Schema.String,
-        base: Schema.String,
-        allowed: Schema.Array(Schema.String),
-      })),
+      selection: Schema.optional(
+        Schema.Struct({
+          repo: Schema.String,
+          base: Schema.String,
+          allowed: Schema.Array(Schema.String),
+        }),
+      ),
       proofJobId: Schema.optional(Schema.String),
     }),
     success: result,

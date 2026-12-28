@@ -38,6 +38,7 @@ export function botViews(s: BotStore, id?: string) {
 export function pending(s: BotStore, now: number) {
   return pendingReviews(s, now).map(
     ({
+      projectOnly: _projectOnly,
       localOnly: _localOnly,
       risk: _risk,
       active: _active,
@@ -52,6 +53,7 @@ export function pending(s: BotStore, now: number) {
 export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
   return s.all<
     Snapshot["tickets"][number] & {
+      projectOnly: number;
       localOnly: number;
       risk: "L2" | "L3";
       active: number;
@@ -63,7 +65,8 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
     `SELECT t.ticket_id id,t.job_id jobId,t.decision_token token,t.title,t.rationale,t.a2ui_card_json card,t.expires_at expires,t.action_kind kind,
        t.payload_sha256 binding,j.thinking_level,
        (SELECT count(*) FROM job_attachments ja WHERE ja.job_id=j.job_id AND ja.mime<>'text/plain') imageCount,
-       (json_type(j.scope_json,'$.workerPatch') IS NOT NULL OR json_type(j.scope_json,'$.delivery') IS NOT NULL OR json_type(j.scope_json,'$.attachments') IS NOT NULL OR json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL OR json_type(j.scope_json,'$.conversation') IS NOT NULL) localOnly,
+       json_type(j.scope_json,'$.project') IS NOT NULL projectOnly,
+       (json_type(j.scope_json,'$.workerPatch') IS NOT NULL OR json_type(j.scope_json,'$.delivery') IS NOT NULL OR json_type(j.scope_json,'$.attachments') IS NOT NULL OR json_type(j.scope_json,'$.experience') IS NOT NULL OR json_type(j.scope_json,'$.modelPlan') IS NOT NULL OR json_type(j.scope_json,'$.project') IS NOT NULL OR json_type(j.scope_json,'$.conversation') IS NOT NULL) localOnly,
        EXISTS(SELECT 1 FROM approval_tickets old WHERE old.job_id=t.job_id AND old.status='conflict') conflict,
        CASE WHEN t.action_kind='experience.append' THEN json_extract(j.scope_json,'$.offer.addition') END addition,
        t.risk_level risk, b.status='active' active, coalesce(json_extract(t.preview_json,'$.diff'),j.input_prompt) prompt,j.model_id model,j.provider_id provider,j.title name
@@ -80,6 +83,7 @@ export function pendingReviews(s: BotStore, now: number, ticketId?: string) {
 const receipt = `CASE WHEN a.receipt_json IS NULL THEN NULL WHEN json_extract(a.receipt_json,'$.via')='desktop'
     THEN CASE WHEN json_extract(a.receipt_json,'$.id')='manual' THEN 'manual' ELSE 'local' END ELSE 'provider' END`;
 const jobSelect = `SELECT j.job_id id,
+   CASE WHEN json_type(j.scope_json,'$.project') IS NOT NULL THEN j.root_job_id END projectId,
    ca.card_id cardId,tc.short_id cardShort,tc.label cardName,
    coalesce(CAST(ca.round_no AS TEXT),'') roundNo,
    (SELECT j2.job_id FROM card_attempts j2 WHERE j2.card_id=ca.card_id ORDER BY round_no DESC,attempt_no DESC LIMIT 1) cardLatest,j.bot_id botId,j.thinking_level,j.depth,j.provider_id provider,printf('#T-%03d',n.number) shortId,n.previous_id previousId,n.message message,
@@ -188,7 +192,7 @@ export function recent(s: BotStore, live?: ReadonlyMap<string, { text: string }>
     `WHERE j.rowid IN (
       WITH visible AS (
       SELECT rowid AS pos FROM job_runs WHERE status IN ('running','queued','needs_approval','needs_verification')
-      UNION SELECT rowid FROM (SELECT rowid FROM job_runs WHERE status='blocked' ORDER BY updated_at DESC,rowid DESC LIMIT 32)
+      UNION SELECT rowid FROM (SELECT rowid FROM job_runs WHERE status='blocked' AND error_code IS NOT 'project_wait' ORDER BY updated_at DESC,rowid DESC LIMIT 32)
       UNION SELECT rowid FROM (SELECT rowid FROM job_runs ORDER BY updated_at DESC,rowid DESC LIMIT 32)
       )
       SELECT pos FROM visible

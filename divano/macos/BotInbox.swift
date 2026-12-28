@@ -19,6 +19,7 @@ import SwiftUI
     var skills = [SineItem]()
     var handoffs = [SineItem]()
     var trials = [SineItem]()
+    var projects = [SineItem]()
     var blockedCount = 0
     var resident = false
     var residentRepair = false
@@ -29,12 +30,15 @@ import SwiftUI
   private var latestIndex = [String: Int]()
   private(set) var trackVersion: UInt64 = 0
   private(set) var attentionIDs = Set<String>()
+  private(set) var projectStages = [String:String]()
   private(set) var cardAlerts = [String:String]()
   @Published private var projection = Projection() {
     didSet {
       trackVersion &+= 1
       attentionIDs = Set(tickets.map { $0["jobId"] }).union(waiting.map(\.id))
       cardAlerts = [:]
+      projectStages = Dictionary(projects.map { ($0.id, $0.flag("paused") ? "已暂停" : $0["stage"]) },
+        uniquingKeysWith: { _, current in current })
       jobIndex.removeAll(keepingCapacity: true)
       latestIndex.removeAll(keepingCapacity: true)
       for (index, job) in jobs.enumerated() {
@@ -69,6 +73,51 @@ import SwiftUI
   var skills: [SineItem] { projection.skills }
   var handoffs: [SineItem] { projection.handoffs }
   var trials: [SineItem] { projection.trials }
+  var projects: [SineItem] { projection.projects }
+  var projectNeeds: [SineItem] {
+    projects.filter { !$0.flag("paused") && ($0.count("waiting") > 0 || ["confirming","attention","changes","reissue"].contains($0["state"])) }
+  }
+  @Published var projectsOpen = false
+  @Published private(set) var projectRoot = ""
+  @Published private(set) var projectDetail = SineItem()
+  private var projectRequest: (digest: SHA256.Digest, key: String)?
+  private var detailRetry = 0
+  func invalidateProjectPreview() {
+    if !projectPreview["pin"].isEmpty { projectPreview = SineItem() }
+  }
+  private func projectSlot(_ digest: SHA256.Digest) -> String {
+    Data(digest).base64EncodedString()
+  }
+  @Published private(set) var projectPreview = SineItem()
+  func preflight(for fields: DeskObject) -> SineItem? {
+    guard !projectPreview["pin"].isEmpty,
+      let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+      projectRequest?.digest == SHA256.hash(data: bytes)
+    else { return nil }
+    return projectPreview
+  }
+  func openProject(_ model: SineSession, root: String = "") {
+    projectsOpen = true
+    showProject(model, root: root)
+  }
+  func showProject(_ model: SineSession, root: String, retry: Bool = false) {
+    if !retry { detailRetry = 0 }
+    if root != projectRoot {
+      reads = reads.filter { $0.value.method != "workbench.getProject" }
+      projectRoot = root
+      projectDetail = SineItem()
+    }
+    if !root.isEmpty && !reads.values.contains(where: { $0.method == "workbench.getProject" }) {
+      send(model, "workbench.getProject", ["root": root])
+    }
+  }
+  func clearProject(_ root: String) {
+    guard !root.isEmpty, projectRoot == root && !projectsOpen else { return }
+    reads = reads.filter { $0.value.method != "workbench.getProject" }
+    projectRoot = ""
+    detailRetry = 0
+    projectDetail = SineItem()
+  }
   @Published private(set) var trialHistory = [SineItem]()
   @Published private(set) var trial: SineItem?
   @Published private(set) var nextTrial = ""
@@ -214,6 +263,7 @@ import SwiftUI
   }
   func draftBusy(_ key: String) -> Bool { pending("draft:" + key) }
   private func resource(_ operation: String, _ fields: DeskObject, _ draft: SentDraft?) -> String {
+    if operation == "workbench.startProject" { return operation }
     if operation == "workbench.stageAttachment" { return operation + (fields["key"] as? String ?? "") }
     if let draft { return "draft:" + draft.key }
     if let ticket = fields["ticketId"] as? String {
@@ -484,6 +534,9 @@ import SwiftUI
   func disconnected() {
     composer.handleOnlineChanged(false)
     if collaborationOpen { collaborationOpen = false }
+    projectsOpen = false
+    projectPreview = SineItem()
+    clearProject(projectRoot)
     clearRounds(cardId: "")
     reads.removeAll()
     browser.reset()
@@ -564,6 +617,7 @@ import SwiftUI
         if method == "workbench.preferences" { preferenceIssue = failure }
         if method == "workbench.move" { loadTrack(model, requestOwner) }
         if !failure.isEmpty {
+          if method == "workbench.startProject" { projectPreview = SineItem() }
           if method == "workbench.stageAttachment" {
             _ = composer.failActiveStaging(key: write?.uploadKey ?? "", message: failure)
             return
@@ -571,6 +625,36 @@ import SwiftUI
           if write?.selection == selection || write?.draft == nil { issue = failure }
           return
         }
+      }
+      if method == "workbench.getProject" {
+        let row = data.child("project")
+        guard row.id == projectRoot, !row.id.isEmpty else { return }
+        let expected = projects.first(where: { $0.id == projectRoot })?.count("revision") ?? 0
+        guard row.count("revision") >= max(projectDetail.count("revision"), expected) else {
+          // Coalesce cursor jumps while the detail read is in flight. Bound retries
+          // under persistent lag and keep manual refresh available.
+          if detailRetry < 2 {
+            detailRetry += 1
+            showProject(model, root: projectRoot, retry: true)
+          }
+          return
+        }
+        detailRetry = 0
+        projectDetail = row
+        return
+      }
+      if method == "workbench.startProject" {
+        projectPreview = data.child("preflight")
+        if !projectPreview["pin"].isEmpty { return }
+        if !data.id.isEmpty, let request = projectRequest {
+          CollabKeyStore.clear(bucket: CollabKeyStore.projectBucket, slot: projectSlot(request.digest))
+        }
+        projectRequest = nil
+        if projectsOpen { showProject(model, root: data.id) }
+        return
+      }
+      if ["workbench.resolveProject","workbench.confirmPlan","workbench.setProjectState","workbench.resolveForm"].contains(method), !projectRoot.isEmpty {
+        showProject(model, root: projectRoot)
       }
       if ["workbench.configureTrigger","workbench.submitForm","workbench.resolveForm","workbench.retryForm"].contains(method) {
         formReceipt = data.id
@@ -708,14 +792,24 @@ import SwiftUI
       issue = data["issue"]
       return
     }
-    if data.flag("reset") { transcripts.removeAll() }
+    if data.flag("reset") {
+      transcripts.removeAll()
+      projectDetail = SineItem()
+      detailRetry = 0
+      invalidateProjectPreview()
+    }
     let previous = notified
     let oldExec = executionId(for: target)
     let oldStatus = (oldExec.flatMap { cachedJob($0)?["status"] }) ?? cachedJob(target)?["status"]
     projection = Projection(routes: data.items("routes"), tickets: data.items("tickets"), ticketNotice: data["ticketNotice"], jobs: data.items("jobs"),
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
-      handoffs: data.items("handoffs"), trials: data.items("trials"),
+      handoffs: data.items("handoffs"), trials: data.items("trials"), projects: data.items("projects"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
+    if !projectRoot.isEmpty, let current = projects.first(where: { $0.id == projectRoot }),
+       current.count("revision") > projectDetail.count("revision"),
+       !reads.values.contains(where: { $0.method == "workbench.getProject" }) {
+      showProject(model, root: projectRoot)
+    }
     if !loaded { loaded = true; retainedBots = []; if !issue.isEmpty { issue = "" } }
     refreshTracks(model, reset: data.flag("reset"))
     let currentExec = executionId(for: target)
@@ -756,7 +850,7 @@ import SwiftUI
     model.showBotReader(needsInbox ? "botInbox" : "botJobs")
   }
   func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil) {
-    let read = ["workbench.previewImage","workbench.listRounds","jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
+    let read = ["workbench.getProject","workbench.previewImage","workbench.listRounds","jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
       "harness.getTrial","harness.listTrials","skills.extractFromJob"].contains(operation)
     let resource = resource(operation, fields, draft)
     let upload = operation == "workbench.stageAttachment" ? (fields["key"] as? String ?? "") : ""
@@ -782,6 +876,27 @@ import SwiftUI
       }
       if !formRoundsLoading { formRoundsLoading = true }
       roundGeneration = roundsGeneration
+    }
+    if operation == "workbench.startProject" {
+      guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
+      let digest = SHA256.hash(data: bytes)
+      let bucket = CollabKeyStore.projectBucket
+      let slot = projectSlot(digest)
+      let pendingKey = CollabKeyStore.load(bucket: bucket, slot: slot)
+      if let ready = preflight(for: fields), let request = projectRequest {
+        if pendingKey == nil && (UserDefaults.standard.dictionary(forKey: bucket)?.count ?? 0) >= 32 {
+          issue = "待核对的项目请求已满，请先重新预检未确认的项目。"
+          return
+        }
+        CollabKeyStore.save(bucket: bucket, slot: slot, key: request.key)
+        body["expected"] = ready["pin"]
+      } else {
+        projectPreview = SineItem()
+        body["previewOnly"] = true
+        let previous = projectRequest?.digest == digest ? projectRequest?.key : nil
+        projectRequest = (digest, pendingKey ?? previous ?? UUID().uuidString.lowercased())
+      }
+      body["key"] = projectRequest?.key
     }
     if operation == "harness.startTrial" {
       guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
@@ -838,6 +953,7 @@ import SwiftUI
   }
   func isPaused(_ ticket: SineItem) -> Bool {
     guard let task = jobs.first(where: { $0.id == ticket["jobId"] }) else { return false }
+    if !task["projectId"].isEmpty, projects.contains(where: { $0.id == task["projectId"] && $0.flag("paused") }) { return true }
     return bots.contains { $0.id == task["botId"] && $0["status"] == "paused" }
   }
   func isAvailable(_ ticket: SineItem) -> Bool {
@@ -865,7 +981,7 @@ struct BotSidebar: View {
   @ObservedObject var bots: BotSlice
   var body: some View {
     VStack(spacing: 1) {
-      SidebarFooterLink(title: "Needs You", symbol: "tray", badge: bots.tickets.count + bots.waiting.count + rooms.directory.inboxRooms.count) {
+      SidebarFooterLink(title: "Needs You", symbol: "tray", badge: bots.projectNeeds.count + bots.tickets.count + bots.waiting.count + rooms.directory.inboxRooms.count) {
         bots.clearReader()
         bots.target = ""
         model.showBotReader("botInbox")
@@ -894,6 +1010,17 @@ struct BotPanel: View {
   @ObservedObject var bots: BotSlice
   let mode: String
   var body: some View {
+    Group {
+      if bots.projectsOpen {
+        ProjectPanel(model: model, bots: bots)
+      } else {
+        reader
+      }
+    }.onDisappear {
+      if bots.projectsOpen { bots.projectsOpen = false; bots.clearProject(bots.projectRoot) }
+    }
+  }
+  private var reader: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         if bots.busy { ProgressView().controlSize(.small) }
@@ -907,7 +1034,15 @@ struct BotPanel: View {
         let targetExec = bots.executionId(for: bots.target) ?? bots.target
         if !bots.ticketNotice.isEmpty { Text(verbatim: bots.ticketNotice).font(.callout).foregroundStyle(Ink.warning) }
         let conversations = rooms.directory.inboxRooms
-        if bots.ticketNotice.isEmpty && conversations.isEmpty && bots.waiting.isEmpty && bots.tickets.isEmpty { Text("暂无待审批或待核对的任务。") }
+        if !bots.projectNeeds.isEmpty {
+          Text("项目决策").font(.headline)
+          ForEach(bots.projectNeeds) { item in
+            Button { bots.openProject(model, root: item.id) } label: {
+              Label(item["stage"] + (item.count("waiting") > 0 ? " · 待接收" : "") + " · " + item["goal"], systemImage: "list.bullet.rectangle")
+            }.buttonStyle(QuietButton())
+          }
+        }
+        if bots.projectNeeds.isEmpty && bots.ticketNotice.isEmpty && conversations.isEmpty && bots.waiting.isEmpty && bots.tickets.isEmpty { Text("暂无待审批或待核对的任务。") }
         if let selected = bots.jobs.first(where: { $0.id == targetExec }),
            bots.tickets.contains(where: { $0["jobId"] == selected.id }) || selected["status"] == "needs_verification" {
           ConversationStream.botContext(model, selected)
@@ -915,9 +1050,11 @@ struct BotPanel: View {
         if let selected = bots.tickets.first(where: { $0["jobId"] == targetExec }) {
           BotApprovalCard(model: model, bots: bots, ticket: selected)
         }
+        if !bots.waiting.isEmpty { Text("结果核对").font(.headline) }
         ForEach(bots.waiting.sorted { $0.id == targetExec && $1.id != targetExec }) { job in
           VerificationCard(model: model, bots: bots, job: job).id(job.verificationKey)
         }
+        if !bots.tickets.isEmpty { Text("动作审批").font(.headline) }
         ForEach(bots.tickets.filter { $0["jobId"] != targetExec }) { ticket in
           BotApprovalCard(model: model, bots: bots, ticket: ticket)
         }
@@ -965,7 +1102,10 @@ struct BotPanel: View {
               if !exactJob["receipt"].isEmpty { Text(verbatim: exactJob.receiptLabel) }
             }
             if !isSelected && !exactJob["reply"].isEmpty { Text(verbatim: exactJob["reply"]).textSelection(.enabled) }
-            if exactJob["trialId"].isEmpty && exactJob["status"] == "completed" && !exactJob["reply"].isEmpty,
+            if !exactJob["projectId"].isEmpty {
+              Button("查看项目与交付") { bots.openProject(model, root: exactJob["projectId"]) }
+            }
+            if exactJob["projectId"].isEmpty && exactJob["trialId"].isEmpty && exactJob["status"] == "completed" && !exactJob["reply"].isEmpty,
                let actionJobId {
               Button("提取技能草案") { bots.send(model, "skills.extractFromJob", ["jobId": actionJobId]) }
               if let gate = BotGate(rawValue:exactJob["effective"]), gate != .read {
@@ -974,7 +1114,7 @@ struct BotPanel: View {
                 }.disabled(exactJob["reply"].utf16.count > 4096)
               }
             }
-            if exactJob["trialId"].isEmpty && ["running","needs_approval"].contains(exactJob["status"]),
+            if exactJob["projectId"].isEmpty && exactJob["trialId"].isEmpty && ["running","needs_approval"].contains(exactJob["status"]),
                actionJobId != nil {
               WorkerControls(model: model, bots: bots, job: exactJob)
             }

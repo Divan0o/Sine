@@ -24,7 +24,8 @@ import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { proposeWorkerPatch } from "./workerPatch.ts";
-import { configureTrigger, submitForm, resolveForm, retryForm, listRounds } from "./forms.ts";
+import { projectDetail, type ProjectPreview } from "./coordinator.ts";
+import { configureTrigger, submitLive, resolveLive, listRounds } from "./forms.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import {
@@ -160,7 +161,10 @@ export function botHandlers(
         }).pipe(Effect.orElseSucceed(() => ({ ok: false, issue: "unavailable" })))
       : Effect.succeed({ ok: false, issue: "unavailable" });
   const run = Effect.fn("BotService.run")(function* (
-    fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void | string>,
+    fn: (
+      e: BotEngine,
+      signal: AbortSignal,
+    ) => string | void | Promise<void | string | ProjectPreview>,
     check = true,
   ) {
     if (!engine || !service) return { ok: false, issue: "unavailable" };
@@ -170,7 +174,12 @@ export function botHandlers(
       catch: (error) => safeIssue(error),
     }).pipe(
       Effect.match({
-        onSuccess: (id) => (id ? { ok: true, id } : { ok: true }),
+        onSuccess: (id) =>
+          typeof id === "object"
+            ? { ok: true, preflight: id }
+            : id
+              ? { ok: true, id }
+              : { ok: true },
         onFailure: (message) => ({ ok: false, issue: String(knownIssues.indexOf(message)) }),
       }),
     );
@@ -185,6 +194,34 @@ export function botHandlers(
       "remote.createPairSession": manage("createPairSession"),
       "remote.listDevices": manage("listDevices"),
       "remote.revokeDevice": manage("revokeDevice"),
+      "workbench.startProject": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.request(p, signal);
+        }),
+      "workbench.getProject": (p) =>
+        read((e) => {
+          requireDesktop();
+          return projectDetail(e, p.root);
+        }),
+      "workbench.confirmPlan": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.decide("plan", p, signal);
+        }),
+      "workbench.resolveProject": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.decide("resolve", p, signal);
+        }),
+      "workbench.setProjectState": (p) =>
+        run(
+          (e, signal) => {
+            requireDesktop();
+            return e.coordinator.decide("state", p, signal);
+          },
+          !!p && Object.getOwnPropertyDescriptor(p, "choice")?.value === "resume",
+        ),
       "workbench.previewImage": (p) =>
         read((e) => {
           requireDesktop();
@@ -216,19 +253,19 @@ export function botHandlers(
           return configureTrigger(e, p);
         }),
       "workbench.submitForm": (p) =>
-        run((e) => {
+        run((e, signal) => {
           requireDesktop();
-          return submitForm(e, p);
+          return submitLive(e, p, signal);
         }),
       "workbench.resolveForm": (p) =>
-        run((e) => {
+        run((e, signal) => {
           requireDesktop();
-          return resolveForm(e, p);
+          return resolveLive(e, p, signal);
         }),
       "workbench.retryForm": (p) =>
-        run((e) => {
+        run((e, signal) => {
           requireDesktop();
-          return retryForm(e, p);
+          return resolveLive(e, p, signal);
         }),
       "workbench.listRounds": (p) =>
         read((e) => {

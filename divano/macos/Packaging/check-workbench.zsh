@@ -24,9 +24,12 @@ cards=${2:A}
 output=${3:A}
 [[ -f "$native/App.swift" && -f "$cards/libSineCards.a" ]] || exit 64
 mkdir -p "$output"
+# The baseline from before project collaboration has no ProjectPanel.
+flags=()
+if [[ -f "$native/ProjectPanel.swift" ]]; then flags+=(-D SINE_PROJECTS); fi
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
   -O -whole-module-optimization -num-threads 6 -D SINE_CHECKS -D DESK_QA \
-  -framework AppKit -I "$cards" -I "$cards/Modules" -L "$cards" -lSineCards \
+  "${flags[@]}" -framework AppKit -I "$cards" -I "$cards/Modules" -L "$cards" -lSineCards \
   "$native"/*.swift "${0:A:h}/CheckWorkbench.swift" -o "$output/CheckWorkbench"
 codesign --force --sign - "$output/CheckWorkbench"
 codesign --verify --strict "$output/CheckWorkbench"

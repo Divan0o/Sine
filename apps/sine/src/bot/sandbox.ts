@@ -86,6 +86,11 @@ c.on("connect",()=>process.exit(45));
 c.on("error",e=>{if(e.code!=="EPERM"&&e.code!=="EACCES")process.exit(46);process.stdout.write("ok")});
 `;
 export type CheckReport = { exitCode: number | null; outputDigest: string };
+export function checkEntry(root: string, check: Check) {
+  need(Object.hasOwn(commands, check), invalid);
+  const st = NodeFS.lstatSync(NodePath.join(root, commands[check].at(-1)!), {throwIfNoEntry:false});
+  need(st?.isFile() && st.nlink === 1, denied);
+}
 export class Seatbelt {
   private running = new Map<string, () => void>();
   async available(root: string, id: string) {
@@ -96,10 +101,8 @@ export class Seatbelt {
     }
   }
   async run(root: string, id: string, check: Check, frozen = false, report?: (result: CheckReport) => void) {
-    need(Object.hasOwn(commands, check), invalid);
+    checkEntry(root, check);
     const args = commands[check];
-    const st = NodeFS.lstatSync(NodePath.join(root, args.at(-1)!));
-    need(st.isFile() && st.nlink === 1, denied);
     if (!frozen) return (await this.launch(root, id, args, "check")) !== undefined;
     // Worker reviews test a fixed tree. Only disposable output is writable.
     const output = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync.native(NodeOS.tmpdir()),"sine-check-"));

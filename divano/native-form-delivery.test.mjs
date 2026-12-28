@@ -214,3 +214,19 @@ test("legacy reference stays inert until explicitly upgraded, never replays comp
   assert.equal(e.s.get("SELECT count(*) n FROM form_deliveries").n, 0);
   assert.throws(() => configureTrigger(e, { ...payload, upgradeReference: true }));
 });
+
+test("pausing the sender leaves a delivery ticket usable after resuming", async (t) => {
+  const { e, f, request, rows } = await setup(t, "auto");
+  submitForm(e, request);
+  const ticket = f.approval(),
+    job = rows()[0].jobId;
+  const set = (status) => e.setStatus({ botId: f.botId, generation: 1, status });
+  set("paused");
+  assert.throws(() => e.decide(ticket));
+  assert.equal(f.job(job).status, "needs_approval");
+  set("active");
+  e.decide(ticket);
+  await e.active.get(job);
+  assert.equal(f.job(job).status, "completed");
+  assert.equal(f.sent.length, 2);
+});

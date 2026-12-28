@@ -1,6 +1,8 @@
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
-import { regularChanges } from "./gitModes.ts";
+import { BAD_CFG, regularChanges } from "./gitModes.ts";
 import {
+  OID,
+  sameDigest,
   digestLabel,
   hash,
   invalid,
@@ -11,14 +13,12 @@ import {
   text,
   unsafe,
 } from "./guards.ts";
-import { NodeChildProcess, NodeCrypto, NodeFS, NodeOS, NodePath } from "./platform.ts";
+import { NodeChildProcess, NodeFS, NodeOS, NodePath } from "./platform.ts";
 import { managedDocuments, mentionsProtected } from "./protected.ts";
 import { isProtectedCheckPath } from "./sandbox.ts";
 
 export type PatchPreview = { diff: string; tree: string; digest: string; paths: string[] };
 
-const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
-const SHA256 = /^[a-f0-9]{64}$/u;
 const SAFE_SEG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 const SAFE_EXT =
@@ -46,8 +46,7 @@ const BLOCKED_DIR = new Set([
 const BLOCKED_STEM =
   /^(?:index|main|app|server|cli|entry|entrypoint|bootstrap|preload|worker|daemon|config|build|setup|install|uninstall|postinstall|preinstall|makefile|gnumakefile|dockerfile|gemfile|rakefile|podfile|justfile|procfile|brewfile|cmakelists)$/iu;
 const BLOCKED_FILE = /\.(?:config|rc)\.|^(?:tsconfig|jsconfig|docker-compose)\./iu;
-const BAD_CFG =
-  /^(?:include|hook\.|core\.(?:fsmonitor|worktree|attributesfile|hookspath|alternaterefscommand|pager|sshcommand)|filter\.|diff\.external|diff\..*\.(?:command|textconv)|branch\..*\.mergeoptions|merge\..*\.driver|extensions\.worktreeconfig|apply\.)/imu;
+
 const GIT_SAFE = [
   "-c",
   "core.hooksPath=/dev/null",
@@ -76,34 +75,87 @@ const byCode = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const controlled = (err: unknown) =>
   err instanceof Error && knownIssues.includes(err.message) ? err : localError(invalid);
 
-function git(cwd: string, args: string[], opts?: { input?: Buffer; indexFile?: string }): string {
+type Args = [cwd: string, args: string[], opts?: { input?: Buffer; indexFile?: string }];
+type Steps<T> = Generator<Args, T, string>;
+
+function processFor([cwd, args, opts]: Args) {
   const { command, args: argv, env } = isolatedGit([...GIT_SAFE, ...args]);
-  try {
-    return utf8.decode(
-      NodeChildProcess.execFileSync(command, argv, {
-        cwd,
-        input: opts?.input,
-        timeout: 10_000,
-        killSignal: "SIGKILL",
-        maxBuffer: 131_072,
-        encoding: "buffer",
-        stdio: ["pipe", "pipe", "pipe"],
-        env: opts?.indexFile
-          ? {
-              ...env,
-              GIT_INDEX_FILE: opts.indexFile,
-              GIT_OBJECT_DIRECTORY: NodePath.join(NodePath.dirname(opts.indexFile), "objects"),
-              GIT_ALTERNATE_OBJECT_DIRECTORIES: NodeFS.readFileSync(
-                NodePath.join(NodePath.dirname(opts.indexFile), "base-objects"),
-                "utf8",
-              ),
-            }
-          : env,
-      }),
-    );
-  } catch {
-    throw localError(invalid);
+  return {
+    command,
+    argv,
+    options: {
+      cwd,
+      timeout: 10_000,
+      killSignal: "SIGKILL" as const,
+      maxBuffer: 131_072,
+      encoding: "buffer" as const,
+      env: opts?.indexFile
+        ? {
+            ...env,
+            GIT_INDEX_FILE: opts.indexFile,
+            GIT_OBJECT_DIRECTORY: NodePath.join(NodePath.dirname(opts.indexFile), "objects"),
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: NodeFS.readFileSync(
+              NodePath.join(NodePath.dirname(opts.indexFile), "base-objects"),
+              "utf8",
+            ),
+          }
+        : env,
+    },
+  };
+}
+
+// Keep a single verification algorithm for offline synchronous callers and the
+// cancellable RPC path. Always unwind the temporary index on child failure.
+function sync<T>(steps: Steps<T>) {
+  let next = steps.next();
+  while (!next.done) {
+    const args = next.value;
+    let value;
+    try {
+      const { command, argv, options } = processFor(args);
+      value = utf8.decode(
+        NodeChildProcess.execFileSync(command, argv, {
+          ...options,
+          input: args[2]?.input,
+          stdio: "pipe",
+        }),
+      );
+    } catch {
+      steps.throw(localError(invalid));
+      throw localError(invalid);
+    }
+    next = steps.next(value);
   }
+  return next.value;
+}
+
+async function run<T>(steps: Steps<T>, signal: AbortSignal) {
+  let next = steps.next();
+  while (!next.done) {
+    const args = next.value;
+    let value;
+    try {
+      need(!signal.aborted, stale);
+      const { command, argv, options } = processFor(args);
+      value = utf8.decode(
+        await new Promise<Buffer>((resolve, reject) => {
+          const proc = NodeChildProcess.execFile(
+            command,
+            argv,
+            { ...options, signal },
+            (err, data) => (err ? reject(err) : resolve(data)),
+          );
+          proc.stdin?.on("error", () => {}).end(args[2]?.input);
+        }),
+      );
+      need(!signal.aborted, stale);
+    } catch {
+      steps.throw(localError(invalid));
+      throw localError(invalid);
+    }
+    next = steps.next(value);
+  }
+  return next.value;
 }
 
 function normalizeAllowed(allowed: readonly string[]): { list: string[]; set: Set<string> } {
@@ -149,7 +201,7 @@ function normalizeAllowed(allowed: readonly string[]): { list: string[]; set: Se
   return { list, set: new Set(list) };
 }
 
-function verifyRoot(root: string, base: string): void {
+function* verifyRoot(root: string, base: string): Steps<void> {
   need(
     typeof root === "string" &&
       NodePath.isAbsolute(root) &&
@@ -175,35 +227,39 @@ function verifyRoot(root: string, base: string): void {
       throw localError(invalid);
   } else need(gst.isDirectory(), invalid);
   need(
-    !BAD_CFG.test(git(root, ["config", "--local", "--no-includes", "--name-only", "--list"])),
+    !BAD_CFG.test(yield [root, ["config", "--local", "--no-includes", "--name-only", "--list"]]),
     unsafe,
   );
-  need(git(root, ["rev-parse", "--show-toplevel"]).trim() === root, invalid);
+  need((yield [root, ["rev-parse", "--show-toplevel"]]).trim() === root, invalid);
   need(
-    git(root, ["rev-parse", "--verify", "--end-of-options", base + "^{commit}"]).trim() === base,
+    (yield [root, ["rev-parse", "--verify", "--end-of-options", base + "^{commit}"]]).trim() ===
+      base,
     invalid,
   );
-  need(git(root, ["rev-parse", "--verify", "HEAD"]).trim() === base, stale);
+  need((yield [root, ["rev-parse", "--verify", "HEAD"]]).trim() === base, stale);
   need(
-    !git(root, [
-      "status",
-      "--porcelain=v1",
-      "--untracked-files=all",
-      "--ignored",
-      "--ignore-submodules=none",
+    !(yield [
+      root,
+      [
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored",
+        "--ignore-submodules=none",
+      ],
     ]),
     stale,
   );
 }
 
-function verifyTreeAndDisk(root: string, base: string, paths: readonly string[]): void {
+function* verifyTreeAndDisk(root: string, base: string, paths: readonly string[]): Steps<void> {
   const treeCache = new Map<string, Array<{ mode: string; name: string }>>();
   const diskCache = new Map<string, string[]>();
-  const listTree = (dir: string) => {
+  function* listTree(dir: string): Steps<Array<{ mode: string; name: string }>> {
     let entries = treeCache.get(dir);
     if (!entries) {
       const pfx = dir ? dir + "/" : "";
-      entries = git(root, ["ls-tree", "-z", base, "--", ...(dir ? [pfx] : [])])
+      entries = (yield [root, ["ls-tree", "-z", base, "--", ...(dir ? [pfx] : [])]])
         .split("\0")
         .filter(Boolean)
         .map((rec) => {
@@ -214,7 +270,7 @@ function verifyTreeAndDisk(root: string, base: string, paths: readonly string[])
       treeCache.set(dir, entries);
     }
     return entries;
-  };
+  }
   for (const p of paths) {
     const parts = p.split("/");
     let prefix = "",
@@ -227,7 +283,7 @@ function verifyTreeAndDisk(root: string, base: string, paths: readonly string[])
         leaf = i === parts.length - 1;
       if (inTree) {
         let hit: { mode: string; name: string } | undefined;
-        for (const e of listTree(prefix)) {
+        for (const e of yield* listTree(prefix)) {
           if (e.name.normalize("NFKC").toLowerCase() === low) {
             need(e.name === seg, unsafe);
             hit = e;
@@ -257,7 +313,11 @@ function verifyTreeAndDisk(root: string, base: string, paths: readonly string[])
   }
 }
 
-function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
+export function validatePatch(
+  patch: string,
+  allowed: ReadonlySet<string>,
+  onChange?: (file: string, line: number, value: string, offset: number) => void,
+): string[] {
   need(
     typeof patch === "string" && patch.length > 0 && Buffer.byteLength(patch, "utf8") <= 60_000,
     unsafe,
@@ -269,15 +329,25 @@ function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
   let cur = "",
     oldLeft = 0,
     newLeft = 0,
-    inHunk = false;
-  for (const line of lines) {
+    inHunk = false,
+    oldLine = 0,
+    newLine = 0;
+  for (const [offset, line] of lines.entries()) {
     if (oldLeft > 0 || newLeft > 0) {
       if (line.startsWith(" ")) {
         oldLeft--;
         newLeft--;
-      } else if (line.startsWith("-")) oldLeft--;
-      else if (line.startsWith("+")) newLeft--;
-      else need(line === "\\ No newline at end of file", unsafe);
+        oldLine++;
+        newLine++;
+      } else if (line.startsWith("-")) {
+        need(oldLeft > 0, unsafe);
+        onChange?.(cur, oldLine++, line, offset);
+        oldLeft--;
+      } else if (line.startsWith("+")) {
+        need(newLeft > 0, unsafe);
+        onChange?.(cur, newLine++, line, offset);
+        newLeft--;
+      } else need(line === "\\ No newline at end of file", unsafe);
       continue;
     }
     if (line === "\\ No newline at end of file" && inHunk) continue;
@@ -309,6 +379,8 @@ function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
     else if (cur && line.startsWith("@@ ")) {
       const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/u.exec(line);
       if (!m) throw localError(unsafe);
+      oldLine = Number(m[1]);
+      newLine = Number(m[3]);
       oldLeft = m[2] === undefined ? 1 : Number(m[2]);
       newLeft = m[4] === undefined ? 1 : Number(m[4]);
       need(
@@ -332,7 +404,7 @@ export const previewDigest = (
   diff: string,
 ) => hash(JSON.stringify(["sine-patch-preview-v1", root, base, allowed, tree, diff]));
 
-export function verifyAppliedPaths(root: string, tree: string, paths: readonly string[]): void {
+function* appliedSteps(root: string, tree: string, paths: readonly string[]): Steps<void> {
   try {
     need(
       typeof root === "string" &&
@@ -347,7 +419,7 @@ export function verifyAppliedPaths(root: string, tree: string, paths: readonly s
     const st = NodeFS.lstatSync(root, { throwIfNoEntry: false });
     if (!st || !st.isDirectory() || NodeFS.realpathSync.native(root) !== root)
       throw localError(invalid);
-    verifyTreeAndDisk(root, tree, paths);
+    yield* verifyTreeAndDisk(root, tree, paths);
   } catch (err) {
     throw controlled(err);
   }
@@ -355,15 +427,15 @@ export function verifyAppliedPaths(root: string, tree: string, paths: readonly s
 
 // Freeze only explicitly selected regular blobs from the clean, pinned
 // baseline. Never dereference a model-supplied path or read working copies.
-export function sourceMaterial(root: string, base: string, paths: readonly string[]) {
+function* sourceSteps(root: string, base: string, paths: readonly string[]): Steps<string> {
   try {
     const { list } = normalizeAllowed(paths);
     need(list.length <= 8, unsafe);
-    verifyRoot(root, base);
-    verifyTreeAndDisk(root, base, list);
+    yield* verifyRoot(root, base);
+    yield* verifyTreeAndDisk(root, base, list);
     const lines = ["开发材料 · 基线 " + digestLabel(base)];
     for (const path of list) {
-      const blob = git(root, ["cat-file", "blob", base + ":" + path]);
+      const blob = yield [root, ["cat-file", "blob", base + ":" + path]];
       need(!blob.includes("\0") && !mentionsProtected(blob, []), unsafe);
       lines.push("获准文件 " + path, text(blob, 2200, true));
     }
@@ -373,28 +445,27 @@ export function sourceMaterial(root: string, base: string, paths: readonly strin
   }
 }
 
-export function previewPatch(
+function* previewSteps(
   root: string,
   base: string,
   patch: string,
   allowed: readonly string[],
-): PatchPreview {
+  existingOnly = false,
+): Steps<PatchPreview> {
   let tmpDir: string | undefined;
   try {
     const scope = normalizeAllowed(allowed);
-    verifyRoot(root, base);
-    verifyTreeAndDisk(root, base, scope.list);
+    yield* verifyRoot(root, base);
+    yield* verifyTreeAndDisk(root, base, scope.list);
     validatePatch(patch, scope.set);
     const input = Buffer.from(patch, "utf8");
     tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sine-patch-"));
     NodeFS.chmodSync(tmpDir, 0o700);
     const indexFile = NodePath.join(tmpDir, "index");
     // A preview must never add blobs or trees to the source repository.
-    const objects = git(root, [
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-path",
-      "objects",
+    const objects = (yield [
+      root,
+      ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
     ]).trim();
     need(!/[:\r\n]/u.test(objects) && NodeFS.realpathSync.native(objects) === objects, invalid);
     NodeFS.mkdirSync(NodePath.join(tmpDir, "objects"), { mode: 0o700 });
@@ -402,31 +473,35 @@ export function previewPatch(
       mode: 0o600,
       flag: "wx",
     });
-    git(root, ["read-tree", base], { indexFile });
-    git(root, ["apply", "--cached", "--check", "--whitespace=nowarn", "-p1", "-"], {
-      input,
-      indexFile,
-    });
-    git(root, ["apply", "--cached", "--whitespace=nowarn", "-p1", "-"], { input, indexFile });
-    const tree = git(root, ["write-tree"], { indexFile }).trim();
+    yield [root, ["read-tree", base], { indexFile }];
+    yield [
+      root,
+      ["apply", "--cached", "--check", "--whitespace=nowarn", "-p1", "-"],
+      {
+        input,
+        indexFile,
+      },
+    ];
+    yield [root, ["apply", "--cached", "--whitespace=nowarn", "-p1", "-"], { input, indexFile }];
+    const tree = (yield [root, ["write-tree"], { indexFile }]).trim();
     need(OID.test(tree), invalid);
-    const raw = git(
+    const raw = yield [
       root,
       [...DIFF_ARGS, "--no-renames", "--raw", "--no-abbrev", "-z", base, tree, "--"],
       { indexFile },
-    );
+    ];
     const fields = raw.split("\0");
     need(fields.pop() === "" && fields.length % 2 === 0, unsafe);
     for (let i = 0; i < fields.length; i += 2)
       need(/^:(?:000000 100644|100644 000000|100644 100644) /u.test(fields[i] ?? ""), unsafe);
-    const changed = regularChanges(raw);
+    const changed = regularChanges(raw, existingOnly);
     if (
       !changed ||
       !changed.length ||
       !changed.every((p) => scope.set.has(p) && !isProtectedCheckPath(p))
     )
       throw localError(unsafe);
-    const diff = git(
+    const diff = yield [
       root,
       [
         "-c",
@@ -445,7 +520,7 @@ export function previewPatch(
         "--",
       ],
       { indexFile },
-    );
+    ];
     const paths = validatePatch(diff, scope.set);
     need(paths.length === changed.length && paths.every((p) => changed.includes(p)), unsafe);
     return { diff, tree, digest: previewDigest(root, base, scope.list, tree, diff), paths };
@@ -459,34 +534,52 @@ export function previewPatch(
   }
 }
 
-export function applyPreview(
+function* applySteps(
   root: string,
   base: string,
   patch: string,
   allowed: readonly string[],
   digest: string,
-): string {
+): Steps<string> {
   try {
-    need(typeof digest === "string" && SHA256.test(digest), stale);
-    const res = previewPatch(root, base, patch, allowed);
-    need(
-      NodeCrypto.timingSafeEqual(Buffer.from(res.digest, "hex"), Buffer.from(digest, "hex")),
-      stale,
-    );
-    git(root, ["apply", "--index", "--whitespace=nowarn", "-p1", "-"], {
-      input: Buffer.from(patch, "utf8"),
-    });
-    need(git(root, ["rev-parse", "--verify", "HEAD"]).trim() === base, stale);
-    const appliedTree = git(root, ["write-tree"]).trim();
+    need(typeof digest === "string", stale);
+    const res = yield* previewSteps(root, base, patch, allowed);
+    need(sameDigest(res.digest, digest), stale);
+    yield [
+      root,
+      ["apply", "--index", "--whitespace=nowarn", "-p1", "-"],
+      {
+        input: Buffer.from(patch, "utf8"),
+      },
+    ];
+    need((yield [root, ["rev-parse", "--verify", "HEAD"]]).trim() === base, stale);
+    const appliedTree = (yield [root, ["write-tree"]]).trim();
     need(
       appliedTree === res.tree &&
-        !git(root, ["ls-files", "--others", "-z"]) &&
-        !git(root, [...DIFF_ARGS, "--raw", "-z", "--"]),
+        !(yield [root, ["ls-files", "--others", "-z"]]) &&
+        !(yield [root, [...DIFF_ARGS, "--raw", "-z", "--"]]),
       stale,
     );
-    verifyTreeAndDisk(root, appliedTree, res.paths);
+    yield* verifyTreeAndDisk(root, appliedTree, res.paths);
     return appliedTree;
   } catch (err) {
     throw controlled(err);
   }
 }
+export const previewPatch = (...args: Parameters<typeof previewSteps>) =>
+  sync(previewSteps(...args));
+export const previewPatchAsync = (signal: AbortSignal, ...args: Parameters<typeof previewSteps>) =>
+  run(previewSteps(...args), signal);
+export const applyPreview = (...args: Parameters<typeof applySteps>) => sync(applySteps(...args));
+export const applyPreviewAsync = (signal: AbortSignal, ...args: Parameters<typeof applySteps>) =>
+  run(applySteps(...args), signal);
+export const sourceMaterial = (...args: Parameters<typeof sourceSteps>) =>
+  sync(sourceSteps(...args));
+export const sourceMaterialAsync = (signal: AbortSignal, ...args: Parameters<typeof sourceSteps>) =>
+  run(sourceSteps(...args), signal);
+export const verifyAppliedPaths = (...args: Parameters<typeof appliedSteps>) =>
+  sync(appliedSteps(...args));
+export const verifyAppliedPathsAsync = (
+  signal: AbortSignal,
+  ...args: Parameters<typeof appliedSteps>
+) => run(appliedSteps(...args), signal);

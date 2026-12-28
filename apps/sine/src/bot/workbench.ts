@@ -213,6 +213,7 @@ function source(e: BotEngine, id: string) {
   const j = jobFor(e.s, id);
   need(
     !isTrialJob(j) &&
+      !JSON.parse(j.scope_json).project &&
       liveDelivery(e.s, j) &&
       !!j.summary_md &&
       botFor(e.s, j.bot_id).status !== "archived" &&
@@ -242,6 +243,7 @@ export function editLink(e: BotEngine, upstream: string, downstream: string, rem
       source(e, upstream);
       need(
         !isTrialJob(to) &&
+          !JSON.parse(to.scope_json).project &&
           canLink(s.db, upstream, downstream) &&
           canTrigger(s, upstream, downstream),
         invalid,
@@ -463,7 +465,10 @@ export function sendTurn(e: BotEngine, p: Turn) {
     if (p.previous) {
       const parent = jobFor(s, p.previous);
       need(
-        parent.bot_id === p.botId && !isTrialJob(parent) && parent.status === "completed",
+        parent.bot_id === p.botId &&
+          !isTrialJob(parent) &&
+          !JSON.parse(parent.scope_json).project &&
+          parent.status === "completed",
         invalid,
       );
       if (!bodyOnly) {
