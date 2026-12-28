@@ -1,6 +1,7 @@
+import { charCount, checkedForm, reviewBudget } from "./projectEvidence.ts";
 import { Schema } from "effect";
 import { structured } from "./modelProtocol.ts";
-import { botFor, sameBinding, type Bot } from "./domain.ts";
+import { botFor, sameBinding, type Bot, type Provider } from "./domain.ts";
 import { exact, hash, invalid, need, protocolUUID, stale, text, unsafe } from "./guards.ts";
 import { harnessText } from "./harnessInput.ts";
 import type { BotEngine } from "./orchestrator.ts";
@@ -48,13 +49,13 @@ export function bindingPin(bot: Bot) {
     ]),
   );
 }
-export function teamReady(e: BotEngine, team: Team) {
+export function teamReady(e: { s: BotEngine["s"]; provider?: Provider | undefined }, team: Team) {
   for (const [id, pin] of Object.entries(team.pins)) {
     const b = botFor(e.s, id);
     need(
       b.status === "active" &&
         bindingPin(b) === pin &&
-        sameBinding(b, e.provider.binding(b.provider_id, b.model_id)),
+        (!e.provider || sameBinding(b, e.provider.binding(b.provider_id, b.model_id))),
       stale,
     );
   }
@@ -68,6 +69,7 @@ export function cost(team: Team) {
     oneFix: n + 2 * fixed + 1,
     allFix: 2 * (n + fixed),
     sends: n + 2,
+    ...reviewBudget(team),
   };
 }
 export function spec(e: BotEngine, input: unknown) {
@@ -177,14 +179,24 @@ export function parsePlan(t: Team, raw: string) {
   }
   return plan;
 }
-export function authorBody(t: Team, plan: Plan, alias: string, material: string, fix: string) {
+export function authorBody(
+  t: Team,
+  plan: Plan,
+  alias: string,
+  material: string,
+  fix: string,
+  allowance: number,
+) {
   const step = plan.steps.find((x) => x.worker === alias);
   need(step, invalid);
-  return text(
+  return checkedForm(
     [
       t.goal,
       step.task,
-      "验收 · " + step.acceptance,
+      "验收 AC-" + alias + " · " + step.acceptance,
+      "请压缩最终产出，每条证据预留十四字符标记，含标记每人建议上限 " +
+        charCount(allowance) +
+        " 字符。",
       t.repo
         ? "仅返回上述授权范围内已存在文件的完整 git diff，以原始基线为准。禁止新增、删除、改名或改变权限。"
         : "仅回答分配任务，给出可核验结果。",
@@ -193,7 +205,6 @@ export function authorBody(t: Team, plan: Plan, alias: string, material: string,
     ]
       .filter(Boolean)
       .join("\n"),
-    3500,
-    true,
+    "执行材料",
   );
 }

@@ -215,10 +215,13 @@ export function botHandlers(
           return e.coordinator.decide("resolve", p, signal);
         }),
       "workbench.setProjectState": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return e.coordinator.decide("state", p, signal);
-        }, false),
+        run(
+          (e, signal) => {
+            requireDesktop();
+            return e.coordinator.decide("state", p, signal);
+          },
+          !!p && Object.getOwnPropertyDescriptor(p, "choice")?.value === "resume",
+        ),
       "workbench.previewImage": (p) =>
         read((e) => {
           requireDesktop();

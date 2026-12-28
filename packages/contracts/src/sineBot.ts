@@ -203,6 +203,7 @@ const trialFields = {
 const trials = Schema.Array(Schema.Struct(trialFields));
 const trialKey = Schema.Struct({ trialId: Schema.String });
 const routeView = Schema.Struct({
+  projectId: Schema.optional(Schema.String),
   id: Schema.String,
   sourceId: Schema.String,
   targetId: Schema.String,
@@ -332,6 +333,10 @@ export const SineBotRpcGroup = RpcGroup.make(
           pin: Schema.String,
           branch: Schema.String,
           baseLabel: Schema.String,
+          reviewChars: Schema.Int,
+          reviewFixed: Schema.Int,
+          reviewReserve: Schema.Int,
+          reviewAfterRepair: Schema.Int,
           bytes: Schema.Int,
           limit: Schema.Int,
           first: Schema.Int,

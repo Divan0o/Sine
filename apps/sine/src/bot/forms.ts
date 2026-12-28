@@ -22,7 +22,7 @@ import {
   type Job,
 } from "./domain.ts";
 import { createReceiver, bindAttempt } from "./cards.ts";
-import { digestLabel, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
+import { digestLabel, OID, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 import { canTrigger } from "./taskLinks.ts";
 import { usedBudget, planHandoff } from "./policy.ts";
@@ -152,6 +152,8 @@ export function configureTrigger(e: BotEngine, p: Setup) {
           old.target_id === p.targetId,
         stale,
       );
+    // Project edges are governed by project cancellation and revocation.
+    if (old) need(!s.get("SELECT 1 FROM project_steps WHERE edge=? LIMIT 1", old.edge_id), invalid);
     if (p.mode === "remove") {
       need(old, invalid);
       s.run("UPDATE card_edges SET enabled=0,revision=revision+1 WHERE edge_id=?", old.edge_id);
@@ -717,6 +719,7 @@ function commitRetry(e: BotEngine, p: Retry, prepared?: ReturnType<typeof source
 }
 
 type Route = {
+  projectId?: string;
   id: string;
   sourceId: string;
   targetId: string;
@@ -744,6 +747,7 @@ export function routeViews(s: BotStore) {
     .all<Route>(
       `SELECT r.edge_id id,source_id sourceId,target_id targetId,src.bot_id sourceBot,dst.bot_id targetBot,
  src.short_id sourceShort,dst.short_id targetShort,r.mode,r.auto_submit autoSubmit,r.revision,
+ coalesce((SELECT root FROM project_steps ps WHERE ps.edge=r.edge_id LIMIT 1),'') projectId,
  (SELECT count(*) FROM form_deliveries WHERE edge_id=r.edge_id AND state='pending') pending,
  coalesce((SELECT j.status FROM form_deliveries d
  JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
@@ -751,7 +755,9 @@ export function routeViews(s: BotStore) {
  ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'needs_verification' THEN 1 WHEN 'needs_approval' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END,
  d.round_no DESC,a.attempt_no DESC LIMIT 1),'idle') status
  FROM card_edges r JOIN task_cards src ON src.card_id=r.source_id JOIN task_cards dst ON dst.card_id=r.target_id
- WHERE r.enabled=1 ORDER BY r.rowid`,
+ WHERE r.enabled=1 AND NOT EXISTS (
+ SELECT 1 FROM project_steps ps JOIN project_runs pr ON pr.root=ps.root
+ WHERE ps.edge=r.edge_id AND pr.state IN ('failed','completed','cancelled')) ORDER BY r.rowid`,
     )
     .map((r) => {
       if (r.pending && !["running", "needs_verification", "needs_approval"].includes(r.status))
@@ -848,7 +854,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       if (
         !receipt ||
         !["test", "lint", "build"].includes(proof.kind) ||
-        !/^[a-f0-9]{40,64}$/u.test(proof.tree) ||
+        !OID.test(proof.tree) ||
         receipt.tree !== proof.tree
       )
         continue;

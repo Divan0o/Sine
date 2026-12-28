@@ -1,3 +1,4 @@
+import { ProjectHold, charCount, reviewBudget } from "./projectEvidence.ts";
 import { requestApproval } from "./approvals.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { actionsFor, botFor, delegable, jobFor, tier, transition, type Job } from "./domain.ts";
@@ -14,7 +15,7 @@ import {
   text,
 } from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
-import { previewPatchAsync } from "./patchPreview.ts";
+import { previewPatchAsync, validatePatch } from "./patchPreview.ts";
 import { fitsBudget, intersectTier, usedBudget } from "./policy.ts";
 import {
   authorBody,
@@ -35,7 +36,8 @@ import {
   product,
   project,
   projectReady,
-  reviewText,
+  candidateCode,
+  reviewInput,
   steps,
   type Run,
   type Step,
@@ -70,6 +72,10 @@ const hasUnknown = (e: BotEngine, root: string) =>
     root,
   );
 
+function startSignature(key: string, t: Team, expected?: string) {
+  return digest([key, t.botId, t.goal, t.workers, t.reviewerId, t.repo, t.check, t.auto, expected]);
+}
+
 export type ProjectPreview = ReturnType<typeof cost> & {
   pin: string;
   branch: string;
@@ -89,13 +95,40 @@ const projectFields = new Set([
   "expected",
 ]);
 
+function retryEligibility(e: BotEngine, r: Run, t: Team, rows: Step[]) {
+  const jobs = rows.map((row) => (row.job ? jobFor(e.s, row.job) : undefined));
+  const expired = rows.filter((_, i) => jobs[i]?.status === "expired");
+  const reviewing = expired.some((x) => x.role === "V");
+  const reserved =
+    rows.filter((x) => !x.job && x.state !== "reused").length + (reviewing ? 0 : t.repo ? 2 : 1);
+  const reason = !expired.length
+    ? ""
+    : expired.some((x) => x.role === "R" || x.role === "I" || actionsFor(e.s, x.job!).length) ||
+        jobs.some(
+          (j) =>
+            j &&
+            (["failed", "cancelled"].includes(j.status) ||
+              (j.status === "blocked" && j.error_code !== "project_wait")),
+        )
+      ? "已有执行记录或其他步骤受阻，请核对项目后重新规划。"
+      : !fitsBudget(1, usedBudget(e.s, r.root), t.limit, reserved + expired.length)
+        ? "重试预算不足，含后续步骤还需 " +
+          (reserved + expired.length) +
+          " 个子任务，剩余 " +
+          (t.limit - usedBudget(e.s, r.root)) +
+          " 个。"
+        : "";
+  return { expired, reviewing, reason };
+}
+type Slot = { worker: string; root: string };
 export class Coordinator {
   readonly e: BotEngine;
   readonly pending = new Map<string, Promise<void>>();
   private dirty = new Set<string>();
   private controllers = new Map<string, AbortController>();
-  private waiting = new Set<string>();
-  private busy = new Map<string, Job>();
+  // FIFO metadata only. Never retain prompts or patches for waiting work.
+  private waiting = new Map<string, Slot>();
+  private busy = new Map<string, Slot>();
   constructor(e: BotEngine) {
     this.e = e;
   }
@@ -145,7 +178,18 @@ export class Coordinator {
     const { previewOnly, expected, ...body } = strictObject(input, projectFields);
     if (previewOnly === true) {
       need(expected === undefined, invalid);
-      const { team: t } = spec(this.e, body);
+      const { key, team: t } = spec(this.e, body);
+      // A lost acknowledgement must be reconciled before any new preflight,
+      // even if the repository moved since the creation transaction.
+      const previous = this.e.s.get<{ root: string; config: string }>(
+        "SELECT p.root,p.config FROM project_decisions d JOIN project_runs p ON d.root=p.root WHERE d.key=? AND d.choice='start'",
+        key,
+      );
+      if (previous) {
+        const pin = digest(JSON.parse(previous.config));
+        need(this.replay(key, startSignature(key, t, pin)) === previous.root, invalid);
+        return previous.root;
+      }
       const material = await materials(this.e, t, signal, true);
       need(!signal.aborted && !this.e.closing, stale);
       teamReady(this.e, t);
@@ -168,17 +212,7 @@ export class Coordinator {
     const e = this.e,
       { s } = e;
     const { key, team: t } = spec(e, input);
-    const signature = digest([
-      key,
-      t.botId,
-      t.goal,
-      t.workers,
-      t.reviewerId,
-      t.repo,
-      t.check,
-      t.auto,
-      expected,
-    ]);
+    const signature = startSignature(key, t, expected);
     const prior = this.replay(key, signature);
     if (prior) return prior;
     need(cost(t).first <= t.limit, invalid);
@@ -221,12 +255,16 @@ export class Coordinator {
   private offer(r: Run, t: Team, material: Record<string, string>, roles: string[]) {
     const { s } = this.e;
     const plan = planFor(s, r);
+    const prior = findings(s, r, r.round - 1).filter((f) => f.severity !== "pass");
+    const history = prior.reduce((total, f) => total + f.issue.length + f.finding.length + 2, 0);
+    const allowance = reviewBudget(t, plan, history).reviewChars;
+    if (!allowance) throw new ProjectHold("整改历史已用尽评审空间，请缩小分工后重新规划。");
     this.change(r.root, "working");
     for (const w of t.workers) {
       if (!roles.includes(w.alias)) continue;
       const m = material[w.alias] ?? "";
-      const fix = findings(s, r, r.round - 1).find((f) => f.owner === w.alias)?.finding ?? "";
-      const body = authorBody(t, plan, w.alias, m, fix);
+      const fix = prior.find((f) => f.owner === w.alias)?.finding ?? "";
+      const body = authorBody(t, plan, w.alias, m, fix, allowance);
       offerStep(
         this.e,
         r,
@@ -296,67 +334,71 @@ export class Coordinator {
       );
     }
     need(!signal.aborted && !e.closing, stale);
-    return s.tx(() => {
-      if (this.replay(key, signature)) return root;
-      need(project(s, root).revision === revision, stale);
-      this.remember(root, revision, choice, key, signature);
-      if (choice === "cancel") this.stop(root, "cancelled");
-      else if (choice === "release") {
-        need(finished(r.state) && !hasUnknown(e, root), stale);
-        for (const { job_id } of s.all<Job>(
-          "SELECT job_id FROM job_runs WHERE root_job_id=? AND workspace_mode='git_worktree' AND workspace_release='retained'",
-          root,
-        )) {
-          s.run("UPDATE job_runs SET workspace_release=NULL WHERE job_id=?", job_id);
-          s.afterCommit(() => e.cleanup.enqueue(e, job_id));
-        }
-        this.change(root, r.state, r.issue);
-      } else if (choice === "pause" || choice === "resume") {
-        const pause = choice === "pause";
-        need(pause !== !!r.paused, stale);
-        if (!pause) projectReady(s, { ...r, paused: 0 }, e.provider);
-        s.run("UPDATE project_runs SET paused=? WHERE root=?", +pause, root);
-        this.change(root, r.state, r.issue);
-        s.afterCommit(() => {
-          if (pause) this.controllers.get(root)?.abort();
-          else this.resume(root);
-        });
-      } else {
-        projectReady(s, r, e.provider);
-        need(!hasUnknown(e, root), stale);
-        if (choice === "confirm") {
-          need(r.state === "confirming" && cost(t).first <= t.limit, stale);
-          this.offer(
-            r,
-            t,
-            material,
-            t.workers.map((w) => w.alias),
-          );
-        } else if (choice === "reissue") this.releaseCandidate(r);
-        else if (choice === "repair") {
-          need(r.state === "changes" && r.round === 1, stale);
-          this.repair(r, t, material);
+    try {
+      return s.tx(() => {
+        if (this.replay(key, signature)) return root;
+        need(project(s, root).revision === revision, stale);
+        this.remember(root, revision, choice, key, signature);
+        if (choice === "cancel") this.stop(root, "cancelled");
+        else if (choice === "release") {
+          need(finished(r.state) && !hasUnknown(e, root), stale);
+          for (const { job_id } of s.all<Job>(
+            "SELECT job_id FROM job_runs WHERE root_job_id=? AND workspace_mode='git_worktree' AND workspace_release='retained'",
+            root,
+          )) {
+            s.run("UPDATE job_runs SET workspace_release=NULL WHERE job_id=?", job_id);
+            s.afterCommit(() => e.cleanup.enqueue(e, job_id));
+          }
+          this.change(root, r.state, r.issue);
+        } else if (choice === "pause" || choice === "resume") {
+          const pause = choice === "pause";
+          need(pause !== !!r.paused, stale);
+          if (!pause) projectReady(s, { ...r, paused: 0 }, e.provider);
+          s.run("UPDATE project_runs SET paused=? WHERE root=?", +pause, root);
+          this.change(root, r.state, r.issue);
+          s.afterCommit(() => {
+            if (pause) this.controllers.get(root)?.abort();
+            else this.resume(root);
+          });
         } else {
-          need(r.state === "attention", stale);
-          this.retry(r, t, material);
+          projectReady(s, r, e.provider);
+          need(!hasUnknown(e, root), stale);
+          if (choice === "confirm") {
+            need(r.state === "confirming" && cost(t).first <= t.limit, stale);
+            this.offer(
+              r,
+              t,
+              material,
+              t.workers.map((w) => w.alias),
+            );
+          } else if (choice === "reissue") this.releaseCandidate(r);
+          else if (choice === "repair") {
+            need(r.state === "changes" && r.round === 1, stale);
+            this.repair(r, t, material);
+          } else {
+            need(r.state === "attention", stale);
+            this.retry(r, t, material);
+          }
         }
-      }
-      return root;
-    });
+        return root;
+      });
+    } catch (error) {
+      if (!(error instanceof ProjectHold)) throw error;
+      // The offer transaction, including partial teams and tickets, rolled
+      // back. Expose its bounded reason only for the same project revision.
+      return s.tx(() => {
+        need(project(s, root).revision === revision, stale);
+        this.remember(root, revision, choice, key, signature);
+        this.change(root, "attention", error.message);
+        return root;
+      });
+    }
   }
   private retry(r: Run, t: Team, material: Record<string, string>) {
     const { s } = this.e;
     const rows = steps(s, r);
-    const expired = rows.filter((v) => v.job && jobFor(s, v.job).status === "expired");
-    need(
-      expired.length > 0 &&
-        expired.every((x) => x.role !== "I" && x.role !== "R" && !actionsFor(s, x.job!).length),
-      stale,
-    );
-    const reviewing = expired.some((x) => x.role === "V");
-    const reserved =
-      rows.filter((x) => !x.job && x.state !== "reused").length + (reviewing ? 0 : t.repo ? 2 : 1);
-    need(fitsBudget(1, usedBudget(s, r.root), t.limit, reserved + expired.length), invalid);
+    const { expired, reviewing, reason } = retryEligibility(this.e, r, t, rows);
+    need(expired.length && !reason, stale);
     for (const x of expired)
       s.run("UPDATE project_steps SET state='superseded' WHERE job=?", x.job!);
     if (reviewing)
@@ -408,12 +450,29 @@ export class Coordinator {
     const e = this.e,
       { s } = e;
     if (finished(project(s, root).state)) return;
+    s.run("UPDATE project_runs SET paused=0 WHERE root=?", root);
     this.change(root, state);
     s.afterCommit(() => this.controllers.get(root)?.abort());
     const j = jobFor(s, root);
     if (["running", "queued", "blocked", "needs_approval"].includes(j.status))
       e.stop(root, e.clock());
     else e.stopDescendants(root, e.clock());
+  }
+  // Called inside the receipt transaction. Revocation ends dispatch authority,
+  // not the responsibility to reconcile an already applied Git effect.
+  settleVerified(j: Job, kind: "worktree.apply" | "worktree.merge") {
+    if (JSON.parse(j.scope_json).project !== "I") return;
+    const { s } = this.e,
+      r = project(s, j.root_job_id);
+    if (!finished(r.state)) return;
+    if (kind === "worktree.merge") {
+      this.e.finish(j);
+      s.run("UPDATE project_runs SET paused=0 WHERE root=?", r.root);
+      this.change(r.root, "completed", "停止项目后核实合并已生效。目标提交已记录在集成任务中。");
+    } else {
+      this.e.stop(j.job_id, this.e.clock());
+      this.change(r.root, r.state, "已核实补丁仅应用于隔离工作树，已停止后续检查与合并。");
+    }
   }
   revoke(id: string) {
     const { s } = this.e;
@@ -480,6 +539,7 @@ export class Coordinator {
       "第 " + r.round + " 轮 · " + t.branch + " · 基线 " + digestLabel(t.base),
       checkLabels[t.check] + " · 退出码 0 · 受检树 " + digestLabel(step.candidate!),
       "独立评审通过 " + t.workers.length + " 项 · 未做独立复跑 · 交付摘要 " + digestLabel(receipt),
+      ...findings(s, r).map((f) => f.finding),
     ].join("\n");
     requestApproval(s, jobFor(s, j.job_id), e.clock(), undefined, {
       kind: "worktree.merge",
@@ -490,7 +550,7 @@ export class Coordinator {
   private review(r: Run, t: Team, selected: Step[], candidate?: Step, retry = false) {
     const { s } = this.e;
     const list = selected.map((a) => (a.state === "reused" ? { ...a, job: a.candidate } : a));
-    const prompt = reviewText(s, r, t, list, candidate);
+    const { prompt } = reviewInput(s, r, t, list, candidateCode(s, candidate));
     if (!retry) {
       if (candidate) freeze(s, r, "V", candidate.job!);
       else for (const a of list) freeze(s, r, "V", a.job!);
@@ -510,17 +570,18 @@ export class Coordinator {
         invalid,
       );
       need(t.workers[i]?.alias === a.role, stale);
+      // Bind each author's paths before the combined, mode-verified Git
+      // preflight. Author partitions are disjoint by construction.
+      validatePatch(patch, new Set(t.workers[i]!.files));
       return patch;
     });
     const patch = patches.join("");
     need(Buffer.byteLength(patch) <= 60000, invalid);
-    reviewText(s, r, t, selected, { candidate: "0".repeat(64) } as Step);
+
     await materials(e, t, signal);
-    for (const [i, v] of patches.entries()) {
-      await previewPatchAsync(signal, t.repo, t.base, v, t.workers[i]!.files);
-    }
     const allowed = t.workers.flatMap((w) => w.files).sort();
-    const pre = await previewPatchAsync(signal, t.repo, t.base, patch, allowed);
+    const pre = await previewPatchAsync(signal, t.repo, t.base, patch, allowed, true);
+    reviewInput(s, r, t, selected, { tree: pre.tree, patch: pre.diff });
     need(!signal.aborted && !e.closing && repositoryIdentity(t.repo) === t.identity, stale);
     s.tx(() => {
       if (project(s, r.root).revision !== r.revision) return;
@@ -551,10 +612,10 @@ export class Coordinator {
           allowed,
           baseHead: t.base,
           tree: pre.tree,
-          patchHash: hash(patch),
+          patchHash: hash(pre.diff),
           repoDigest: pre.digest,
           paths: pre.paths,
-          patch,
+          patch: pre.diff,
         },
       };
       s.run(
@@ -630,36 +691,30 @@ export class Coordinator {
     const candidate = rows.find((v) => v.role === "I"),
       reviewer = rows.find((v) => v.role === "V");
     if (r.state === "working" && selected.length === t.workers.length && selected.every(done)) {
-      for (const a of selected) {
-        const body = product(s, a.job!);
-        if (r.round > 1 && a.state !== "reused") {
-          const previous = s.get<{ job: string }>(
-            "SELECT job FROM project_steps WHERE root=? AND round=? AND role=? AND state!='superseded'",
-            root,
-            r.round - 1,
-            a.role,
-          );
-          need(previous && product(s, previous.job).trim() !== body.trim(), stale);
-        }
-      }
       if (t.repo) await this.integrate(r, t, selected, signal);
       else s.tx(() => this.review(r, t, selected));
     } else if (r.state === "integrating" && candidate?.state === "parked") {
       s.tx(() => this.review(r, t, selected, candidate));
     } else if (r.state === "reviewing" && reviewer && done(reviewer)) {
-      const result = evaluate(s, r, reviewer.job!, selected);
+      const result = evaluate(s, r, reviewer.job!, selected, candidate);
       const issues = result.filter((v) => v.severity !== "pass");
       if (!issues.length && t.repo) {
         need(candidate?.job, stale);
         const j = jobFor(s, candidate.job),
           scope: CodeScope = JSON.parse(j.scope_json);
         need(scope.change, stale);
-        const wt = openCodeWorktree(j, signal);
-        need(
-          (await wt.inspect(scope.change)) === "base" &&
-            (await wt.treeOf(scope.change, scope.change.commit)) === candidate.candidate,
-          stale,
-        );
+        try {
+          const wt = openCodeWorktree(j, signal);
+          need(
+            (await wt.inspect(scope.change)) === "base" &&
+              (await wt.treeOf(scope.change, scope.change.commit)) === candidate.candidate,
+            stale,
+          );
+        } catch {
+          throw new ProjectHold(
+            "目标分支、基线或受检树已变化。原交付资格已失效，请取消后重新规划并重新检查。",
+          );
+        }
         if (signal.aborted || e.closing || project(s, root).revision !== r.revision) return;
       }
       s.tx(() => {
@@ -730,13 +785,19 @@ export class Coordinator {
         while (!this.e.closing && !c.signal.aborted && this.dirty.delete(root)) {
           try {
             await this.advance(root, c.signal);
-          } catch {
+          } catch (error) {
             if (!this.e.closing && !c.signal.aborted) {
               const { s } = this.e;
               s.tx(() => {
                 const r = project(s, root);
                 if (!finished(r.state) && !r.paused)
-                  this.change(root, "attention", "产物、材料或验收证据未通过校验，已暂停推进。");
+                  this.change(
+                    root,
+                    "attention",
+                    error instanceof ProjectHold
+                      ? error.message
+                      : "产物、材料或验收证据未通过校验，已暂停推进。",
+                  );
               });
             }
           }
@@ -772,31 +833,49 @@ export class Coordinator {
       !!r.paused || Object.keys(team(r).pins).some((id) => botFor(this.e.s, id).status === "paused")
     );
   }
+  private fits(slot: Slot) {
+    let global = 0,
+      project = 0;
+    for (const live of this.busy.values()) {
+      if (live.worker === slot.worker) return false;
+      if (live.root) {
+        global++;
+        if (live.root === slot.root) project++;
+      }
+    }
+    return !slot.root || (global < 4 && project < 2);
+  }
   acquire(j: Job) {
-    if (!JSON.parse(j.scope_json).project || j.status !== "running") return true;
-    if (this.paused(j)) return false;
-    if (j.workspace_mode === "git_worktree") return true;
-    const live = [...this.busy.values()];
+    if (j.status !== "running") return true;
+    const isProject = !!JSON.parse(j.scope_json).project;
+    if (isProject && this.paused(j)) return false;
     if (
-      live.length >= 4 ||
-      live.some((x) => x.bot_id === j.bot_id) ||
-      live.filter((x) => x.root_job_id === j.root_job_id).length >= 2
-    ) {
-      this.waiting.add(j.job_id);
+      j.workspace_mode === "git_worktree" ||
+      (!isProject && botFor(this.e.s, j.bot_id).role !== "worker")
+    )
+      return true;
+    if (this.busy.has(j.job_id)) return true;
+    const slot = { worker: j.bot_id, root: isProject ? j.root_job_id : "" };
+    if (!this.fits(slot)) {
+      this.waiting.set(j.job_id, slot);
       return false;
     }
-    this.busy.set(j.job_id, j);
+    this.waiting.delete(j.job_id);
+    this.busy.set(j.job_id, slot);
     return true;
   }
   free(id: string) {
     const released = this.busy.delete(id);
     if (this.e.closing || (!released && !this.waiting.has(id))) return;
-    if (!released && this.busy.size) return;
-    for (const key of this.waiting) {
-      if (this.e.active.has(key)) continue;
+    // Reserve before scheduling. Only the next eligible jobs wake up, even
+    // when two slots free in the same microtask turn.
+    for (const [key, slot] of this.waiting) {
+      if (this.e.active.has(key) || !this.fits(slot)) continue;
       this.waiting.delete(key);
       const j = jobFor(this.e.s, key);
-      if (j.status === "running" && !this.paused(j)) this.e.schedule(key);
+      if (j.status !== "running" || this.paused(j)) continue;
+      this.busy.set(key, slot);
+      this.e.schedule(key);
     }
   }
 }
@@ -829,8 +908,16 @@ export function projectDetail(e: BotEngine, root: string) {
     t = team(r);
   const p = s.get<{ body: string }>("SELECT body FROM project_plans WHERE root=?", root);
   const plan = p ? planFor(s, r) : undefined;
+  const space = reviewBudget(t, plan);
   const lines = [
     t.goal,
+    "评审固定预留 " +
+      charCount(space.reviewFixed) +
+      "，首轮每人建议上限 " +
+      charCount(space.reviewChars) +
+      " UTF-16 单位，含标记。整改历史最多预留 " +
+      charCount(space.reviewReserve) +
+      "，按实际问题重新分配。",
     t.repo ? "代码协作 · " + t.branch + " · " + checkLabels[t.check] : "文本项目",
     "总控 · " + botFor(s, t.botId).display_name,
     "独立评审 · " + botFor(s, t.reviewerId).display_name,
@@ -840,7 +927,7 @@ export function projectDetail(e: BotEngine, root: string) {
         w.alias + " · " + botFor(s, w.botId).display_name,
         w.files.join("、"),
         item?.task,
-        item?.acceptance && "验收 · " + item.acceptance,
+        item?.acceptance && "验收 AC-" + w.alias + " · " + item.acceptance,
       ]
         .filter(Boolean)
         .join("\n");
@@ -868,18 +955,18 @@ export function projectDetail(e: BotEngine, root: string) {
   );
   const current = steps(s, r);
   const selected = authors(current).filter((a) => a.job || a.state === "reused");
-  const missing = current.some(
-    (v) => v.job && jobFor(s, v.job).status === "expired" && v.role !== "R" && v.role !== "I",
-  );
+  const retry = r.state === "attention" ? retryEligibility(e, r, t, current) : undefined;
+  const missing = !!retry?.expired.length && !retry.reason;
   const open = findings(s, r).filter((v) => v.severity !== "pass");
   const redo = open.some((v) => v.severity === "uncertain") ? t.workers.length : open.length;
   const ready =
     r.round === 1 &&
     redo > 0 &&
     fitsBudget(1, usedBudget(s, root), t.limit, redo + (t.repo ? 2 : 1));
-  const issue = hasUnknown(e, root) ? "存在执行结果待核对，请先在 Needs You 处理。" : r.issue;
+  const unknown = hasUnknown(e, root);
+  const issue = unknown ? "存在执行结果待核对，请先在 Needs You 处理。" : retry?.reason || r.issue;
   const action =
-    r.paused || hasUnknown(e, root)
+    r.paused || unknown
       ? ""
       : r.state === "confirming"
         ? "confirm"

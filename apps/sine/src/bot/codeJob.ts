@@ -152,6 +152,7 @@ export function commitVerifiedAction(
     assertAction(s, running, provider, currentAction, kind);
     localReceipt(s, running, currentAction, now);
     after?.(running);
+    e.coordinator.settleVerified(jobFor(s, snapshot.job_id), kind);
   });
 }
 function claim(e: BotEngine, id: string, kind: "sandbox.run" | "worktree.merge", a?: Action) {
@@ -195,7 +196,8 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
   if (a?.status === "outcome_unknown") {
     if (a.action_kind !== "worktree.merge") return;
     await verifyMerge(e, a, signal);
-    return e.finishJob(jobFor(s, id));
+    if (jobFor(s, id).status === "running") return e.finishJob(jobFor(s, id));
+    return;
   }
   if (j.status !== "running") return;
   j = currentCodeJob(e, id);
@@ -230,7 +232,7 @@ export async function runCode(e: BotEngine, id: string, signal: AbortSignal) {
       );
       return;
     }
-    checkEntry(cwd,scope.check);
+    checkEntry(cwd, scope.check);
     const key = claim(e, id, "sandbox.run", a);
     const ok = await sandbox.run(cwd, id, scope.check);
     if (e.closing || jobFor(s, id).status !== "running") return;
