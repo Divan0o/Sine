@@ -513,3 +513,67 @@ test("a completed planner awaiting confirmation still blocks upgrades until the 
   await h.decide("cancel");
   check();
 });
+
+test("park, close, reopen, reissue V consent beyond 15 min, restart merge and verify exactly once", async (t) => {
+  const h = await setup(t, { code: true, limit: 5 });
+  await h.confirm();
+  await h.approve("A", diff("answer.txt", "结果A"));
+  await h.approve("B", diff("other.txt", "结果B"));
+  await h.approve("I");
+  await h.approve("I");
+  const candidate = h.id("I"),
+    old = h.id("V");
+  assert.equal(h.run().state, "reviewing");
+  await h.f.restart();
+  await h.drain();
+  assert.equal(h.f.job(candidate).error_code, "project_wait");
+  h.f.now += 1000000;
+  h.f.engine().tick();
+  await h.drain();
+  assert.equal(h.run().state, "attention");
+  await h.decide("retry", "resolve");
+  assert.equal(h.id("I"), candidate);
+  assert.notEqual(h.id("V"), old);
+  await h.approve("V", review(false, false, true));
+  assert.equal(h.run().state, "merge");
+  await h.f.restart();
+  await h.drain();
+  assert.equal(h.f.ticket().kind, "worktree.merge");
+  await h.approve("I");
+  assert.equal(h.run().state, "completed");
+  assert.equal(h.f.sent.length, 4);
+  assert.equal(h.repo.read(), "结果A\n");
+});
+test("an interrupted provider remains unknown after consent and cancellation, without replay", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  const wait = Promise.withResolvers(),
+    started = Promise.withResolvers();
+  let attempts = 0;
+  h.f.provider.prepare = () => ({
+    release() {
+      wait.resolve(null);
+    },
+    async send() {
+      attempts++;
+      started.resolve();
+      return wait.promise;
+    },
+  });
+  const id = h.id("A");
+  const active = approveLive(h.e, id);
+  await started.promise;
+  const start = performance.now();
+  h.e.cancel(h.root);
+  await active;
+  await h.drain();
+  assert.ok(performance.now() - start < 2000);
+  assert.equal(h.f.job(id).status, "needs_verification");
+  assert.equal(h.f.action(id).status, "outcome_unknown");
+  await h.f.restart();
+  await h.drain();
+  assert.equal(h.f.job(id).status, "needs_verification");
+  assert.equal(attempts, 1);
+  assert.equal(h.f.sent.length, 1);
+  assert.equal(h.run().state, "cancelled");
+});
