@@ -11,6 +11,7 @@ import {
   resolveForm,
   flushForms,
 } from "../apps/sine/src/bot/forms.ts";
+import { BotStore } from "../apps/sine/src/bot/store.ts";
 import { listJobs } from "../apps/sine/src/bot/projections.ts";
 import { createBot } from "../apps/sine/src/bot/workbench.ts";
 import { proposeWorkerPatch } from "../apps/sine/src/bot/workerPatch.ts";
@@ -165,7 +166,23 @@ test("opening an earlier v6 store preserves pending approvals and creates the ev
     DROP INDEX project_jobs; DROP TABLE project_inputs; DROP TABLE project_steps; DROP TABLE project_findings;
     DROP TABLE project_decisions; DROP TABLE project_plans; DROP TABLE project_runs;
     PRAGMA user_version=6;`);
+  // Force a late DDL failure. Neither a partial v7 graph nor a version
+  // bump may survive, and the existing consent must still be intact.
+  db.exec("CREATE TABLE project_decisions (guard TEXT)");
+  assert.throws(() => new BotStore(f.home, () => f.now), /project_decisions.*exists/u);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 6);
+  assert.equal(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE name='project_runs'").get(),
+    undefined,
+  );
+  assert.equal(
+    db.prepare("SELECT ticket_id FROM approval_tickets WHERE status='pending'").get().ticket_id,
+    before.id,
+  );
+  db.exec("DROP TABLE project_decisions");
   await f.restart();
+  assert.equal(f.engine().s.get("PRAGMA foreign_key_check"), undefined);
+  assert.equal(f.engine().s.get("PRAGMA integrity_check").integrity_check, "ok");
   assert.equal(f.engine().s.get("PRAGMA user_version").user_version, 7);
   assert.equal(f.ticket().id, before.id);
   assert.equal(f.job(id).status, "needs_approval");
