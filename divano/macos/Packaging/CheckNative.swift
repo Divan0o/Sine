@@ -6331,6 +6331,18 @@ import SwiftUI
     var posted = [SineItem]()
     model.post = { posted.append(SineItem($0)); return true }
     model.online = true
+    let projectDraft: DeskObject = ["goal":"预检示例","workers":[["botId":"a","files":["input.txt"]]]]
+    bots.send(model, "workbench.startProject", projectDraft)
+    let previewRequest = posted.removeLast()
+    precondition(previewRequest.flag("previewOnly") && previewRequest["expected"].isEmpty)
+    let pin = String(repeating: "d", count: 64)
+    model.receive("botResult",["requestId":previewRequest["requestId"],"preflight":["pin":pin,"limit":4,"first":3]])
+    precondition(bots.preflight(for: projectDraft)?["pin"] == pin && bots.preflight(for: ["goal":"已变化"]) == nil)
+    bots.send(model, "workbench.startProject", projectDraft)
+    let launch = posted.removeLast()
+    precondition(!launch.flag("previewOnly") && launch["key"] == previewRequest["key"] && launch["expected"] == pin)
+    model.receive("botResult",["requestId":launch["requestId"],"id":"p"])
+    precondition(bots.preflight(for: projectDraft) == nil)
     let project: DeskObject = ["id":"p","state":"confirming","stage":"待确认分工","revision":4,"goal":"离线协作"]
     model.receive("botInbox",["projects":[project]])
     precondition(bots.projectStages["p"] == "待确认分工" && bots.projectNeeds.map(\.id) == ["p"])

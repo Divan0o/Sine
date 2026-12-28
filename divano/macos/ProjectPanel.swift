@@ -75,10 +75,10 @@ private struct NewProject: View {
       selected.removeAll()
     }
   }
-  private func start() {
+  private var draft: DeskObject {
     let team: [DeskObject] = authors.map { ["botId": $0.id, "files": files($0.id)] }
-    bots.send(model, "workbench.startProject", ["botId": owner, "goal": goal.trimmed,
-      "repo": repo, "check": check, "reviewerId": reviewer, "auto": auto, "workers": team])
+    return ["botId": owner, "goal": goal.trimmed,
+      "repo": repo, "check": check, "reviewerId": reviewer, "auto": auto, "workers": team]
   }
 
   var body: some View {
@@ -140,9 +140,20 @@ private struct NewProject: View {
         .font(.callout).fontWeight(.medium)
       if budget < n + fixed { Text("总控预算不足，无法开始。").foregroundStyle(Ink.warning) }
     }
-    Button("申请规划 · Needs You") { start() }
+    let ready = bots.preflight(for: draft)
+    if let ready {
+      if !repo.isEmpty {
+        Text(verbatim: "目标分支 " + ready["branch"] + " · 基线 " + ready["baseLabel"] + " · 材料 \(ready.count("bytes")) 字节")
+          .fontWeight(.medium).textSelection(.enabled)
+      }
+      Text("预检完成 · 首轮外发 \(ready.count("sends")) 次，需 \(ready.count("first")) 个子任务。创建后仍须逐次审批。")
+        .font(.callout)
+    }
+    Button(ready == nil ? "本机预检 · 不外发" : "申请规划 · Needs You") {
+      bots.send(model, "workbench.startProject", draft)
+    }
       .buttonStyle(QuietButton(prominent: true))
-      .disabled(!valid || budget < n + fixed || goal.trimmed.isEmpty || goal.utf8.count > 480 ||
+      .disabled(!valid || budget < n + fixed || (ready.map { $0.count("first") > $0.count("limit") } ?? false) || goal.trimmed.isEmpty || goal.utf8.count > 480 ||
         (!repo.isEmpty && authors.contains(where: { files($0.id).isEmpty })) || bots.busy)
   }
 }

@@ -122,6 +122,42 @@ async function setup(t, { code = false, limit = 7, auto = true, third = false } 
   };
   return { f, e, root, repo, input, run, list, step, id, drain, decide, approve, confirm };
 }
+test("project preview binds the branch, inputs and budget before any mutation or paid call", async (t) => {
+  const h = await setup(t, { code: true });
+  // The shared fixture pins "main" for recovery tests. Observe the real
+  // branch here, as projectLayers.resolve does in the signed service.
+  const resolve = h.e.projects.resolve;
+  h.e.projects.resolve = async (root) => ({
+    ...(await resolve(root)),
+    branch: execFileSync("git", ["-C", root, "branch", "--show-current"], {
+      encoding: "utf8",
+    }).trim(),
+  });
+  const body = { ...h.input, key: uuid() };
+  const request = (extra) => h.e.coordinator.request({ ...body, ...extra }, signal);
+  const before = h.e.s.get("SELECT count(*) n FROM project_runs").n;
+  const preview = await request({ previewOnly: true });
+  assert.equal(preview.first, 4);
+  assert.equal(preview.oneFix, 7);
+  assert.equal(preview.allFix, 8);
+  assert.equal(preview.sends, 4);
+  assert.ok(preview.bytes && preview.branch && preview.baseLabel);
+  assert.ok(!JSON.stringify(preview).includes(h.input.repo));
+  const expected = preview.pin;
+  await assert.rejects(request({ expected, goal: "已变更" }));
+  await assert.rejects(request({ previewOnly: true, expected }));
+  await assert.rejects(request({}));
+  const repo = h.input.repo;
+  execFileSync("git", ["-C", repo, "switch", "-q", "-c", "other"]);
+  await assert.rejects(request({ expected }));
+  assert.equal(h.e.s.get("SELECT count(*) n FROM project_runs").n, before);
+  assert.equal(h.e.snapshot().tickets.length, 1);
+  execFileSync("git", ["-C", repo, "switch", "-q", preview.branch]);
+  const root = await request({ expected });
+  assert.equal(await request({ expected }), root);
+  assert.equal(h.e.s.get("SELECT count(*) n FROM project_runs").n, before + 1);
+  assert.equal(h.f.sent.length, 0);
+});
 test("project text work reuses B, requires fresh independent evidence and preserves rounds", async (t) => {
   const h = await setup(t);
   assert.equal(h.f.sent.length, 0);

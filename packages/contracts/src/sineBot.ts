@@ -323,7 +323,25 @@ export const SineBotRpcGroup = RpcGroup.make(
   Rpc.make("remote.createPairSession", management),
   Rpc.make("remote.listDevices", management),
   Rpc.make("remote.revokeDevice", management),
-  Rpc.make("workbench.startProject", { payload: Schema.Unknown, success: result }),
+  Rpc.make("workbench.startProject", {
+    payload: Schema.Unknown,
+    success: Schema.Struct({
+      ...result.fields,
+      preflight: Schema.optional(
+        Schema.Struct({
+          pin: Schema.String,
+          branch: Schema.String,
+          baseLabel: Schema.String,
+          bytes: Schema.Int,
+          limit: Schema.Int,
+          first: Schema.Int,
+          oneFix: Schema.Int,
+          allFix: Schema.Int,
+          sends: Schema.Int,
+        }),
+      ),
+    }),
+  }),
   Rpc.make("workbench.getProject", {
     payload: Schema.Struct({ root: Schema.String }),
     success: Schema.NullOr(projectDetail),

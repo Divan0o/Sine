@@ -2,7 +2,17 @@ import { requestApproval } from "./approvals.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { actionsFor, botFor, delegable, jobFor, tier, transition, type Job } from "./domain.ts";
 import { offerStep } from "./forms.ts";
-import { digestLabel, exact, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
+import {
+  digestLabel,
+  exact,
+  hash,
+  invalid,
+  need,
+  protocolUUID,
+  stale,
+  strictObject,
+  text,
+} from "./guards.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { previewPatchAsync } from "./patchPreview.ts";
 import { fitsBudget, intersectTier, usedBudget } from "./policy.ts";
@@ -60,6 +70,25 @@ const hasUnknown = (e: BotEngine, root: string) =>
     root,
   );
 
+export type ProjectPreview = ReturnType<typeof cost> & {
+  pin: string;
+  branch: string;
+  baseLabel: string;
+  bytes: number;
+};
+const projectFields = new Set([
+  "key",
+  "botId",
+  "goal",
+  "workers",
+  "reviewerId",
+  "repo",
+  "check",
+  "auto",
+  "previewOnly",
+  "expected",
+]);
+
 export class Coordinator {
   readonly e: BotEngine;
   readonly pending = new Map<string, Promise<void>>();
@@ -110,7 +139,32 @@ export class Coordinator {
     if (old) need(old.digest === signature, invalid);
     return old?.root;
   }
-  async start(input: unknown, signal: AbortSignal) {
+  // No database writes, tickets or model calls during preview. Only the
+  // fingerprint and bounded display fields cross the local RPC boundary.
+  async request(input: unknown, signal: AbortSignal) {
+    const { previewOnly, expected, ...body } = strictObject(input, projectFields);
+    if (previewOnly === true) {
+      need(expected === undefined, invalid);
+      const { team: t } = spec(this.e, body);
+      const material = await materials(this.e, t, signal, true);
+      need(!signal.aborted && !this.e.closing, stale);
+      teamReady(this.e, t);
+      planningPrompt(t);
+      return {
+        ...cost(t),
+        pin: digest(t),
+        branch: t.branch,
+        baseLabel: t.base ? digestLabel(t.base) : "",
+        bytes: Object.values(material).reduce((sum, m) => sum + Buffer.byteLength(m), 0),
+      } satisfies ProjectPreview;
+    }
+    need(
+      previewOnly === undefined && typeof expected === "string" && /^[a-f0-9]{64}$/u.test(expected),
+      invalid,
+    );
+    return this.start(body, signal, expected);
+  }
+  async start(input: unknown, signal: AbortSignal, expected?: string) {
     const e = this.e,
       { s } = e;
     const { key, team: t } = spec(e, input);
@@ -123,11 +177,13 @@ export class Coordinator {
       t.repo,
       t.check,
       t.auto,
+      expected,
     ]);
     const prior = this.replay(key, signature);
     if (prior) return prior;
     need(cost(t).first <= t.limit, invalid);
     await materials(e, t, signal, true);
+    need(expected === undefined || digest(t) === expected, stale);
     need(!e.closing && !signal.aborted, stale);
     return s.tx(() => {
       const old = this.replay(key, signature);

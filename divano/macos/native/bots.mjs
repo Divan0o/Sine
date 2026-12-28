@@ -604,7 +604,17 @@ class Inbox {
       case "workbench.startProject":
         need(Array.isArray(a.workers), messages[0]);
         payload = {
-          ...pick(a, ["botId", "goal", "reviewerId", "repo", "key", "auto", "check"]),
+          ...pick(a, [
+            "botId",
+            "goal",
+            "reviewerId",
+            "repo",
+            "key",
+            "auto",
+            "check",
+            "previewOnly",
+            "expected",
+          ]),
           workers: a.workers.map((w) => pick(w, ["botId", "files"])),
         };
         break;
@@ -940,6 +950,22 @@ class Inbox {
       result?.ok === true,
       Object.hasOwn(messages, result?.issue) ? messages[result.issue] : failed,
     );
+    if (a.method === "workbench.startProject" && a.previewOnly === true) {
+      need(/^[a-f0-9]{64}$/u.test(result.preflight?.pin), messages[0]);
+      return {
+        preflight: pick(result.preflight, [
+          "pin",
+          "branch",
+          "baseLabel",
+          "bytes",
+          "limit",
+          "first",
+          "oneFix",
+          "allFix",
+          "sends",
+        ]),
+      };
+    }
     return result.id;
   }
 }
@@ -1085,7 +1111,8 @@ export async function handleBot(c, a) {
   if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.project ||
+    ...(id?.preflight ||
+    id?.project ||
     id?.imagePreview ||
     id?.digest ||
     id?.rounds ||

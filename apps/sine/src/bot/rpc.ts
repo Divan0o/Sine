@@ -24,7 +24,7 @@ import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { proposeWorkerPatch } from "./workerPatch.ts";
-import { projectDetail } from "./coordinator.ts";
+import { projectDetail, type ProjectPreview } from "./coordinator.ts";
 import { configureTrigger, submitLive, resolveLive, listRounds } from "./forms.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
@@ -161,7 +161,10 @@ export function botHandlers(
         }).pipe(Effect.orElseSucceed(() => ({ ok: false, issue: "unavailable" })))
       : Effect.succeed({ ok: false, issue: "unavailable" });
   const run = Effect.fn("BotService.run")(function* (
-    fn: (e: BotEngine, signal: AbortSignal) => string | void | Promise<void | string>,
+    fn: (
+      e: BotEngine,
+      signal: AbortSignal,
+    ) => string | void | Promise<void | string | ProjectPreview>,
     check = true,
   ) {
     if (!engine || !service) return { ok: false, issue: "unavailable" };
@@ -171,7 +174,12 @@ export function botHandlers(
       catch: (error) => safeIssue(error),
     }).pipe(
       Effect.match({
-        onSuccess: (id) => (id ? { ok: true, id } : { ok: true }),
+        onSuccess: (id) =>
+          typeof id === "object"
+            ? { ok: true, preflight: id }
+            : id
+              ? { ok: true, id }
+              : { ok: true },
         onFailure: (message) => ({ ok: false, issue: String(knownIssues.indexOf(message)) }),
       }),
     );
@@ -189,7 +197,7 @@ export function botHandlers(
       "workbench.startProject": (p) =>
         run((e, signal) => {
           requireDesktop();
-          return e.coordinator.start(p, signal);
+          return e.coordinator.request(p, signal);
         }),
       "workbench.getProject": (p) =>
         read((e) => {

@@ -253,6 +253,12 @@ try {
     check: "test",
     auto: true,
   };
+  const { preflight } = await bot("workbench.startProject", { ...request, previewOnly: true });
+  assert.equal(preflight.first, 2);
+  assert.equal(preflight.sends, 3);
+  assert.equal(inbox.tickets.length, 0);
+  assert.equal(inbox.projects.length, 0);
+  request.expected = preflight.pin;
   const root = (await bot("workbench.startProject", request)).id;
   assert(root);
   assert.equal((await bot("workbench.startProject", request)).id, root);

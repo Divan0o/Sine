@@ -81,6 +81,14 @@ import SwiftUI
   @Published private(set) var projectRoot = ""
   @Published private(set) var projectDetail = SineItem()
   private var projectRequest: (digest: SHA256.Digest, key: String)?
+  @Published private(set) var projectPreview = SineItem()
+  func preflight(for fields: DeskObject) -> SineItem? {
+    guard !projectPreview["pin"].isEmpty,
+      let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+      projectRequest?.digest == SHA256.hash(data: bytes)
+    else { return nil }
+    return projectPreview
+  }
   func openProject(_ model: SineSession, root: String = "") {
     projectsOpen = true
     showProject(model, root: root)
@@ -515,6 +523,7 @@ import SwiftUI
     composer.handleOnlineChanged(false)
     if collaborationOpen { collaborationOpen = false }
     projectsOpen = false
+    projectPreview = SineItem()
     clearProject(projectRoot)
     clearRounds(cardId: "")
     reads.removeAll()
@@ -596,6 +605,7 @@ import SwiftUI
         if method == "workbench.preferences" { preferenceIssue = failure }
         if method == "workbench.move" { loadTrack(model, requestOwner) }
         if !failure.isEmpty {
+          if method == "workbench.startProject" { projectPreview = SineItem() }
           if method == "workbench.stageAttachment" {
             _ = composer.failActiveStaging(key: write?.uploadKey ?? "", message: failure)
             return
@@ -613,6 +623,8 @@ import SwiftUI
         return
       }
       if method == "workbench.startProject" {
+        projectPreview = data.child("preflight")
+        if !projectPreview["pin"].isEmpty { return }
         projectRequest = nil
         if projectsOpen { showProject(model, root: data.id) }
         return
@@ -839,7 +851,13 @@ import SwiftUI
     if operation == "workbench.startProject" {
       guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
       let digest = SHA256.hash(data: bytes)
-      if projectRequest?.digest != digest { projectRequest = (digest, UUID().uuidString.lowercased()) }
+      if let ready = preflight(for: fields) {
+        body["expected"] = ready["pin"]
+      } else {
+        projectPreview = SineItem()
+        body["previewOnly"] = true
+        if projectRequest?.digest != digest { projectRequest = (digest, UUID().uuidString.lowercased()) }
+      }
       body["key"] = projectRequest?.key
     }
     if operation == "harness.startTrial" {
