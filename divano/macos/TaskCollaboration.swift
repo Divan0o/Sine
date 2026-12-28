@@ -150,7 +150,7 @@ struct TaskCollaboration: View {
   }
 
   private var activeRoutes: [SineItem] {
-    bots.routes.filter { $0["status"] != "removed" && $0["mode"] != "reference" }
+    bots.routes.filter { $0["projectId"].isEmpty && $0["status"] != "removed" && $0["mode"] != "reference" }
   }
 
   private var sourceRoutes: [SineItem] {
@@ -2243,7 +2243,8 @@ private struct CollabTaskPicker: View {
 
 // MARK: - Persisted UUID Idempotency Keys
 
-private enum CollabKeyStore {
+enum CollabKeyStore {
+  static let projectBucket = "sine.collab.projectKeys.v1"
   static let submitBucket = "sine.collab.submitKeys.v1"
   static let retryBucket = "sine.collab.retryKeys.v1"
 
@@ -2261,10 +2262,14 @@ private enum CollabKeyStore {
       return existing
     }
     let fresh = UUID().uuidString.lowercased()
-    var dict = (UserDefaults.standard.dictionary(forKey: bucket) as? [String: String]) ?? [:]
-    dict[slot] = fresh
-    UserDefaults.standard.set(dict, forKey: bucket)
+    save(bucket: bucket, slot: slot, key: fresh)
     return fresh
+  }
+
+  static func save(bucket: String, slot: String, key: String) {
+    var dict = (UserDefaults.standard.dictionary(forKey: bucket) as? [String: String]) ?? [:]
+    dict[slot] = key
+    UserDefaults.standard.set(dict, forKey: bucket)
   }
 
   static func clear(bucket: String, slot: String) {

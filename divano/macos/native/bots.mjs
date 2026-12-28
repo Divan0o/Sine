@@ -441,6 +441,7 @@ class Inbox {
           "targetShort",
           "mode",
           "autoSubmit",
+          "projectId",
           "revision",
           "status",
           "pending",
@@ -951,12 +952,17 @@ class Inbox {
       Object.hasOwn(messages, result?.issue) ? messages[result.issue] : failed,
     );
     if (a.method === "workbench.startProject" && a.previewOnly === true) {
+      if (isUUID(result.id)) return result.id;
       need(/^[a-f0-9]{64}$/u.test(result.preflight?.pin), messages[0]);
       return {
         preflight: pick(result.preflight, [
           "pin",
           "branch",
           "baseLabel",
+          "reviewChars",
+          "reviewFixed",
+          "reviewReserve",
+          "reviewAfterRepair",
           "bytes",
           "limit",
           "first",

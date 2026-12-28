@@ -46,6 +46,11 @@ struct ProjectPanel: View {
   }
 }
 
+func validProjectGoal(_ goal: String) -> Bool {
+  let value = goal.trimmed
+  return !value.isEmpty && value.utf16.count <= 480
+}
+
 private struct NewProject: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
@@ -109,6 +114,15 @@ private struct NewProject: View {
           Text("仅限已有文本文件，每行一个仓库相对路径。各人分工不得重叠，合计最多 8 个文件。")
             .font(.caption).foregroundStyle(Ink.sub)
         }
+        ForEach(selected.keys.filter { id in !workers.contains { $0.id == id } }.sorted(), id: \.self) { id in
+          HStack {
+            Text("已选 Worker 暂不可用，请重新选择。")
+            Button("移除失效成员") {
+              selected[id] = nil
+              bots.invalidateProjectPreview()
+            }
+          }
+        }
         ForEach(workers) { b in
           Toggle(b["name"] + (b.count("armed") == 1 ? " · ARM" : " · 手动接收"),
             isOn: Binding(get: { selected[b.id] != nil }, set: { selected[b.id] = $0 ? "" : nil }))
@@ -134,7 +148,7 @@ private struct NewProject: View {
     let n = authors.count
     let fixed = repo.isEmpty ? 1 : 2
     let budget = leads.first(where: { $0.id == owner })?.count("fanout") ?? 0
-    let valid = n > 0 && selected.count == n && reviewers.contains(where: { $0.id == reviewer })
+    let valid = leads.contains(where: { $0.id == owner }) && n > 0 && selected.count == n && reviewers.contains(where: { $0.id == reviewer })
     if valid {
       Text("首轮外发 \(n + 2) 次 · 子任务预算 \(budget) · 首轮 \(n + fixed) · 单人整改累计 \(n + 2 * fixed + 1) · 全员整改累计 \(2 * (n + fixed))")
         .font(.callout).fontWeight(.medium)
@@ -146,6 +160,10 @@ private struct NewProject: View {
         Text(verbatim: "目标分支 " + ready["branch"] + " · 基线 " + ready["baseLabel"] + " · 材料 \(ready.count("bytes")) 字节")
           .fontWeight(.medium).textSelection(.enabled)
       }
+      Text("评审共 3,500 个 UTF-16 单位，固定预留 \(ready.count("reviewFixed"))。首轮每人建议最多 \(ready.count("reviewChars"))，含证据标记。")
+        .font(.callout)
+      Text("整改历史最多预留 \(ready.count("reviewReserve"))，按上限每人余 \(ready.count("reviewAfterRepair"))。确认分工和整改时按实际长度重算。")
+        .font(.callout)
       Text("预检完成 · 首轮外发 \(ready.count("sends")) 次，需 \(ready.count("first")) 个子任务。创建后仍须逐次审批。")
         .font(.callout)
     }
@@ -153,7 +171,7 @@ private struct NewProject: View {
       bots.send(model, "workbench.startProject", draft)
     }
       .buttonStyle(QuietButton(prominent: true))
-      .disabled(!valid || budget < n + fixed || (ready.map { $0.count("first") > $0.count("limit") } ?? false) || goal.trimmed.isEmpty || goal.utf8.count > 480 ||
+      .disabled(!valid || budget < n + fixed || (ready.map { $0.count("first") > $0.count("limit") } ?? false) || !validProjectGoal(goal) ||
         (!repo.isEmpty && authors.contains(where: { files($0.id).isEmpty })) || bots.busy)
   }
 }
@@ -197,6 +215,10 @@ struct ProjectReader: View {
     Text("第 \(p.count("round")) 轮 · 已收 \(p.count("received"))/\(p.count("total")) · 子任务 \(p.count("used"))/\(p.count("budget")) · 执行中 \(rows.filter { $0["status"] == "running" }.count)")
       .font(.callout).foregroundStyle(Ink.sub)
     if !p["issue"].isEmpty { Text(verbatim: p["issue"]).foregroundStyle(Ink.warning) }
+    if panel && p["state"] == "attention" && p["action"].isEmpty && !p["issue"].isEmpty {
+      Button("调整范围并新建项目…") { bots.showProject(model, root: "") }
+      Text("原项目与证据保留。新项目需要重新预检和审批。").font(.caption).foregroundStyle(Ink.sub)
+    }
     controls(p)
     Divider()
     Text("计划").fontWeight(.semibold)
@@ -226,7 +248,7 @@ struct ProjectReader: View {
       if !["completed","failed","cancelled"].contains(p["state"]) {
         Button(p.flag("paused") ? "恢复" : "暂停") { decide(p, p.flag("paused") ? "resume" : "pause") }
         Button("取消项目", role: .destructive) { cancel = true }
-          .confirmationDialog("取消项目并撤销所有未执行的许可？", isPresented: $cancel) {
+          .confirmationDialog("取消项目并停止全部关联连线？未执行的许可将撤销，已执行的动作仍需核对。", isPresented: $cancel) {
             Button("取消项目", role: .destructive) { decide(p, "cancel") }
           }
       }

@@ -6337,23 +6337,41 @@ import SwiftUI
     precondition(previewRequest.flag("previewOnly") && previewRequest["expected"].isEmpty)
     let pin = String(repeating: "d", count: 64)
     model.receive("botResult",["requestId":previewRequest["requestId"],"preflight":["pin":pin,"limit":4,"first":3]])
+    for length in [160,161,480,481] {
+      precondition(validProjectGoal(String(repeating: "验", count: length)) == (length <= 480))
+    }
+    precondition(validProjectGoal(String(repeating: "🎹", count: 240)))
+    precondition(!validProjectGoal(String(repeating: "🎹", count: 240) + "多"))
+    precondition(!validProjectGoal("   "))
     precondition(bots.preflight(for: projectDraft)?["pin"] == pin && bots.preflight(for: ["goal":"已变化"]) == nil)
     bots.send(model, "workbench.startProject", projectDraft)
     let launch = posted.removeLast()
     precondition(!launch.flag("previewOnly") && launch["key"] == previewRequest["key"] && launch["expected"] == pin)
+    // Simulate a lost acknowledgement and process-local state loss.
+    let secondHost = Workbench()
+    let next = secondHost.session
+    next.online = true
+    next.post = { posted.append(SineItem($0)); return true }
+    next.botSlice.send(next, "workbench.startProject", projectDraft)
+    let resumed = posted.removeLast()
+    precondition(resumed.flag("previewOnly") && resumed["key"] == launch["key"])
+    next.receive("botResult",["requestId":resumed["requestId"],"id":"p"])
     model.receive("botResult",["requestId":launch["requestId"],"id":"p"])
     precondition(bots.preflight(for: projectDraft) == nil)
     let project: DeskObject = ["id":"p","state":"confirming","stage":"待确认分工","revision":4,"goal":"离线协作"]
     model.receive("botInbox",["projects":[project]])
     precondition(bots.projectStages["p"] == "待确认分工" && bots.projectNeeds.map(\.id) == ["p"])
+    bots.openProject(model, root: "p")
     for revision in [3,4] {
-      bots.openProject(model, root: "p")
+      precondition(posted.count == 1)
       let request = posted.removeLast()
       precondition(request["method"] == "workbench.getProject" && request["root"] == "p")
       model.receive("botResult",["requestId":request["requestId"], "project":["id":"p","revision":revision]])
       precondition((bots.projectDetail.id == "p") == (revision == 4))
     }
-    bots.projectsOpen = false
+    model.showBotReader("botInbox")
+    precondition(!bots.projectsOpen)
+    model.closePanel()
     bots.clearProject("p")
     precondition(bots.projectDetail.id.isEmpty && bots.projectRoot.isEmpty)
     model.receive("botInbox",["projects":[["id":"p","state":"completed","stage":"已交付","revision":5]]])

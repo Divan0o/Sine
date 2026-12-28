@@ -81,6 +81,13 @@ import SwiftUI
   @Published private(set) var projectRoot = ""
   @Published private(set) var projectDetail = SineItem()
   private var projectRequest: (digest: SHA256.Digest, key: String)?
+  private var detailRetry = 0
+  func invalidateProjectPreview() {
+    if !projectPreview["pin"].isEmpty { projectPreview = SineItem() }
+  }
+  private func projectSlot(_ digest: SHA256.Digest) -> String {
+    Data(digest).base64EncodedString()
+  }
   @Published private(set) var projectPreview = SineItem()
   func preflight(for fields: DeskObject) -> SineItem? {
     guard !projectPreview["pin"].isEmpty,
@@ -93,18 +100,22 @@ import SwiftUI
     projectsOpen = true
     showProject(model, root: root)
   }
-  func showProject(_ model: SineSession, root: String) {
+  func showProject(_ model: SineSession, root: String, retry: Bool = false) {
+    if !retry { detailRetry = 0 }
     if root != projectRoot {
       reads = reads.filter { $0.value.method != "workbench.getProject" }
       projectRoot = root
       projectDetail = SineItem()
     }
-    if !root.isEmpty { send(model, "workbench.getProject", ["root": root]) }
+    if !root.isEmpty && !reads.values.contains(where: { $0.method == "workbench.getProject" }) {
+      send(model, "workbench.getProject", ["root": root])
+    }
   }
   func clearProject(_ root: String) {
     guard !root.isEmpty, projectRoot == root && !projectsOpen else { return }
     reads = reads.filter { $0.value.method != "workbench.getProject" }
     projectRoot = ""
+    detailRetry = 0
     projectDetail = SineItem()
   }
   @Published private(set) var trialHistory = [SineItem]()
@@ -252,6 +263,7 @@ import SwiftUI
   }
   func draftBusy(_ key: String) -> Bool { pending("draft:" + key) }
   private func resource(_ operation: String, _ fields: DeskObject, _ draft: SentDraft?) -> String {
+    if operation == "workbench.startProject" { return operation }
     if operation == "workbench.stageAttachment" { return operation + (fields["key"] as? String ?? "") }
     if let draft { return "draft:" + draft.key }
     if let ticket = fields["ticketId"] as? String {
@@ -618,13 +630,25 @@ import SwiftUI
         let row = data.child("project")
         guard row.id == projectRoot, !row.id.isEmpty else { return }
         let expected = projects.first(where: { $0.id == projectRoot })?.count("revision") ?? 0
-        guard row.count("revision") >= max(projectDetail.count("revision"), expected) else { return }
+        guard row.count("revision") >= max(projectDetail.count("revision"), expected) else {
+          // Coalesce cursor jumps while the detail read is in flight. Bound retries
+          // under persistent lag and keep manual refresh available.
+          if detailRetry < 2 {
+            detailRetry += 1
+            showProject(model, root: projectRoot, retry: true)
+          }
+          return
+        }
+        detailRetry = 0
         projectDetail = row
         return
       }
       if method == "workbench.startProject" {
         projectPreview = data.child("preflight")
         if !projectPreview["pin"].isEmpty { return }
+        if !data.id.isEmpty, let request = projectRequest {
+          CollabKeyStore.clear(bucket: CollabKeyStore.projectBucket, slot: projectSlot(request.digest))
+        }
         projectRequest = nil
         if projectsOpen { showProject(model, root: data.id) }
         return
@@ -768,7 +792,12 @@ import SwiftUI
       issue = data["issue"]
       return
     }
-    if data.flag("reset") { transcripts.removeAll() }
+    if data.flag("reset") {
+      transcripts.removeAll()
+      projectDetail = SineItem()
+      detailRetry = 0
+      invalidateProjectPreview()
+    }
     let previous = notified
     let oldExec = executionId(for: target)
     let oldStatus = (oldExec.flatMap { cachedJob($0)?["status"] }) ?? cachedJob(target)?["status"]
@@ -851,12 +880,21 @@ import SwiftUI
     if operation == "workbench.startProject" {
       guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
       let digest = SHA256.hash(data: bytes)
-      if let ready = preflight(for: fields) {
+      let bucket = CollabKeyStore.projectBucket
+      let slot = projectSlot(digest)
+      let pendingKey = CollabKeyStore.load(bucket: bucket, slot: slot)
+      if let ready = preflight(for: fields), let request = projectRequest {
+        if pendingKey == nil && (UserDefaults.standard.dictionary(forKey: bucket)?.count ?? 0) >= 32 {
+          issue = "待核对的项目请求已满，请先重新预检未确认的项目。"
+          return
+        }
+        CollabKeyStore.save(bucket: bucket, slot: slot, key: request.key)
         body["expected"] = ready["pin"]
       } else {
         projectPreview = SineItem()
         body["previewOnly"] = true
-        if projectRequest?.digest != digest { projectRequest = (digest, UUID().uuidString.lowercased()) }
+        let previous = projectRequest?.digest == digest ? projectRequest?.key : nil
+        projectRequest = (digest, pendingKey ?? previous ?? UUID().uuidString.lowercased())
       }
       body["key"] = projectRequest?.key
     }

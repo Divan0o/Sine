@@ -262,6 +262,9 @@ try {
   const root = (await bot("workbench.startProject", request)).id;
   assert(root);
   assert.equal((await bot("workbench.startProject", request)).id, root);
+  const { expected: pin, ...lostAck } = request;
+  assert.equal(pin, preflight.pin);
+  assert.equal((await bot("workbench.startProject", { ...lostAck, previewOnly: true })).id, root);
   const summary = inbox.projects.find((item) => item.id === root);
   assert.equal(summary.state, "planning");
   assert.equal(inbox.tickets.length, 1);
