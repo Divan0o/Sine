@@ -14,7 +14,11 @@ export function claimFolder(e: BotEngine, root: string, id: string) {
   const create = (path: string) => {
     need(target === path, badFolder);
     NodeFS.mkdirSync(path, { mode: 0o700 });
-    return privateDirectoryId(path);
+    const pin = privateDirectoryId(path);
+    e.s.onRollback(() => {
+      if (privateDirectoryId(path) === pin) NodeFS.rmdirSync(path);
+    });
+    return pin;
   };
   const lease = e.projects?.claim
     ? e.projects.claim(root, id, create)

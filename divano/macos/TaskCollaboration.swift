@@ -1960,7 +1960,7 @@ struct TaskCollaboration: View {
 
   private func quotaSummary(for bot: SineItem, fanout: Int) -> String {
     var notes: [String] = []
-    if fanout > 0 { notes.append("并发上限 \(fanout)") }
+    if fanout > 0 { notes.append("累计子任务上限 \(fanout)") }
     for key in ["quota", "budget", "dailyLimit", "maxRuns"] {
       let text = bot[key]
       if !text.isEmpty {

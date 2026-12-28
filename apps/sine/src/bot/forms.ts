@@ -3,6 +3,7 @@ export { liveDelivery } from "./deliveryAccess.ts";
 import {
   formBody,
   readEvidence,
+  prepareBinding,
   sourceBinding,
   verifiedTree,
   type SourceSelection,
@@ -23,7 +24,7 @@ import { createReceiver, bindAttempt } from "./cards.ts";
 import { digestLabel, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 import { canTrigger } from "./taskLinks.ts";
-import { planHandoff } from "./policy.ts";
+import { usedBudget, planHandoff } from "./policy.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import type { BotStore } from "./store.ts";
 
@@ -263,6 +264,7 @@ function allowed(e: BotEngine, parent: Job, r: Edge) {
 function accept(
   e: BotEngine,
   d: Delivery,
+  prepared?: ReturnType<typeof sourceBinding>,
   retry?: { attempt: number; previous: string; key: string },
 ) {
   const { s } = e,
@@ -285,10 +287,7 @@ function accept(
   if (r.revision !== d.edge_rev || dst.revision !== d.card_rev || !allowed(e, parent, r))
     return refuse("授权已变化");
   const ancestors = parent.depth === 0 ? [parent.bot_id] : [root.bot_id, parent.bot_id];
-  const count = s.get<{ n: number }>(
-    "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
-    root.job_id,
-  )!.n;
+  const count = usedBudget(s, root.job_id);
   const plan =
     parent.depth < 2 &&
     planHandoff({
@@ -313,7 +312,12 @@ function accept(
     : undefined;
   if (reproduction) need(binding?.digest === reproduction.binding.digest, stale);
   if (binding?.selection)
-    need(sourceBinding(binding.selection).binding.digest === binding.digest, stale);
+    need(
+      prepared &&
+        JSON.stringify(prepared.binding.selection) === JSON.stringify(binding.selection) &&
+        prepared.binding.digest === binding.digest,
+      stale,
+    );
   const prompt = text([dst.instruction, d.body].filter(Boolean).join("\n\n"), 4096, true);
   const round = retry
     ? d.round_no
@@ -398,6 +402,22 @@ export type Submission = {
   newWork: boolean;
 };
 export function submitForm(e: BotEngine, p: Submission, automatic = false) {
+  const prepared = p.selection ? sourceBinding(p.selection) : undefined;
+  return commitForm(e, p, automatic, prepared);
+}
+
+export async function submitLive(e: BotEngine, p: Submission, signal: AbortSignal) {
+  const prepared = p.selection ? await prepareBinding(p.selection, signal) : undefined;
+  need(!signal.aborted && !e.closing, stale);
+  return commitForm(e, p, false, prepared);
+}
+
+function commitForm(
+  e: BotEngine,
+  p: Submission,
+  automatic: boolean,
+  prepared?: ReturnType<typeof sourceBinding>,
+) {
   const { s } = e;
   return s.tx(() => {
     need(
@@ -475,7 +495,7 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
     need(!p.newWork || (!automatic && bot.role !== "worker" && src.depth === 0), invalid);
     need(!p.newWork || rows.some((row) => !row.paused), stale);
     const evidence = p.selection
-      ? sourceBinding(p.selection)
+      ? prepared
       : p.proofJobId
         ? verifiedTree(e, src, p.proofJobId)
         : undefined;
@@ -553,19 +573,46 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
         +auto,
         r.mode === "auto" && !auto ? "自动接收已关闭" : "",
       );
-      if (auto) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", did)!);
+      if (auto) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", did)!, prepared);
     }
     s.event("workbench", id, "submitted", now);
     return id;
   });
 }
-export function resolveForm(e: BotEngine, p: { id: string; accept: boolean }) {
+function selectionFor(s: BotStore, id: string) {
+  const d = s.get<Delivery>(byDelivery + " WHERE d.id=?", id);
+  return d && readEvidence(s, id, d.body)?.selection;
+}
+type Resolution = { id: string; accept: boolean };
+type Retry = { jobId: string; key: string };
+export function resolveForm(e: BotEngine, p: Resolution) {
+  const pick = p.accept && selectionFor(e.s, p.id);
+  return commitResolution(e, p, pick ? sourceBinding(pick) : undefined);
+}
+export function retryForm(e: BotEngine, p: Retry) {
+  const pick = selectionFor(e.s, JSON.parse(jobFor(e.s, p.jobId).scope_json).delivery ?? "");
+  return commitRetry(e, p, pick ? sourceBinding(pick) : undefined);
+}
+export async function resolveLive(e: BotEngine, p: Resolution | Retry, signal: AbortSignal) {
+  const pick =
+    "id" in p
+      ? p.accept && selectionFor(e.s, p.id)
+      : selectionFor(e.s, JSON.parse(jobFor(e.s, p.jobId).scope_json).delivery ?? "");
+  const prepared = pick ? await prepareBinding(pick, signal) : undefined;
+  need(!signal.aborted && !e.closing, stale);
+  return "id" in p ? commitResolution(e, p, prepared) : commitRetry(e, p, prepared);
+}
+function commitResolution(
+  e: BotEngine,
+  p: Resolution,
+  prepared?: ReturnType<typeof sourceBinding>,
+) {
   const { s } = e;
   return s.tx(() => {
     const d = s.get<Delivery>(byDelivery + " WHERE d.id=?", p.id);
     need(d, invalid);
     if (d.state !== "pending") return d.id;
-    if (p.accept) accept(e, d);
+    if (p.accept) accept(e, d, prepared);
     else
       need(
         s.run(
@@ -578,7 +625,7 @@ export function resolveForm(e: BotEngine, p: { id: string; accept: boolean }) {
     return d.id;
   });
 }
-export function retryForm(e: BotEngine, p: { jobId: string; key: string }) {
+function commitRetry(e: BotEngine, p: Retry, prepared?: ReturnType<typeof sourceBinding>) {
   const { s } = e;
   return s.tx(() => {
     need(protocolUUID(p.key), invalid);
@@ -612,7 +659,7 @@ export function retryForm(e: BotEngine, p: { jobId: string; key: string }) {
       stale,
     );
     need(liveDelivery(s, j), stale);
-    return accept(e, d, { previous: j.job_id, key: p.key, attempt: scope.attempt + 1 });
+    return accept(e, d, prepared, { previous: j.job_id, key: p.key, attempt: scope.attempt + 1 });
   });
 }
 
@@ -698,10 +745,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
     if (!row.jobId) continue;
     const job = jobFor(s, row.jobId);
     const root = jobFor(s, job.root_job_id);
-    const used = s.get<{ n: number }>(
-      "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
-      root.job_id,
-    )!.n;
+    const used = usedBudget(s, root.job_id);
     const limit = JSON.parse(botFor(s, root.bot_id).budget_json).fanout;
     row.budget =
       "根任务已用 " +
@@ -736,13 +780,15 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       `SELECT p.job_id id,p.status state,a.receipt_json receipt,json_extract(p.scope_json,'$.check') kind,
         json_extract(p.scope_json,'$.workerPatch.tree') tree,json_extract(p.scope_json,'$.verificationOf') verify
        FROM job_runs p JOIN action_executions a ON p.job_id=a.job_id
-       WHERE (p.parent_job_id=? OR p.job_id=?) AND json_extract(p.scope_json,'$.workerPatch') IS NOT NULL
+       WHERE ((p.parent_job_id=? AND json_extract(p.scope_json,'$.verificationOf') IS NULL)
+         OR (p.job_id=? AND json_extract(p.scope_json,'$.verificationOf') IS NOT NULL)) AND json_extract(p.scope_json,'$.workerPatch') IS NOT NULL
          AND a.action_kind='sandbox.run' AND a.status IN ('confirmed_success','confirmed_failed')
        ORDER BY p.rowid DESC LIMIT 1`,
       job.job_id,
       job.job_id,
     );
     if (proof) {
+      row.canProposePatch = false;
       const receipt = JSON.parse(proof.receipt ?? "null");
       if (
         !receipt ||
@@ -775,7 +821,13 @@ export function listRounds(s: BotStore, id: string, offset: number) {
 // scans historical answers and cannot apply newly created routes to old jobs.
 export function recordOutput(e: BotEngine, id: string, status: string) {
   const { s } = e;
-  if (status !== "completed") {
+  if (
+    status !== "completed" ||
+    s.get(
+      "SELECT 1 FROM action_executions WHERE job_id=? AND json_extract(receipt_json,'$.artifact') IN ('filtered','oversized')",
+      id,
+    )
+  ) {
     s.run(
       "UPDATE form_deliveries SET state='revoked' WHERE state='pending' AND submission_id IN (SELECT id FROM form_submissions WHERE parent_id=?)",
       id,

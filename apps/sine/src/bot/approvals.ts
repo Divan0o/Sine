@@ -53,6 +53,7 @@ export function requestApproval(
 ) {
   const id = NodeCrypto.randomUUID();
   const parsedScope = JSON.parse(j.scope_json);
+  need(!parsedScope.verificationOf || op?.kind !== "worktree.merge", stale);
   if (parsedScope.workerPatch) {
     need(
       op &&
@@ -209,6 +210,11 @@ export function decide(
     need(t, stale);
     const j = jobFor(s, t.job_id);
     const parsedScope = JSON.parse(j.scope_json);
+    need(!parsedScope.verificationOf || t.action_kind !== "worktree.merge", stale);
+    if (approved && j.parent_job_id) {
+      need(!s.get(`SELECT 1 FROM job_runs p JOIN bots b USING(bot_id)
+        WHERE (p.job_id=? OR p.job_id=?) AND b.status='paused'`, j.parent_job_id, j.root_job_id), stale);
+    }
     const { experience, modelPlan, conversation } = parsedScope;
     const attachments = t.action_kind === "provider.send" ? scopeAttachments(j) : [];
     const hasAtt = attachments.length > 0;
@@ -216,7 +222,7 @@ export function decide(
     if (grant) need(modelPlan && isTrialJob(j), stale);
     const enriched = t.action_kind === "provider.send" && !!experience;
     if (
-      enriched ||
+      experience ||
       hasAtt ||
       modelPlan ||
       conversation ||

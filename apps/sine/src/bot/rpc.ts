@@ -24,7 +24,7 @@ import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { proposeWorkerPatch } from "./workerPatch.ts";
-import { configureTrigger, submitForm, resolveForm, retryForm, listRounds } from "./forms.ts";
+import { configureTrigger, submitLive, resolveLive, listRounds } from "./forms.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
 import {
@@ -216,19 +216,19 @@ export function botHandlers(
           return configureTrigger(e, p);
         }),
       "workbench.submitForm": (p) =>
-        run((e) => {
+        run((e,signal) => {
           requireDesktop();
-          return submitForm(e, p);
+          return submitLive(e, p,signal);
         }),
       "workbench.resolveForm": (p) =>
-        run((e) => {
+        run((e,signal) => {
           requireDesktop();
-          return resolveForm(e, p);
+          return resolveLive(e, p,signal);
         }),
       "workbench.retryForm": (p) =>
-        run((e) => {
+        run((e,signal) => {
           requireDesktop();
-          return retryForm(e, p);
+          return resolveLive(e, p,signal);
         }),
       "workbench.listRounds": (p) =>
         read((e) => {

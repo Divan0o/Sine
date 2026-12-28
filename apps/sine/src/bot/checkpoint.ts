@@ -53,7 +53,7 @@ function checkpoint(s: BotStore, j: Job) {
 }
 // A retired probe no longer has a directory, but its immutable receipt
 // sequence must still match the last checkpoint before it can be reused.
-function actionDigests(actions: Action[]) {
+export function actionDigests(actions: Action[]) {
   return actions.map((a) => [
     a.action_id,
     a.bot_id,

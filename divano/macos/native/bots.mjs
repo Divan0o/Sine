@@ -532,7 +532,7 @@ class Inbox {
         : ["jobs.cancel", "jobs.verifyUnknownAction"].includes(a.method)
           ? a.jobId
           : undefined;
-    const target = job ? "job:" + job : a.method === "workbench.send" ? "turn:" + a.key : null;
+    const target = job ? "job:" + job : ["workbench.send","workbench.submitForm","workbench.proposePatch","workbench.startProject","workbench.confirmPlan","workbench.resolveProject","workbench.setProjectState"].includes(a.method) ? a.method + ":" + a.key : null;
     if (!target) return this.queue(() => this.act(a), false);
     need(!this.pending.has(target), messages[0]);
     this.pending.add(target);

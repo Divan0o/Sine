@@ -33,10 +33,13 @@ function receiptData(receipt: Receipt | undefined, effort?: string) {
   )
     return;
   let reply: string | undefined;
+  let artifact = "missing";
   if (receipt.reply) {
     try {
       reply = text(receipt.reply, 32768, true);
+      artifact = "valid";
     } catch {
+      artifact = typeof receipt.reply === "string" && receipt.reply.length > 32768 ? "oversized" : "filtered";
       reply = "回复包含敏感内容或无效字符，未保存正文。";
     }
   }
@@ -44,6 +47,7 @@ function receiptData(receipt: Receipt | undefined, effort?: string) {
     id: receipt.id,
     outcome: receipt.outcome,
     reply,
+    artifact,
     thinking_level: effort,
   });
 }

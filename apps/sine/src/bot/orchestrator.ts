@@ -578,9 +578,10 @@ export class BotEngine extends Executions {
     need(receipt?.id, invalid);
     const b = botFor(s, j.bot_id);
     const reply = receipt.reply ? text(receipt.reply, 32768, true) : null;
+    const omitted = receipt.artifact === "filtered" || receipt.artifact === "oversized";
     const artifacts = [];
     if (!failed && effectiveTier(s, j) !== "L0_READONLY") {
-      if (reply) {
+      if (reply && !omitted) {
         const digest = writeIsolated(j.workspace_path, "result.md", reply);
         need(hash(readIsolated(j.workspace_path, "result.md")) === digest, invalid);
         artifacts.push({ name: "result.md", digest });
@@ -591,7 +592,7 @@ export class BotEngine extends Executions {
           " " +
           j.trigger_source +
           " " +
-          (reply
+          (reply && !omitted
             ? "result.md"
             : actions.at(-1)?.action_kind === "memory.append"
               ? "MEMORY.md"

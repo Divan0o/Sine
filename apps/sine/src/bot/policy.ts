@@ -1,3 +1,4 @@
+import type { BotStore } from "./store.ts";
 export type Level = "L0_READONLY" | "L1A_FILE_IO" | "L1B_SANDBOX_EXEC";
 
 const DEFAULT_LIMIT = 4;
@@ -17,6 +18,19 @@ function getRank(value: unknown): number | null {
     return null;
   }
   return LEVEL_RANK.get(value) ?? null;
+}
+
+export function usedBudget(s: BotStore, root: string) {
+  return s.get<{ n: number }>(
+    "SELECT count(*) n FROM job_runs WHERE root_job_id=? AND parent_job_id IS NOT NULL",
+    root,
+  )!.n;
+}
+
+export function intersectTier(a: Level, b: Level): Level {
+  const x = getRank(a),
+    y = getRank(b);
+  return x === null || y === null ? "L0_READONLY" : x <= y ? a : b;
 }
 
 function isValidId(value: unknown): value is string {

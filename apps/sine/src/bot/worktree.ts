@@ -1,6 +1,6 @@
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
-import { regularChanges } from "./gitModes.ts";
+import { BAD_CFG, regularChanges } from "./gitModes.ts";
 import { managedDocuments } from "./protected.ts";
 import { privateDirectoryId } from "./files.ts";
 import { digestLabel, hash, invalid, localError, need, recordId, stale, text } from "./guards.ts";
@@ -104,9 +104,7 @@ export class Worktree {
       "--list",
     );
     need(
-      !/^(?:include|hook\.|core\.(?:fsmonitor|worktree|attributesfile|hookspath|alternaterefscommand)|filter\.|diff\.external|diff\..*\.(?:command|textconv)|branch\..*\.mergeoptions|merge\..*\.driver|extensions\.worktreeconfig)/imu.test(
-        config,
-      ),
+      !BAD_CFG.test(config),
       invalid,
     );
     need((await this.git(repo, "rev-parse", "--show-toplevel")).trim() === repo, invalid);

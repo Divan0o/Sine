@@ -8,6 +8,8 @@ function safePath(path: string) {
   return path.split("/").every((part) => part && part !== "." && part !== "..");
 }
 
+export const BAD_CFG =
+  /^(?:include|hook\.|core\.(?:fsmonitor|worktree|attributesfile|hookspath|alternaterefscommand|pager|sshcommand)|filter\.|diff\.external|diff\..*\.(?:command|textconv)|branch\..*\.mergeoptions|merge\..*\.driver|extensions\.worktreeconfig|apply\.)/imu;
 export function regularChanges(raw: string): readonly string[] | null {
   const fields = raw.split("\0");
   if (fields.pop() !== "" || fields.length % 2 !== 0) return null;

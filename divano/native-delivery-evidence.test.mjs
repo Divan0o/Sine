@@ -143,6 +143,8 @@ test("desktop freezes allowed source and test Worker reproduces the proved tree 
   await approveLive(e, q);
   assert.equal(f.job(q).status, "completed");
   assert.equal(rounds(qa)[0].canProposePatch, false);
+  assert.equal(rounds(card)[0].proofJobId, p);
+  assert.equal(rounds(card)[0].canProposePatch, false);
   assert.equal(ticket(q), undefined);
   assert.equal(ticket(p), "worktree.merge");
   const receipt = (id) =>

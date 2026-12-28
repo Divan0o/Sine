@@ -18,6 +18,10 @@ export class BotStore {
   onEnd?: (id: string, status: string, now: number) => void;
   private rollbacks: Array<() => void> = [];
   private committed: Array<() => void> = [];
+  onRollback(callback: () => void) {
+    need(this.db.isTransaction, invalid);
+    this.rollbacks.push(callback);
+  }
   afterCommit(callback: () => void) {
     need(this.db.isTransaction, invalid);
     this.committed.push(callback);

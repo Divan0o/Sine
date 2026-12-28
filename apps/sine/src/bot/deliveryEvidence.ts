@@ -5,7 +5,7 @@ import { authorized, botFor, jobFor, tier, type Job } from "./domain.ts";
 import { digestLabel, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import type { CodeScope } from "./codeJob.ts";
 import { validateTarget } from "./worktree.ts";
-import { sourceMaterial } from "./patchPreview.ts";
+import { sourceMaterial, sourceMaterialAsync } from "./patchPreview.ts";
 
 export type SourceSelection = { repo: string; base: string; allowed: readonly string[] };
 export type DeliveryEvidence = {
@@ -37,6 +37,12 @@ export function formBody(fields: string[], reply: string, material: string) {
     ? ""
     : reply.slice(0, 3499 - header.length).replace(/[\uD800-\uDBFF]$/u, "") + "…";
   return text(header + excerpt, 3500, true);
+}
+
+export async function prepareBinding(p: SourceSelection, signal: AbortSignal) {
+  validateTarget(p.repo);
+  const material = await sourceMaterialAsync(signal, p.repo, p.base, p.allowed);
+  return { material, binding: { selection: p, digest: hash(material) } };
 }
 
 export function sourceBinding(p: SourceSelection) {
