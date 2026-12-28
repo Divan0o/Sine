@@ -154,7 +154,8 @@ export function requireIdle(data, target) {
     join(data, "sine-daemon/sine-daemon.sqlite"),
     "SELECT (SELECT COUNT(*) FROM job_runs WHERE status NOT IN ('completed','failed','cancelled','expired')) + " +
       "(SELECT COUNT(*) FROM action_executions WHERE status IN ('pending_exec','executing','outcome_unknown')) + " +
-      "(SELECT COUNT(*) FROM approval_tickets WHERE status='pending');",
+      "(SELECT COUNT(*) FROM approval_tickets WHERE status='pending')",
+    true,
   );
   idleStore(
     join(data, "userdata/statev2.sqlite"),
@@ -163,7 +164,7 @@ export function requireIdle(data, target) {
       "(SELECT COUNT(*) FROM workflow_runs WHERE status IN ('running','waiting','paused'));",
   );
 }
-function idleStore(db, sql) {
+function idleStore(db, sql, daemon = false) {
   if (!exists(db)) return;
   real(db);
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -186,6 +187,21 @@ function idleStore(db, sql) {
   const before = standalone() ? fingerprint() : null;
   const source = before === null ? db : NodeURL.pathToFileURL(db).href + "?mode=ro&immutable=1";
   // Aggregate flags only. Never access message bodies, account data or keys.
+  if (daemon) {
+    const version = Number(run("/usr/bin/sqlite3", ["-readonly", source, "PRAGMA user_version"]));
+    need(
+      Number.isInteger(version) && version >= 1 && version <= 7,
+      "任务库版本不兼容，已停止切换。",
+    );
+    if (version >= 2)
+      sql += " + (SELECT COUNT(*) FROM harness_trials WHERE status IN ('queued','running'))";
+    if (version >= 6)
+      sql +=
+        " + (SELECT COUNT(*) FROM form_deliveries WHERE state='pending') + (SELECT COUNT(*) FROM form_outbox WHERE state='ready')";
+    if (version >= 7)
+      sql +=
+        " + (SELECT COUNT(*) FROM project_runs WHERE state NOT IN ('completed','failed','cancelled'))";
+  }
   const count = run("/usr/bin/sqlite3", ["-readonly", source, sql]);
   need(
     before === null || (standalone() && fingerprint() === before),

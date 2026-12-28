@@ -198,7 +198,7 @@ for (const [version, provider] of [
         try {
           e.recover();
           await Promise.all(e.active.values());
-          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 6);
+          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 7);
           NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
           NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
           NodeAssert.equal(s.get("PRAGMA synchronous").synchronous, 2);
@@ -361,7 +361,7 @@ NodeTest.test(
     }
     const reopened = new BotEngine(old.home, f.provider, () => f.now);
     try {
-      NodeAssert.equal(reopened.s.get("PRAGMA user_version").user_version, 6);
+      NodeAssert.equal(reopened.s.get("PRAGMA user_version").user_version, 7);
       NodeAssert.equal(jobFor(reopened.s, old.pending.id).status, "blocked");
       NodeAssert.equal(f.sent.length, 0);
     } finally {
@@ -510,7 +510,7 @@ for (const upgraded of [false, true])
         const e = new BotEngine(old.home, f.provider, () => f.now);
         const { s } = e;
         try {
-          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 6);
+          NodeAssert.equal(s.get("PRAGMA user_version").user_version, 7);
           NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
           const trial = s.get(
             "SELECT status,updated_at FROM harness_trials WHERE trial_id=?",
@@ -589,7 +589,7 @@ for (const upgraded of [false, true])
   );
 
 NodeTest.test(
-  "v5 to v6 preserves existing IDs, references and consent history with zero auto triggers",
+  "v5 to v7 preserves existing IDs, references and consent history with zero auto triggers",
   (t) => {
     const f = fixture(t),
       old = oldLibrary(f, 4, "codex");
@@ -614,7 +614,7 @@ NodeTest.test(
     for (let i = 0; i < 2; i++) {
       const e = new BotEngine(old.home, f.provider, () => f.now);
       try {
-        NodeAssert.equal(e.s.get("PRAGMA user_version").user_version, 6);
+        NodeAssert.equal(e.s.get("PRAGMA user_version").user_version, 7);
         NodeAssert.equal(e.s.get("PRAGMA foreign_keys").foreign_keys, 1);
         NodeAssert.equal(e.s.get("PRAGMA foreign_key_check"), undefined);
         NodeAssert.deepEqual(e.s.all("SELECT * FROM approval_tickets ORDER BY rowid"), history);

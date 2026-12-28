@@ -48,7 +48,7 @@ NodeTest.test(
     await approveLive(e, s.get("SELECT root_job_id FROM harness_trials").root_job_id);
     // Recreate the exact v2 table in a disposable database with real v2-shaped receipts.
     s.db.exec(
-      "DROP INDEX trial_status; DROP INDEX trial_bot_recent; ALTER TABLE harness_trials RENAME TO source_trials",
+      "DROP INDEX project_jobs; DROP TABLE project_inputs; DROP TABLE project_steps; DROP TABLE project_findings; DROP TABLE project_decisions; DROP TABLE project_plans; DROP TABLE project_runs; DROP INDEX trial_status; DROP INDEX trial_bot_recent; ALTER TABLE harness_trials RENAME TO source_trials",
     );
     s.db.exec(migrationV2.slice(migrationV2.indexOf("CREATE TABLE harness_trials")));
     const columns = s
@@ -67,7 +67,7 @@ NodeTest.test(
     for (let i = 0; i < 2; i++) {
       await f.restart();
       const store = f.engine().s;
-      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 6);
+      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 7);
       NodeAssert.equal(store.get("PRAGMA foreign_keys").foreign_keys, 1);
       NodeAssert.deepEqual(store.all("PRAGMA foreign_key_check"), []);
       NodeAssert.deepEqual(

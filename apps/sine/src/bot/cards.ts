@@ -120,8 +120,6 @@ export function migrateCards(s: BotStore): void {
         WHERE EXISTS (SELECT 1 FROM task_cards c WHERE c.card_id = NEW.job_id)
           AND NOT EXISTS (SELECT 1 FROM card_attempts a WHERE a.job_id = NEW.job_id);
       END;
-
-      PRAGMA user_version=6;
     `);
   });
 }

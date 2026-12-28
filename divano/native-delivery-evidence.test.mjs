@@ -160,9 +160,13 @@ test("opening an earlier v6 store preserves pending approvals and creates the ev
     id = f.run(),
     before = f.ticket(),
     db = f.engine().s.db;
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 6);
-  db.exec("DROP TABLE form_evidence");
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 7);
+  db.exec(`DROP TABLE form_evidence;
+    DROP INDEX project_jobs; DROP TABLE project_inputs; DROP TABLE project_steps; DROP TABLE project_findings;
+    DROP TABLE project_decisions; DROP TABLE project_plans; DROP TABLE project_runs;
+    PRAGMA user_version=6;`);
   await f.restart();
+  assert.equal(f.engine().s.get("PRAGMA user_version").user_version, 7);
   assert.equal(f.ticket().id, before.id);
   assert.equal(f.job(id).status, "needs_approval");
   assert.equal(f.engine().s.get("SELECT COUNT(*) AS n FROM form_evidence").n, 0);
