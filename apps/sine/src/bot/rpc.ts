@@ -24,6 +24,7 @@ import { initialize } from "./initialize.ts";
 import { projectLayers } from "./projectLayers.ts";
 import { dispatchCode } from "./codeJob.ts";
 import { proposeWorkerPatch } from "./workerPatch.ts";
+import { projectDetail } from "./coordinator.ts";
 import { configureTrigger, submitLive, resolveLive, listRounds } from "./forms.ts";
 import { delegate } from "./handoff.ts";
 import { BotEngine } from "./orchestrator.ts";
@@ -185,6 +186,31 @@ export function botHandlers(
       "remote.createPairSession": manage("createPairSession"),
       "remote.listDevices": manage("listDevices"),
       "remote.revokeDevice": manage("revokeDevice"),
+      "workbench.startProject": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.start(p, signal);
+        }),
+      "workbench.getProject": (p) =>
+        read((e) => {
+          requireDesktop();
+          return projectDetail(e, p.root);
+        }),
+      "workbench.confirmPlan": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.decide("plan", p, signal);
+        }),
+      "workbench.resolveProject": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.decide("resolve", p, signal);
+        }),
+      "workbench.setProjectState": (p) =>
+        run((e, signal) => {
+          requireDesktop();
+          return e.coordinator.decide("state", p, signal);
+        }, false),
       "workbench.previewImage": (p) =>
         read((e) => {
           requireDesktop();
@@ -216,19 +242,19 @@ export function botHandlers(
           return configureTrigger(e, p);
         }),
       "workbench.submitForm": (p) =>
-        run((e,signal) => {
+        run((e, signal) => {
           requireDesktop();
-          return submitLive(e, p,signal);
+          return submitLive(e, p, signal);
         }),
       "workbench.resolveForm": (p) =>
-        run((e,signal) => {
+        run((e, signal) => {
           requireDesktop();
-          return resolveLive(e, p,signal);
+          return resolveLive(e, p, signal);
         }),
       "workbench.retryForm": (p) =>
-        run((e,signal) => {
+        run((e, signal) => {
           requireDesktop();
-          return resolveLive(e, p,signal);
+          return resolveLive(e, p, signal);
         }),
       "workbench.listRounds": (p) =>
         read((e) => {

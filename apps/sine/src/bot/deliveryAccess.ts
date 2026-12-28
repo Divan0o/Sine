@@ -37,6 +37,15 @@ function checkLiveDelivery(s: BotStore, j: Job, seen: Set<string>): boolean {
       )
     )
       return false;
+  } else if (scope.workerPatch && scope.project === "I") {
+    return (
+      !!j.parent_job_id &&
+      !!s.get(
+        "SELECT 1 FROM project_steps WHERE job=? AND root=? AND role='I'",
+        j.job_id,
+        j.parent_job_id,
+      )
+    );
   } else if (scope.workerPatch) {
     if (
       !j.parent_job_id ||

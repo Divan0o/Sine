@@ -12,7 +12,7 @@ export { harnessText };
 // Shared by the cursor projection and by admission inside the dispatch
 // transaction. Only the verdict leaves the daemon, never the binding stamps.
 export const sourceStatusSql = `CASE
-  WHEN j.status!='completed' OR json_type(j.scope_json,'$.harness') IS NOT NULL OR j.summary_md IS NULL THEN NULL
+  WHEN json_type(j.scope_json,'$.project') IS NOT NULL OR j.status!='completed' OR json_type(j.scope_json,'$.harness') IS NOT NULL OR j.summary_md IS NULL THEN NULL
   WHEN NOT EXISTS(SELECT 1 FROM bots b WHERE b.bot_id=j.bot_id AND b.auth_generation=j.auth_generation
     AND b.provider_id=j.provider_id AND b.model_id=j.model_id AND b.connection_stamp=j.connection_stamp
     AND b.account_stamp=j.account_stamp AND j.account_stamp!='' AND j.connection_stamp!='') THEN 'stale'

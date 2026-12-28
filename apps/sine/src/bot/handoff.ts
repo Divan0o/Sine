@@ -35,6 +35,7 @@ export function delegate(e: BotEngine, input: Delegation, via: "cli" | "handoff"
     need(
       protocolUUID(key) &&
         !isTrialJob(parent) &&
+        !JSON.parse(parent.scope_json).project &&
         botFor(s, parent.bot_id).role !== "worker" &&
         ["running", "needs_approval"].includes(parent.status) &&
         botFor(s, parent.bot_id).status === "active" &&

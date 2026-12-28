@@ -1,3 +1,4 @@
+import { projectAction } from "./projectReview.ts";
 import { liveDelivery } from "./forms.ts";
 import { partialContext, sameExperience, withExperience } from "./experience.ts";
 import { attachmentDigestList, scopeAttachments, verifyAttachments } from "./attachments.ts";
@@ -53,6 +54,7 @@ export function requestApproval(
 ) {
   const id = NodeCrypto.randomUUID();
   const parsedScope = JSON.parse(j.scope_json);
+  projectAction(s, j, op?.kind ?? (change ? "memory.append" : "provider.send"));
   need(!parsedScope.verificationOf || op?.kind !== "worktree.merge", stale);
   if (parsedScope.workerPatch) {
     need(
@@ -76,7 +78,7 @@ export function requestApproval(
       ? partialContext
       : "";
   const payload = JSON.stringify({
-    ...(send !== j || attachments.length
+    ...(send !== j || attachments.length || (parsedScope.project && !op)
       ? { scope: hash(j.scope_json), preview: send.objective_digest }
       : {}),
     ...(attachments.length ? { attachments: attachmentDigestList(attachments) } : {}),
@@ -211,9 +213,20 @@ export function decide(
     const j = jobFor(s, t.job_id);
     const parsedScope = JSON.parse(j.scope_json);
     need(!parsedScope.verificationOf || t.action_kind !== "worktree.merge", stale);
+    if (parsedScope.project) {
+      need(typeof request !== "function", stale);
+      if (approved) projectAction(s, j, t.action_kind, provider);
+    }
     if (approved && j.parent_job_id) {
-      need(!s.get(`SELECT 1 FROM job_runs p JOIN bots b USING(bot_id)
-        WHERE (p.job_id=? OR p.job_id=?) AND b.status='paused'`, j.parent_job_id, j.root_job_id), stale);
+      need(
+        !s.get(
+          `SELECT 1 FROM job_runs p JOIN bots b USING(bot_id)
+        WHERE (p.job_id=? OR p.job_id=?) AND b.status='paused'`,
+          j.parent_job_id,
+          j.root_job_id,
+        ),
+        stale,
+      );
     }
     const { experience, modelPlan, conversation } = parsedScope;
     const attachments = t.action_kind === "provider.send" ? scopeAttachments(j) : [];
@@ -321,7 +334,7 @@ export function decide(
         t.payload_sha256 === hash(t.payload_json) &&
         t.payload_json ===
           JSON.stringify({
-            ...(enriched || hasAtt
+            ...(enriched || hasAtt || (parsedScope.project && !local)
               ? { scope: hash(j.scope_json), preview: send.objective_digest }
               : {}),
             ...(hasAtt ? { attachments: attachmentDigestList(attachments) } : {}),

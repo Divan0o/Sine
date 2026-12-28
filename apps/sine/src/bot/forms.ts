@@ -1,3 +1,4 @@
+import { project, projectReady, type Run, type Step } from "./projectReview.ts";
 import { isTrialRef, liveDelivery } from "./deliveryAccess.ts";
 export { liveDelivery } from "./deliveryAccess.ts";
 import {
@@ -116,6 +117,11 @@ export type Setup = {
 };
 function revoke(e: BotEngine, r: Edge) {
   const { s } = e;
+  const owner = s.get<{ root: string }>(
+    "SELECT root FROM project_steps WHERE edge=? LIMIT 1",
+    r.edge_id,
+  );
+  if (owner) e.coordinator.stop(owner.root, "failed");
   s.run(
     "UPDATE form_deliveries SET state='revoked' WHERE edge_id=? AND state='pending'",
     r.edge_id,
@@ -164,6 +170,20 @@ export function configureTrigger(e: BotEngine, p: Setup) {
       );
     const dst = card(s, id),
       to = botFor(s, dst.bot_id);
+    // Only offerStep can create project routes. Empty receiver cards have
+    // no job attempt yet, so also check their reserved destination.
+    for (const cardId of [src.card_id, dst.card_id])
+      need(
+        !s.get(
+          `SELECT 1 FROM project_steps WHERE job=?
+        UNION ALL SELECT 1 FROM card_attempts a JOIN project_steps p ON p.job=a.job_id WHERE a.card_id=?
+        UNION ALL SELECT 1 FROM card_edges c JOIN project_steps p ON p.edge=c.edge_id WHERE c.target_id=? LIMIT 1`,
+          cardId,
+          cardId,
+          cardId,
+        ),
+        stale,
+      );
     need(!isTrialRef(s, src.card_id) && !isTrialRef(s, dst.card_id), invalid);
     need(from.bot_id !== to.bot_id && from.status === "active" && to.status === "active", stale);
     if (p.upgradeReference && !old) {
@@ -274,9 +294,27 @@ function accept(
     parent = jobFor(s, d.parent_id),
     root = jobFor(s, parent.root_job_id);
   const to = botFor(s, dst.bot_id);
+  const step = s.get<Step>("SELECT * FROM project_steps WHERE delivery=?", d.id);
+  if (JSON.parse(parent.scope_json).project || step) {
+    need(
+      step &&
+        step.root === parent.job_id &&
+        !step.job &&
+        !retry &&
+        step.edge === r.edge_id &&
+        step.bot === to.bot_id,
+      stale,
+    );
+    const run = project(s, step.root);
+    need(
+      run.round === step.round && run.state === (step.role === "V" ? "reviewing" : "working"),
+      stale,
+    );
+    projectReady(s, run, e.provider);
+  }
   need(retry ? d.state === "accepted" : d.state === "pending", stale);
   function refuse(reason: string) {
-    need(!retry, stale);
+    need(!retry && !step, stale);
     s.run(
       "UPDATE form_deliveries SET state='blocked',reason=? WHERE id=? AND state='pending'",
       reason,
@@ -342,9 +380,10 @@ function accept(
     "handoff",
   );
   const scope = {
+    ...(step ? { project: step.role } : {}),
     ...(binding?.selection ? { selection: binding.selection } : {}),
     ...(reproduction ? { ...reproduction.code, verificationOf: binding!.verificationOf } : {}),
-    effective: plan.effective,
+    effective: step?.role === "V" ? "L0_READONLY" : plan.effective,
     delivery: d.id,
     card: dst.card_id,
     roundNo: round,
@@ -372,7 +411,7 @@ function accept(
     parent.bot_id,
     to.bot_id,
     JSON.stringify({
-      effective: plan.effective,
+      effective: scope.effective,
       delivery: d.id,
       card: dst.card_id,
       roundNo: round,
@@ -383,6 +422,17 @@ function accept(
     now,
   );
   bindAttempt(s, dst.card_id, id, round, attempt);
+  if (step) {
+    need(
+      s.run(
+        "UPDATE project_steps SET job=?,state='active' WHERE delivery=? AND job IS NULL",
+        id,
+        d.id,
+      ) === 1,
+      stale,
+    );
+    s.run("UPDATE project_runs SET revision=revision+1,updated=? WHERE root=?", now, step.root);
+  }
   if (retry) s.run("INSERT INTO form_retries VALUES(?,?,?)", retry.key, retry.previous, id);
   s.event("handoff", id, "dispatched", now);
   s.afterCommit(() => e.begin(id));
@@ -430,6 +480,7 @@ function commitForm(
     const src = jobFor(s, p.jobId),
       origin = sourceCard(s, p.jobId),
       bot = botFor(s, src.bot_id);
+    need(!JSON.parse(src.scope_json).project, stale);
     const requestKey = automatic ? "receipt:" + p.key : p.key;
     const targetList = p.targets.map((t) => [t.edgeId, t.revision]);
     const fingerprint = hash(
@@ -621,6 +672,8 @@ function commitResolution(
         ) === 1,
         stale,
       );
+    if (!p.accept && JSON.parse(jobFor(s, d.parent_id).scope_json).project)
+      s.afterCommit(() => e.coordinator.wake(d.parent_id));
     s.event("workbench", d.id, "resolved", e.clock());
     return d.id;
   });
@@ -756,6 +809,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       Math.max(0, limit - used) +
       (job.depth >= 2 ? " · 已达层级上限，不能再派单或生成补丁" : "");
     row.canProposePatch =
+      !JSON.parse(job.scope_json).project &&
       job.status === "completed" &&
       job.depth < 2 &&
       used < limit &&
@@ -763,6 +817,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       tier(s, job) !== "L0_READONLY" &&
       liveDelivery(s, job);
     row.retryable =
+      !JSON.parse(job.scope_json).project &&
       ["failed", "expired", "cancelled"].includes(job.status) &&
       !s.get("SELECT 1 FROM form_retries WHERE previous_id=?", job.job_id) &&
       !actionsFor(s, job.job_id).some((a) =>
@@ -822,6 +877,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
 export function recordOutput(e: BotEngine, id: string, status: string) {
   const { s } = e;
   if (
+    JSON.parse(jobFor(s, id).scope_json).project ||
     status !== "completed" ||
     s.get(
       "SELECT 1 FROM action_executions WHERE job_id=? AND json_extract(receipt_json,'$.artifact') IN ('filtered','oversized')",
@@ -938,4 +994,85 @@ export function releaseCard(e: BotEngine, id: string) {
     id,
   );
   if (next) e.schedule(next.job_id);
+}
+
+// Only called in the coordinator's confirmed, version-checked transaction.
+// The same delivery, revision, lease and attempt rules govern manual acceptance.
+export function offerStep(
+  e: BotEngine,
+  r: Run,
+  role: string,
+  bot: string,
+  body: string,
+  auto: boolean,
+  pick?: ReturnType<typeof sourceBinding>,
+) {
+  const { s } = e;
+  need(s.db.isTransaction, invalid);
+  const parent = jobFor(s, r.root),
+    target = botFor(s, bot);
+  const prior = s.get<Step>(
+    "SELECT * FROM project_steps WHERE root=? AND role=? ORDER BY round DESC,attempt DESC LIMIT 1",
+    r.root,
+    role,
+  );
+  const route = prior?.edge ?? uuid();
+  if (!prior) {
+    const dst = createReceiver(s, bot, role === "V" ? "独立评审" : "项目 · " + role, "");
+    need(canTrigger(s, r.root, dst), invalid);
+    s.run(
+      "INSERT INTO card_edges VALUES(?,?,?,?,1,1,0,?,?)",
+      route,
+      r.root,
+      dst,
+      auto ? "auto" : "manual",
+      parent.auth_generation,
+      target.auth_generation,
+    );
+  }
+  const edgeRow = edge(s, route);
+  need(allowed(e, parent, edgeRow) && edgeRow.revision === 1, stale);
+  const dst = card(s, edgeRow.target_id);
+  const submission = uuid(),
+    delivery = uuid();
+  const armed = auto && edgeRow.mode === "auto" && !!target.auto_trigger_enabled;
+  s.run(
+    "INSERT INTO form_submissions VALUES(?,?,?,?,?,?,?)",
+    submission,
+    r.root,
+    uuid(),
+    hash(body),
+    r.root,
+    body,
+    e.clock(),
+  );
+  if (pick)
+    s.run(
+      "INSERT INTO form_evidence VALUES(?,?,?)",
+      submission,
+      JSON.stringify(pick.binding),
+      hash(body),
+    );
+  s.run(
+    "INSERT INTO form_deliveries(id,submission_id,edge_id,edge_rev,target_id,card_rev,state,automatic) VALUES(?,?,?,?,?,?,'pending',?)",
+    delivery,
+    submission,
+    route,
+    edgeRow.revision,
+    dst.card_id,
+    dst.revision,
+    +armed,
+  );
+  s.run(
+    "INSERT INTO project_steps(root,round,role,bot,delivery,edge,state,attempt) VALUES(?,?,?,?,?,?,'offered',?)",
+    r.root,
+    r.round,
+    role,
+    bot,
+    delivery,
+    route,
+    prior?.round === r.round ? prior.attempt + 1 : 1,
+  );
+  if (armed) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", delivery)!, pick);
+  s.event("workbench", submission, "submitted", e.clock());
 }

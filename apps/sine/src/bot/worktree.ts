@@ -45,7 +45,7 @@ export function validateTarget(repo: string) {
   );
   text(NodePath.basename(repo), 160);
 }
-function repositoryIdentity(repo: string) {
+export function repositoryIdentity(repo: string) {
   validateTarget(repo);
   const st = NodeFS.lstatSync(NodePath.join(repo, ".git"), { bigint: true });
   return st.dev + "-" + st.ino;
@@ -103,10 +103,7 @@ export class Worktree {
       "--name-only",
       "--list",
     );
-    need(
-      !BAD_CFG.test(config),
-      invalid,
-    );
+    need(!BAD_CFG.test(config), invalid);
     need((await this.git(repo, "rev-parse", "--show-toplevel")).trim() === repo, invalid);
   }
   private async head(repo: string, branch: string) {

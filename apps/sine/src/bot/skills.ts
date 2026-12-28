@@ -32,6 +32,7 @@ function source(s: BotStore, id: string) {
   const bot = botFor(s, job.bot_id);
   need(
     job.status === "completed" &&
+      !JSON.parse(job.scope_json).project &&
       bot.status === "active" &&
       bot.auth_generation === job.auth_generation &&
       s.get(

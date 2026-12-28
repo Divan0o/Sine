@@ -101,7 +101,7 @@ const options = { onExcessProperty: "error" } as const;
 
 // Send and validate the very same closed schema. JSON.parse alone silently
 // discards shadowed keys, including an earlier, forbidden target.
-function structured<T>(schema: Schema.ConstraintDecoder<T>, raw: string): T {
+export function structured<T>(schema: Schema.ConstraintDecoder<T>, raw: string): T {
   need(raw.length <= 32768 && raw.isWellFormed(), unsafe);
   const seen: Set<string>[] = [];
   visit(

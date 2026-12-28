@@ -1,3 +1,4 @@
+import { Coordinator, projectSummaries } from "./coordinator.ts";
 import {
   revokeBotDeliveries,
   routeViews,
@@ -85,9 +86,10 @@ export class BotEngine extends Executions {
   projects?: Projects;
   cli?: JobCli;
   grantCli(id: string) {
-    need(this.cli, invalid);
+    need(this.cli && !JSON.parse(jobFor(this.s, id).scope_json).project, invalid);
     return this.cli.grant(id);
   }
+  readonly coordinator = new Coordinator(this);
   readonly routines = new Routines(this);
   readonly liveText = new Map<string, { text: string; at: number }>();
   readonly previews = new Set<(jobId: string, value: string) => void>();
@@ -111,6 +113,19 @@ export class BotEngine extends Executions {
   constructor(home: string, provider: Provider, clock = Date.now, build = "") {
     super(new BotStore(home, clock, build), provider, clock);
     this.s.onEnd = (id, status, now) => {
+      const j = jobFor(this.s, id);
+      this.coordinator.mark(j);
+      if (
+        status === "blocked" &&
+        j.error_code === "project_wait" &&
+        JSON.parse(j.scope_json).project === "I"
+      ) {
+        this.s.afterCommit(() => {
+          this.release(id);
+          this.cli?.revoke(id);
+        });
+        return;
+      }
       recordOutput(this, id, status);
       if (status !== "completed") {
         const terminal = status === "cancelled" ? "cancelled" : "failed";
@@ -135,6 +150,7 @@ export class BotEngine extends Executions {
     return updateUiSynth(this.s, input, this.clock);
   }
   private stopBot(id: string, now: number) {
+    this.coordinator.revoke(id);
     revokeBotDeliveries(this, id);
     for (const { job_id } of this.s.all<Job>(
       "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
@@ -164,6 +180,13 @@ export class BotEngine extends Executions {
       this.s.event("bot", botId, status, now);
     });
     this.routines.sync();
+    if (status === "active") {
+      for (const { root } of this.s.all<{ root: string }>(
+        "SELECT root FROM project_runs WHERE paused=0 AND state NOT IN ('completed','failed','cancelled') AND EXISTS(SELECT 1 FROM json_each(config,'$.pins') WHERE key=?)",
+        botId,
+      ))
+        this.coordinator.resume(root);
+    }
     return botId;
   }
   reconnectBot(id: string, generation: number) {
@@ -355,7 +378,8 @@ export class BotEngine extends Executions {
     return s.tx(() => {
       const source = jobFor(s, jobId);
       need(
-        effectiveTier(s, source) !== "L0_READONLY" &&
+        !JSON.parse(source.scope_json).project &&
+          effectiveTier(s, source) !== "L0_READONLY" &&
           source.status === "completed" &&
           authorized(s, source, this.provider),
         invalid,
@@ -437,7 +461,7 @@ export class BotEngine extends Executions {
     const s = this.s;
     const staged = s.tx(() => {
       const j = jobFor(s, id);
-      if (j.status !== "queued" || isTrialJob(j)) return;
+      if (j.status !== "queued" || isTrialJob(j) || this.coordinator.paused(j)) return;
       const now = this.clock();
       if (!liveDelivery(s, j) || !authorized(s, j, this.provider)) {
         transition(s, j, "blocked", now, "binding");
@@ -446,12 +470,15 @@ export class BotEngine extends Executions {
       // A reproduction of an approved artefact has no provider step. It
       // gets its own checkout, lease and independent apply/check tickets.
       if (j.workspace_mode === "git_worktree" && JSON.parse(j.scope_json).verificationOf) {
-        transition(s,j,"running",now);
-        saveCheckpoint(s,jobFor(s,id));
+        transition(s, j, "running", now);
+        saveCheckpoint(s, jobFor(s, id));
         s.afterCommit(() => this.schedule(id));
         return;
       }
-      if (!s.get("SELECT 1 FROM task_numbers WHERE job_id=? AND body_only=1", id))
+      if (
+        !JSON.parse(j.scope_json).project &&
+        !s.get("SELECT 1 FROM task_numbers WHERE job_id=? AND body_only=1", id)
+      )
         attachExperience(s, j);
       transition(s, j, "running", now);
       const running = jobFor(s, id);
@@ -461,6 +488,7 @@ export class BotEngine extends Executions {
     if (
       staged &&
       !JSON.parse(staged.scope_json).experience &&
+      !JSON.parse(staged.scope_json).project &&
       !JSON.parse(staged.scope_json).delivery
     ) {
       try {
@@ -529,6 +557,10 @@ export class BotEngine extends Executions {
   cancel(id: string) {
     this.s.tx(() => {
       const job = jobFor(this.s, id);
+      if (JSON.parse(job.scope_json).project) {
+        this.coordinator.stop(job.root_job_id, "cancelled");
+        return;
+      }
       if (job.status === "completed" && !isTrialJob(job)) {
         need(
           this.s.get(
@@ -632,9 +664,18 @@ export class BotEngine extends Executions {
       a && a.action_id === action && a.attempt_count === attempt && a.status === "outcome_unknown",
       stale,
     );
+    if (JSON.parse(jobFor(this.s, id).scope_json).project)
+      need(
+        choice === "abort" ||
+          (choice === "completed" && ["worktree.apply", "worktree.merge"].includes(a.action_kind)),
+        stale,
+      );
     if (a.action_kind === "worktree.merge" && choice === "completed") {
       await verifyMerge(this, a, signal);
-    } else if (a.action_kind === "worktree.apply" && (choice === "completed" || choice === "resend")) {
+    } else if (
+      a.action_kind === "worktree.apply" &&
+      (choice === "completed" || choice === "resend")
+    ) {
       await verifyApply(this, a, signal, choice);
     } else this.verify(id, action, attempt, choice);
     this.schedule(id);
@@ -734,6 +775,7 @@ export class BotEngine extends Executions {
       .then(() => {
         if (this.closing) return;
         const job = jobFor(this.s, id);
+        if (!this.coordinator.acquire(job)) return;
         if (job.status === "running" && !takeCard(this, job)) return;
         return this.drive(id);
       })
@@ -752,6 +794,7 @@ export class BotEngine extends Executions {
       .finally(() => {
         this.active.delete(id);
         releaseCard(this, id);
+        this.coordinator.free(id);
       });
     this.active.set(id, task);
   }
@@ -782,7 +825,7 @@ export class BotEngine extends Executions {
             )
           )
             return false;
-          transition(s, j, "expired", now);
+          if (!this.coordinator.expire(j)) transition(s, j, "expired", now);
           return true;
         });
         if (!expired && now - j.updated_at > 60_000) this.suspend(j.job_id);
@@ -795,6 +838,7 @@ export class BotEngine extends Executions {
   recover() {
     this.s.run("DELETE FROM card_leases");
     recoverTrials(this);
+    this.coordinator.recover();
     this.tick();
     for (const j of this.s.all<Job>(
       "SELECT * FROM job_runs WHERE status IN ('queued','running','needs_approval','needs_verification')",
@@ -820,6 +864,7 @@ export class BotEngine extends Executions {
   snapshot(): typeof BotSnapshot.Type {
     const s = this.s;
     return {
+      projects: projectSummaries(this),
       routes: [...routeViews(s), ...referenceViews(s)],
       routines: this.routines.list(),
       skills: skills(s).map(({ id, botId, title }) => ({ id, botId, title })),
@@ -882,6 +927,7 @@ export class BotEngine extends Executions {
     for (const id of this.workers.keys()) this.release(id);
     this.routines.close();
     for (const controller of this.gitTasks.values()) controller.abort();
+    this.coordinator.close();
     this.cleanup.close();
     this.sandbox.close();
     this.cli?.close();

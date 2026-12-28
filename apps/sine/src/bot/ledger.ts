@@ -1,3 +1,4 @@
+import { projectAction } from "./projectReview.ts";
 import { liveDelivery } from "./forms.ts";
 import { modelState, validAuthorization, type ModelTurn } from "./modelProof.ts";
 import { validTrialProof } from "./trialProof.ts";
@@ -224,6 +225,9 @@ export function claimAction(
   kind: Kind,
   now: number,
 ) {
+  projectAction(s, j, kind, provider);
+  if (JSON.parse(j.scope_json).project)
+    need(a.ticket_id && JSON.parse(a.payload_json).scope === hash(j.scope_json), stale);
   assertAction(s, j, provider, a, kind);
   need(
     a.status === "pending_exec" &&

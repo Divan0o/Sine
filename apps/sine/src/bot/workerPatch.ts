@@ -113,6 +113,7 @@ function verifiedSource(e: BotEngine, jobId: string): Job {
   const { s, provider } = e;
   need(protocolUUID(jobId), invalid);
   const src = jobFor(s, jobId);
+  need(!JSON.parse(src.scope_json).project, stale);
   const worker = botFor(s, src.bot_id);
   need(
     worker.role === "worker" &&
@@ -449,6 +450,7 @@ export async function proposeWorkerPatch(
   const existingId = s.tx(() => {
     const previous = s.get<Job>("SELECT * FROM job_runs WHERE idempotency_key=?", p.key);
     if (!previous) return null;
+    need(!JSON.parse(previous.scope_json).project, stale);
     assertSameRequest(previous, p, allowed);
     return previous.job_id;
   });
@@ -584,6 +586,8 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
     if (mergeAction.status !== "confirmed_success") {
       need(scope.change.head === wp.baseHead, stale);
       need((await workspace.treeOf(scope.change, scope.change.commit)) === wp.tree, stale);
+      if (JSON.parse(j.scope_json).project)
+        need((await workspace.inspect(scope.change)) === "base", stale);
       const key = claim(e, id, "worktree.merge", mergeAction);
       await workspace.merge(scope.change);
       s.tx(() => localReceipt(s, currentCodeJob(e, id), key, clock()));
@@ -713,6 +717,12 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
       JSON.stringify({ ...scope, change: result.change }),
       id,
     );
+    if (JSON.parse(j.scope_json).project === "I") {
+      const current = jobFor(s, id);
+      saveCheckpoint(s, current);
+      e.coordinator.park(jobFor(s, id), text(result.preview, 65536, true), wp.tree);
+      return;
+    }
     requestApproval(s, jobFor(s, id), clock(), undefined, {
       kind: "worktree.merge",
       preview: result.preview,
