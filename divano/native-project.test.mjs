@@ -763,44 +763,82 @@ test("no-op revision with new narrative", async (t) => {
   assert.equal(h.run().state, "attention");
   assert.equal(h.id("I"), undefined);
 });
-test("pause in-flight apply", async (t) => {
-  const h = await codecase(t),
-    e = h.e,
-    s = e.s;
-  const id = h.id("I"),
-    path = h.f.job(id).workspace_path;
-  const orig = s.tx.bind(s);
-  let hit = false;
-  let p;
-  s.tx = (fn) => {
-    if (
-      !hit &&
-      readFileSync(path + "/answer.txt", "utf8") === "结果A\n" &&
-      actionsFor(s, id).at(-1)?.status === "executing"
-    ) {
-      hit = true;
-      p = e.coordinator.decide(
-        "state",
-        { root: h.root, key: uuid(), revision: h.run().revision, choice: "pause" },
-        signal,
-      );
-    }
-    return orig(fn);
-  };
-  try {
-    await approveLive(e, id);
-    await p;
-  } finally {
-    s.tx = orig;
-  }
-  await h.drain();
-  assert.ok(hit && h.run().paused);
-  assert.equal(actionsFor(s, id).at(-1).status, "confirmed_success");
-  assert.equal(e.snapshot().tickets.length, 0);
-  await h.decide("resume");
-  assert.equal(h.f.ticket().kind, "sandbox.run");
-  assert.equal(actionsFor(s, id).length, 1);
-});
+
+for (const [stage, owner, restart] of [
+  ["worktree.apply", "project", false],
+  ...["worktree.apply", "sandbox.run"].flatMap((stage) =>
+    ["project", "member"].map((owner) => [stage, owner, true]),
+  ),
+])
+  test(
+    (restart ? "restart after " : "resume after ") +
+      owner +
+      " pause immediately before recording " +
+      stage,
+    async (t) => {
+      const h = await codecase(t);
+      if (stage === "sandbox.run") await h.approve("I");
+      const id = h.id("I"),
+        path = h.f.job(id).workspace_path,
+        e = h.f.engine(),
+        s = e.s,
+        peer = h.input.workers[0].botId;
+      const status = (value) =>
+        h.f
+          .engine()
+          .setStatus({
+            botId: peer,
+            generation: botFor(h.f.engine().s, peer).auth_generation,
+            status: value,
+          });
+      const tx = s.tx.bind(s);
+      let hit = false;
+      let pending;
+      s.tx = (fn) => {
+        // Inject the pause between the real effect and its receipt transaction.
+        const a = actionsFor(s, id).at(-1);
+        if (
+          !hit &&
+          a?.action_kind === stage &&
+          a.status === "executing" &&
+          readFileSync(path + "/answer.txt", "utf8") === "结果A\n"
+        ) {
+          hit = true;
+          pending =
+            owner === "project"
+              ? e.coordinator.decide(
+                  "state",
+                  { root: h.root, key: uuid(), revision: h.run().revision, choice: "pause" },
+                  signal,
+                )
+              : status("paused");
+        }
+        return tx(fn);
+      };
+      try {
+        await approveLive(e, id);
+        await pending;
+      } finally {
+        s.tx = tx;
+      }
+      await h.drain();
+      assert.ok(hit);
+      assert.equal(actionsFor(s, id).at(-1).status, "confirmed_success");
+      assert.equal(e.snapshot().tickets.length, 0);
+      if (restart) {
+        await h.f.restart();
+        await h.drain();
+      }
+      assert.equal(h.f.engine().snapshot().tickets.length, 0);
+      if (owner === "member") status("active");
+      else await h.decide("resume");
+      await h.drain();
+      assert.equal(h.f.engine().snapshot().tickets.length, 1);
+      assert.equal(h.f.ticket().kind, stage === "worktree.apply" ? "sandbox.run" : "provider.send");
+      assert.equal(actionsFor(h.f.engine().s, id).filter((a) => a.action_kind === stage).length, 1);
+      assert.equal(h.f.sent.length, 3);
+    },
+  );
 test("a reviewed export declaration is cited by scoped id without copying unsafe text", async (t) => {
   const h = await setup(t, { code: true });
   await h.confirm();
