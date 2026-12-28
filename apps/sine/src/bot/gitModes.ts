@@ -10,7 +10,7 @@ function safePath(path: string) {
 
 export const BAD_CFG =
   /^(?:include|hook\.|core\.(?:fsmonitor|worktree|attributesfile|hookspath|alternaterefscommand|pager|sshcommand)|filter\.|diff\.external|diff\..*\.(?:command|textconv)|branch\..*\.mergeoptions|merge\..*\.driver|extensions\.worktreeconfig|apply\.)/imu;
-export function regularChanges(raw: string): readonly string[] | null {
+export function regularChanges(raw: string, existingOnly = false): readonly string[] | null {
   const fields = raw.split("\0");
   if (fields.pop() !== "" || fields.length % 2 !== 0) return null;
   const seen = new Set<string>();
@@ -21,6 +21,8 @@ export function regularChanges(raw: string): readonly string[] | null {
     const match = header && headerPattern.exec(header);
     if (!match || !name || !safePath(name) || seen.has(name)) return null;
     const [, oldMode, newMode, srcOid, dstOid, status] = match;
+    if (existingOnly && (status !== "M" || oldMode !== "100644" || newMode !== oldMode))
+      return null;
     if (!srcOid || !dstOid) return null;
     oidLength ??= srcOid.length;
     if (srcOid.length !== oidLength || dstOid.length !== oidLength) return null;

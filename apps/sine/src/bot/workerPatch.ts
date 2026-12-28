@@ -23,7 +23,19 @@ import {
   type Action,
   type Job,
 } from "./domain.ts";
-import { badCheckpoint, hash, invalid, need, protocolUUID, stale, text, unsafe } from "./guards.ts";
+import {
+  badCheckpoint,
+  OID,
+  sameDigest,
+  SHA256,
+  hash,
+  invalid,
+  need,
+  protocolUUID,
+  stale,
+  text,
+  unsafe,
+} from "./guards.ts";
 import { claimAction, localReceipt, settle } from "./ledger.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import {
@@ -34,7 +46,6 @@ import {
 } from "./patchPreview.ts";
 import { usedBudget, fitsBudget, intersectTier } from "./policy.ts";
 import type { Check, CheckReport } from "./sandbox.ts";
-import { NodeCrypto } from "./platform.ts";
 import { formatDiff, projectTarget, validateTarget, type Base } from "./worktree.ts";
 
 export type WorkerPatchMeta = {
@@ -59,8 +70,6 @@ export type WorkerPatchInput = {
   key: string;
 };
 
-const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
-const SHA256 = /^[a-f0-9]{64}$/u;
 const MAX_PATCH_BYTES = 60_000;
 const byCode = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -250,14 +259,6 @@ function formatApplyPreview(base: Base, allowed: readonly string[], diff: string
     ].join("\n"),
     65536,
     true,
-  );
-}
-
-function sameDigest(actual: string, expected: string) {
-  return (
-    SHA256.test(actual) &&
-    SHA256.test(expected) &&
-    NodeCrypto.timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))
   );
 }
 
@@ -588,6 +589,7 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
       need((await workspace.treeOf(scope.change, scope.change.commit)) === wp.tree, stale);
       if (JSON.parse(j.scope_json).project)
         need((await workspace.inspect(scope.change)) === "base", stale);
+      if (e.coordinator.paused(j)) return;
       const key = claim(e, id, "worktree.merge", mergeAction);
       await workspace.merge(scope.change);
       s.tx(() => localReceipt(s, currentCodeJob(e, id), key, clock()));
@@ -602,6 +604,7 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
     await workspace.pristine(base);
     const wtPre = await previewPatchAsync(signal, cwd, base.head, wp.patch, wp.allowed);
     need(wtPre.tree === wp.tree && samePaths(wtPre.paths, wp.paths), stale);
+    if (e.coordinator.paused(j)) return;
     if (!applyAction) {
       const diffPreview = formatApplyPreview(base, wp.allowed, wtPre.diff);
       s.tx(() => {
@@ -621,6 +624,7 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
     );
     const repoPre = await previewPatchAsync(signal, base.repo, base.head, wp.patch, wp.allowed);
     need(sameDigest(repoPre.digest, wp.repoDigest) && repoPre.tree === wp.tree, stale);
+    if (e.coordinator.paused(j)) return;
     const key = claim(e, id, "worktree.apply", applyAction);
     need(!e.closing && !signal.aborted, stale);
     const appliedTree = await applyPreviewAsync(
@@ -651,6 +655,8 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
   if (!sandboxAction || sandboxAction.status !== "confirmed_success") {
     await workspace.verifyApplied(base, wp.tree);
     await verifyAppliedPathsAsync(signal, cwd, wp.tree, wp.paths);
+    // A confirmed apply and its checkpoint are durable. Resume will reverify the tree.
+    if (e.coordinator.paused(j)) return;
     if (!sandboxAction) {
       s.tx(() =>
         requestApproval(s, currentCodeJob(e, id), clock(), undefined, {
@@ -674,6 +680,7 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
     }
     await workspace.verifyApplied(base, wp.tree);
     await verifyAppliedPathsAsync(signal, cwd, wp.tree, wp.paths);
+    if (e.coordinator.paused(j)) return;
     checkEntry(cwd, scope.check);
     const key = claim(e, id, "sandbox.run", sandboxAction);
     let report: CheckReport | undefined;
@@ -697,6 +704,7 @@ export async function runWorkerPatch(e: BotEngine, id: string, signal: AbortSign
     if (!ok) return;
   }
 
+  if (e.coordinator.paused(j)) return;
   // Stage 3: Post-check tree verification and separate L2 worktree.merge proposal.
   await workspace.verifyApplied(base, wp.tree);
   await verifyAppliedPathsAsync(signal, cwd, wp.tree, wp.paths);

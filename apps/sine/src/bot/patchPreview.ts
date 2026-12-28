@@ -1,6 +1,8 @@
 import { isolatedGit } from "../../../server/src/vcs/isolatedGit.ts";
 import { BAD_CFG, regularChanges } from "./gitModes.ts";
 import {
+  OID,
+  sameDigest,
   digestLabel,
   hash,
   invalid,
@@ -11,14 +13,12 @@ import {
   text,
   unsafe,
 } from "./guards.ts";
-import { NodeChildProcess, NodeCrypto, NodeFS, NodeOS, NodePath } from "./platform.ts";
+import { NodeChildProcess, NodeFS, NodeOS, NodePath } from "./platform.ts";
 import { managedDocuments, mentionsProtected } from "./protected.ts";
 import { isProtectedCheckPath } from "./sandbox.ts";
 
 export type PatchPreview = { diff: string; tree: string; digest: string; paths: string[] };
 
-const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
-const SHA256 = /^[a-f0-9]{64}$/u;
 const SAFE_SEG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 const SAFE_EXT =
@@ -313,7 +313,11 @@ function* verifyTreeAndDisk(root: string, base: string, paths: readonly string[]
   }
 }
 
-function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
+export function validatePatch(
+  patch: string,
+  allowed: ReadonlySet<string>,
+  onChange?: (file: string, line: number, value: string, offset: number) => void,
+): string[] {
   need(
     typeof patch === "string" && patch.length > 0 && Buffer.byteLength(patch, "utf8") <= 60_000,
     unsafe,
@@ -325,15 +329,25 @@ function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
   let cur = "",
     oldLeft = 0,
     newLeft = 0,
-    inHunk = false;
-  for (const line of lines) {
+    inHunk = false,
+    oldLine = 0,
+    newLine = 0;
+  for (const [offset, line] of lines.entries()) {
     if (oldLeft > 0 || newLeft > 0) {
       if (line.startsWith(" ")) {
         oldLeft--;
         newLeft--;
-      } else if (line.startsWith("-")) oldLeft--;
-      else if (line.startsWith("+")) newLeft--;
-      else need(line === "\\ No newline at end of file", unsafe);
+        oldLine++;
+        newLine++;
+      } else if (line.startsWith("-")) {
+        need(oldLeft > 0, unsafe);
+        onChange?.(cur, oldLine++, line, offset);
+        oldLeft--;
+      } else if (line.startsWith("+")) {
+        need(newLeft > 0, unsafe);
+        onChange?.(cur, newLine++, line, offset);
+        newLeft--;
+      } else need(line === "\\ No newline at end of file", unsafe);
       continue;
     }
     if (line === "\\ No newline at end of file" && inHunk) continue;
@@ -365,6 +379,8 @@ function validatePatch(patch: string, allowed: ReadonlySet<string>): string[] {
     else if (cur && line.startsWith("@@ ")) {
       const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/u.exec(line);
       if (!m) throw localError(unsafe);
+      oldLine = Number(m[1]);
+      newLine = Number(m[3]);
       oldLeft = m[2] === undefined ? 1 : Number(m[2]);
       newLeft = m[4] === undefined ? 1 : Number(m[4]);
       need(
@@ -434,6 +450,7 @@ function* previewSteps(
   base: string,
   patch: string,
   allowed: readonly string[],
+  existingOnly = false,
 ): Steps<PatchPreview> {
   let tmpDir: string | undefined;
   try {
@@ -477,7 +494,7 @@ function* previewSteps(
     need(fields.pop() === "" && fields.length % 2 === 0, unsafe);
     for (let i = 0; i < fields.length; i += 2)
       need(/^:(?:000000 100644|100644 000000|100644 100644) /u.test(fields[i] ?? ""), unsafe);
-    const changed = regularChanges(raw);
+    const changed = regularChanges(raw, existingOnly);
     if (
       !changed ||
       !changed.length ||
@@ -525,12 +542,9 @@ function* applySteps(
   digest: string,
 ): Steps<string> {
   try {
-    need(typeof digest === "string" && SHA256.test(digest), stale);
+    need(typeof digest === "string", stale);
     const res = yield* previewSteps(root, base, patch, allowed);
-    need(
-      NodeCrypto.timingSafeEqual(Buffer.from(res.digest, "hex"), Buffer.from(digest, "hex")),
-      stale,
-    );
+    need(sameDigest(res.digest, digest), stale);
     yield [
       root,
       ["apply", "--index", "--whitespace=nowarn", "-p1", "-"],

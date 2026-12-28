@@ -16,9 +16,19 @@ export {
 } from "../../../../packages/client-runtime/src/divano/migration.ts";
 
 export const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+export const SHA256 = /^[a-f0-9]{64}$/u;
+export function sameDigest(actual: string, expected: string) {
+  return (
+    SHA256.test(actual) &&
+    SHA256.test(expected) &&
+    NodeCrypto.timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))
+  );
+}
+
+export const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 // Compact display only. Bind the original digest, never this label.
 export function digestLabel(digest: string) {
-  need(/^[a-f0-9]{40,64}$/u.test(digest), invalid);
+  need(OID.test(digest), invalid);
   return digest
     .slice(0, 10)
     .toUpperCase()
