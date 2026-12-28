@@ -12,7 +12,8 @@ struct ProjectPanel: View {
         Label("项目协作", systemImage: "square.stack.3d.up").font(.headline)
         Spacer()
         if bots.busy { ProgressView().controlSize(.small) }
-        Button("完成") { bots.projectsOpen = false }.keyboardShortcut(.cancelAction)
+        Button("返回") { bots.projectsOpen = false }
+          .keyboardShortcut(.cancelAction).accessibilityIdentifier("closeProjectPanel")
       }
       if !bots.issue.isEmpty { Text(verbatim: bots.issue).foregroundStyle(Ink.warning) }
       Divider()
@@ -40,7 +41,7 @@ struct ProjectPanel: View {
           ProjectReader(model: model, bots: bots, root: bots.projectRoot, panel: true).id(bots.projectRoot)
         }
       }
-    }.padding(18).frame(width: 714, height: 544)
+    }.padding(18).frame(maxWidth: 780, minHeight: 420, maxHeight: 600)
       .onDisappear { bots.clearProject(bots.projectRoot) }
   }
 }

@@ -74,7 +74,6 @@ struct BotStudio: View {
       .font(.system(size: 13))
       .background(StudioInk.desk)
       .tint(StudioInk.accent)
-      .sheet(isPresented: $bots.projectsOpen) { ProjectPanel(model: model, bots: bots) }
       .sheet(isPresented: $bots.collaborationOpen) {
         TaskCollaboration(model:model,bots:bots)
       }
@@ -193,12 +192,18 @@ private struct StudioWorkspace: View {
   }
 
   var body: some View {
+    let project = bots.projectsOpen && model.panel == nil
+    let hidden = project || bots.settingsPage != nil
     ZStack {
       mainWorkspace
-        .opacity(bots.settingsPage == nil ? 1 : 0)
-        .allowsHitTesting(bots.settingsPage == nil)
-        .accessibilityHidden(bots.settingsPage != nil)
-      if bots.settingsPage != nil {
+        .opacity(hidden ? 0 : 1)
+        .allowsHitTesting(!hidden)
+        .accessibilityHidden(hidden)
+      if project {
+        ProjectPanel(model: model, bots: bots)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Ink.page)
+      } else if bots.settingsPage != nil {
         WorkbenchSettings(model: model, bots: bots)
       }
     }
@@ -210,7 +215,7 @@ private struct StudioWorkspace: View {
       let botOrderIds = allTracks.map(\.id)
       let chosenId = selection?.id
       let visibleTracks = tracks
-      let activeVisible = visible && bots.settingsPage == nil
+      let activeVisible = visible && bots.settingsPage == nil && !bots.projectsOpen
       let _ = reorder.configure(
         canReorder: canReorderBots,
         orderIds: botOrderIds,

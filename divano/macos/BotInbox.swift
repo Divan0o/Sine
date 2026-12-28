@@ -94,7 +94,7 @@ import SwiftUI
     if !root.isEmpty { send(model, "workbench.getProject", ["root": root]) }
   }
   func clearProject(_ root: String) {
-    guard projectRoot == root && !projectsOpen else { return }
+    guard !root.isEmpty, projectRoot == root && !projectsOpen else { return }
     reads = reads.filter { $0.value.method != "workbench.getProject" }
     projectRoot = ""
     projectDetail = SineItem()
@@ -954,6 +954,17 @@ struct BotPanel: View {
   @ObservedObject var bots: BotSlice
   let mode: String
   var body: some View {
+    Group {
+      if bots.projectsOpen {
+        ProjectPanel(model: model, bots: bots)
+      } else {
+        reader
+      }
+    }.onDisappear {
+      if bots.projectsOpen { bots.projectsOpen = false; bots.clearProject(bots.projectRoot) }
+    }
+  }
+  private var reader: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         if bots.busy { ProgressView().controlSize(.small) }
@@ -1064,7 +1075,6 @@ struct BotPanel: View {
         }
       }
     }.disabled(!model.online)
-    .sheet(isPresented: $bots.projectsOpen) { ProjectPanel(model: model, bots: bots) }
   }
   static func statusLabel(_ job: SineItem) -> String {
     if job["status"] == "blocked" && !job["statusNote"].isEmpty { return job["statusNote"] }

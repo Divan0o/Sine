@@ -22,7 +22,7 @@ import AppKit
       let command = PanelCommand.match(
         event.charactersIgnoringModifiers, flags: event.modifierFlags),
       (firstResponder as? NSTextView)?.hasMarkedText() != true,
-      attachedSheet == nil || command == .pause
+      (attachedSheet == nil && !desk.session.botSlice.projectsOpen) || command == .pause
     else { return super.performKeyEquivalent(with: event) }
     if event.isARepeat { return true }
     switch command {
@@ -149,7 +149,7 @@ extension Workbench {
   @objc func reduce() { scale(session.scale - 0.1) }
   @objc func resetScale() { scale(1) }
   private var canNavigate: Bool {
-    window?.attachedSheet == nil && session.panel == nil &&
+    window?.attachedSheet == nil && session.panel == nil && !session.botSlice.projectsOpen &&
       (window?.firstResponder as? NSTextView)?.hasMarkedText() != true
   }
   @objc func startTask() {
