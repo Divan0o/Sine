@@ -845,10 +845,14 @@ NodeTest.test(
     await t.test(
       "cancel to exit for three leaders and three descendants",
       { timeout: 2000 },
-      async () => {
+      async (cancelTest) => {
         e.cancel(r.root_job_id);
         await work;
         await Promise.all(exits);
+        // The leaders' close events can precede reaping of orphaned descendants.
+        // All six PIDs must disappear inside this same two-second subtest.
+        while (pids.some(running) && !cancelTest.signal.aborted)
+          await new Promise((resolve) => setTimeout(resolve, 5));
         NodeAssert.ok(pids.every((pid) => !running(pid)));
       },
     );

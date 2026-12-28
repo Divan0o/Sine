@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import { randomUUID as uuid } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, readFileSync } from "node:fs";
 import { approveLive, fixture, project as repository, settings } from "./bot-fixture.mjs";
 import { createBot } from "../apps/sine/src/bot/workbench.ts";
 import { project, steps } from "../apps/sine/src/bot/projectReview.ts";
+import { reviewMaterial, ProjectHold, checkedForm } from "../apps/sine/src/bot/projectEvidence.ts";
+import { regularChanges } from "../apps/sine/src/bot/gitModes.ts";
 import { parsePlan, cost, spec } from "../apps/sine/src/bot/projectPlan.ts";
 import { configureTrigger, resolveForm, submitForm } from "../apps/sine/src/bot/forms.ts";
 import { botFor, actionsFor } from "../apps/sine/src/bot/domain.ts";
@@ -27,8 +29,11 @@ function review(fail = false, fix = false, code = false) {
       worker,
       verdict: worker === "A" && fail ? "P1" : "pass",
       impact: "independent",
+      ac: "AC-" + worker,
+      method: "重新运行该模块的固定检查",
+      basis: "两个模块输入输出互相独立",
       quote: (code ? "+" : "") + (fix && worker === "A" ? "改进" : "结果") + worker,
-      note: fail && worker === "A" ? "需要修订校验过程" : "已覆盖目标",
+      note: fail && worker === "A" ? "需要修订校验过程" : "原有行为得到完整保留",
       resolves: fix && worker === "A" ? "F-A" : "none",
     })),
   });
@@ -45,7 +50,10 @@ const diff = (file, reply) =>
   "\n@@ -1 +1 @@\n-old\n+" +
   reply +
   "\n";
-async function setup(t, { code = false, limit = 7, auto = true, third = false } = {}) {
+async function setup(
+  t,
+  { code = false, limit = 7, auto = true, third = false, extraFile = false } = {},
+) {
   const f = fixture(t),
     e = f.engine();
   e.configure({ ...settings, fanout: limit }, f.botId, 1);
@@ -70,6 +78,7 @@ async function setup(t, { code = false, limit = 7, auto = true, third = false } 
   };
   const repo = code
     ? repository(f, (dir) => {
+        if (extraFile) writeFileSync(dir + "/notes.txt", "old\n");
         writeFileSync(dir + "/other.txt", "old\n");
         writeFileSync(dir + "/test.mjs", "console.log('ok')\n");
       })
@@ -80,7 +89,7 @@ async function setup(t, { code = false, limit = 7, auto = true, third = false } 
     reviewerId: worker("reviewer"),
     workers: (third ? ["answer", "other", "extra"] : ["answer", "other"]).map((name) => ({
       botId: worker(name),
-      files: code ? [name + ".txt"] : [],
+      files: code ? [name + ".txt", ...(extraFile && name === "answer" ? ["notes.txt"] : [])] : [],
     })),
     goal: "并行整理两份模块",
     repo: repo?.repo ?? "",
@@ -111,6 +120,22 @@ async function setup(t, { code = false, limit = 7, auto = true, third = false } 
     const engine = f.engine(),
       job = role === "R" ? root : id(role);
     assert.ok(job, JSON.stringify([role, run().state, run().issue]));
+    if (role === "V") {
+      const data = JSON.parse(reply);
+      for (const item of data.items) {
+        const row = f
+          .job(job)
+          .input_prompt.split("\n")
+          .find(
+            (line) =>
+              line.startsWith("【" + item.worker + "-") &&
+              line.split("】").slice(1).join("】") === item.quote,
+          );
+        item.ref ??= row?.slice(1, row.indexOf("】")) ?? "unknown";
+        delete item.quote;
+      }
+      reply = JSON.stringify(data);
+    }
     f.receipt = { id: uuid(), outcome: "success", reply };
     await approveLive(engine, job);
     await drain();
@@ -155,6 +180,11 @@ test("project preview binds the branch, inputs and budget before any mutation or
   execFileSync("git", ["-C", repo, "switch", "-q", preview.branch]);
   const root = await request({ expected });
   assert.equal(await request({ expected }), root);
+  assert.equal(await request({ previewOnly: true }), root);
+  await assert.rejects(request({ previewOnly: true, goal: "不同目标" }));
+  assert.ok(preview.reviewChars > 0 && preview.reviewChars < 1750);
+  assert.ok(preview.reviewFixed + preview.reviewChars * 2 <= 3500);
+  assert.ok(preview.reviewAfterRepair < preview.reviewChars && preview.reviewReserve > 0);
   assert.equal(h.e.s.get("SELECT count(*) n FROM project_runs").n, before + 1);
   assert.equal(h.f.sent.length, 0);
 });
@@ -612,4 +642,451 @@ test("an interrupted provider remains unknown after consent and cancellation, wi
   assert.equal(attempts, 1);
   assert.equal(h.f.sent.length, 1);
   assert.equal(h.run().state, "cancelled");
+});
+
+async function codecase(t) {
+  const h = await setup(t, { code: true });
+  await h.confirm();
+  await h.approve("A", diff("answer.txt", "结果A"));
+  await h.approve("B", diff("other.txt", "结果B"));
+  return h;
+}
+
+for (const kind of ["apply", "merge"])
+  test("cancel " + kind, async (t) => {
+    const h = await codecase(t),
+      e = h.e,
+      s = e.s;
+    if (kind === "merge") {
+      await h.approve("I");
+      await h.approve("I");
+      await h.approve("V", review(false, false, true));
+    }
+    const id = h.id("I"),
+      path = h.f.job(id).workspace_path;
+    const original = s.tx.bind(s);
+    let hit = false;
+    s.tx = (fn) => {
+      if (
+        !hit &&
+        readFileSync((kind === "apply" ? path : h.input.repo) + "/answer.txt", "utf8") ===
+          "结果A\n" &&
+        actionsFor(s, id).at(-1)?.status === "executing"
+      ) {
+        hit = true;
+        e.cancel(h.root);
+        throw new Error("fixture interrupted after local change");
+      }
+      return original(fn);
+    };
+    try {
+      await approveLive(e, id);
+    } finally {
+      s.tx = original;
+    }
+    await h.drain();
+    const a = actionsFor(s, id).at(-1);
+    const afterStop = h.f.job(id).status;
+    let verified = false;
+    if (a.status === "outcome_unknown")
+      try {
+        await e.verifyJob(id, a.action_id, a.attempt_count, "completed", signal);
+        verified = true;
+      } catch {}
+    await h.drain();
+    await Promise.all(e.cleanup.pending.values());
+    const j = h.f.job(id);
+    assert.ok(hit && verified);
+    assert.equal(afterStop, "needs_verification");
+    assert.equal(a.status, "outcome_unknown");
+    assert.equal(actionsFor(s, id).at(-1).status, "confirmed_success");
+    assert.equal(j.status, kind === "apply" ? "cancelled" : "completed");
+    assert.equal(h.run().state, kind === "apply" ? "cancelled" : "completed");
+    assert.equal(h.repo.read() !== "old\n", kind === "merge");
+    assert.ok(["retained", "released"].includes(j.workspace_release));
+
+    await h.f.restart();
+    await h.drain();
+    const u = h.f.job(id);
+    h.f.engine().s.checkpoint();
+    assert.doesNotThrow(() => requireIdle(h.f.home, h.f.home + "/Sine.app"));
+    assert.equal(u.status, j.status);
+    assert.equal(h.run().state, kind === "apply" ? "cancelled" : "completed");
+  });
+test("fenced text cannot substitute actual diff lines", async (t) => {
+  const h = await setup(t, { code: true });
+  await h.confirm();
+  const fence = String.fromCharCode(96).repeat(3);
+  for (const [role, name] of [
+    ["A", "answer.txt"],
+    ["B", "other.txt"],
+  ])
+    await h.approve(
+      role,
+      "作者自述完成" + role + "\n" + fence + "diff\n" + diff(name, "结果" + role) + fence,
+    );
+  {
+    await h.approve("I");
+    await h.approve("I");
+    const resp = JSON.parse(review(false, false, true));
+    for (const it of resp.items) {
+      it.quote = "作者自述完成" + it.worker;
+    }
+    await h.approve("V", JSON.stringify(resp));
+  }
+  assert.equal(h.run().state, "attention");
+  assert.equal(h.repo.read(), "old\n");
+  assert.equal(h.e.snapshot().tickets.length, 0);
+});
+test("old review on changed branch", async (t) => {
+  const h = await codecase(t);
+  await h.approve("I");
+  await h.approve("I");
+  h.repo.git("switch", "-q", "-c", "other");
+  await h.approve("V", review(false, false, true));
+  h.repo.git("switch", "-q", "main");
+  await h.f.restart();
+  await h.drain();
+  assert.match(h.run().issue, /基线|分支/);
+  assert.equal(h.f.engine().snapshot().tickets.length, 0);
+});
+
+test("no-op revision with new narrative", async (t) => {
+  const h = await codecase(t);
+  await h.approve("I");
+  await h.approve("I");
+  await h.approve("V", review(true, false, true));
+  assert.equal(h.run().round, 2);
+  assert.equal(h.run().state, "working");
+  const fence = String.fromCharCode(96).repeat(3);
+  await h.approve("A", "已重新核对\n" + fence + "diff\n" + diff("answer.txt", "结果A") + fence);
+  assert.equal(h.run().state, "attention");
+  assert.equal(h.id("I"), undefined);
+});
+test("pause in-flight apply", async (t) => {
+  const h = await codecase(t),
+    e = h.e,
+    s = e.s;
+  const id = h.id("I"),
+    path = h.f.job(id).workspace_path;
+  const orig = s.tx.bind(s);
+  let hit = false;
+  let p;
+  s.tx = (fn) => {
+    if (
+      !hit &&
+      readFileSync(path + "/answer.txt", "utf8") === "结果A\n" &&
+      actionsFor(s, id).at(-1)?.status === "executing"
+    ) {
+      hit = true;
+      p = e.coordinator.decide(
+        "state",
+        { root: h.root, key: uuid(), revision: h.run().revision, choice: "pause" },
+        signal,
+      );
+    }
+    return orig(fn);
+  };
+  try {
+    await approveLive(e, id);
+    await p;
+  } finally {
+    s.tx = orig;
+  }
+  await h.drain();
+  assert.ok(hit && h.run().paused);
+  assert.equal(actionsFor(s, id).at(-1).status, "confirmed_success");
+  assert.equal(e.snapshot().tickets.length, 0);
+  await h.decide("resume");
+  assert.equal(h.f.ticket().kind, "sandbox.run");
+  assert.equal(actionsFor(s, id).length, 1);
+});
+test("a reviewed export declaration is cited by scoped id without copying unsafe text", async (t) => {
+  const h = await setup(t, { code: true });
+  await h.confirm();
+  await h.approve("A", diff("answer.txt", "export const enabled = true"));
+  await h.approve("B", diff("other.txt", "结果B"));
+  await h.approve("I");
+  await h.approve("I");
+  const r = JSON.parse(review(false, false, true));
+  r.items[0].quote = "+export const enabled = true";
+  await h.approve("V", JSON.stringify(r));
+  assert.equal(h.run().state, "merge");
+});
+
+test("a deletion is filtered before integration", async (t) => {
+  const h = await setup(t, { code: true });
+  await h.confirm();
+  await h.approve(
+    "A",
+    [
+      "diff --git a/answer.txt b/answer.txt",
+      "--- a/answer.txt",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-old",
+      "",
+    ].join("\n"),
+  );
+  const a = h.id("A"),
+    artifact = JSON.parse(h.f.action(a).receipt_json).artifact;
+  await h.approve("B", diff("other.txt", "结果B"));
+  assert.equal(artifact, "filtered");
+  assert.equal(h.repo.read(), "old\n");
+  assert.equal(h.id("I"), undefined);
+});
+test("combined review overflow has an explicit reason and never sends a truncated review", async (t) => {
+  const h = await setup(t, { third: true }),
+    p = JSON.parse(plan);
+  p.steps.push({ worker: "C", task: "整理目录", acceptance: "核对内容" });
+  await h.approve("R", JSON.stringify(p));
+  await h.decide("confirm", "plan");
+  for (const role of ["A", "B", "C"]) await h.approve(role, "工作清单条目\n".repeat(200) + role);
+  assert.match(h.run().issue, /超出.*字符/);
+  assert.equal(h.f.sent.length, 4);
+});
+test("ordinary route removal cannot terminate a paused project", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  await h.decide("pause");
+  const row = h.e.s.get("SELECT * FROM card_edges WHERE edge_id=?", h.step("A").edge);
+  const p = {
+    edgeId: row.edge_id,
+    sourceId: row.source_id,
+    targetId: row.target_id,
+    revision: row.revision,
+    mode: "remove",
+    autoSubmit: false,
+  };
+  assert.throws(() => configureTrigger(h.e, p));
+  await h.drain();
+  assert.equal(h.run().paused, 1);
+  assert.equal(h.run().state, "working");
+});
+test("a linked peer may reconfirm unchanged work but must respond to the outstanding issue", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  await h.approve("A", "结果A");
+  await h.approve("B", "结果B");
+  await h.approve("V", review(true).replaceAll("independent", "linked"));
+  await h.decide("repair", "resolve");
+  await h.approve("A", "改进A");
+  await h.approve("B", "结果B");
+  assert.equal(h.run().state, "reviewing");
+  const resp = JSON.parse(review(false, true));
+  resp.items[1].resolves = "F-B";
+  await h.approve("V", JSON.stringify(resp));
+  assert.equal(h.run().state, "completed");
+});
+test("expired consent cannot advertise retry without the remaining review budget", async (t) => {
+  const h = await setup(t, { limit: 3 });
+  await h.confirm();
+  await h.approve("B", "结果B");
+  h.f.now += 900000;
+  h.e.tick();
+  await h.drain();
+  await assert.rejects(h.decide("retry", "resolve"));
+  assert.equal(projectDetail(h.e, h.root).action, "");
+  assert.match(projectDetail(h.e, h.root).issue, /预算/);
+});
+test("a valid citation cannot make an empty verdict sufficient", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  await h.approve("A", "结果A");
+  await h.approve("B", "结果B");
+  const report = JSON.parse(review());
+  for (const q of report.items) q.note = "通过";
+  await h.approve("V", JSON.stringify(report));
+  assert.equal(h.run().state, "attention");
+});
+
+test("project and ordinary delegation for one worker", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  const release = Promise.withResolvers();
+  let live = 0,
+    peak = 0,
+    sent = 0;
+  h.f.provider.prepare = () => ({
+    release() {},
+    async send() {
+      sent++;
+      peak = Math.max(peak, ++live);
+      await release.promise;
+      live--;
+      return { id: uuid(), outcome: "success", reply: "普通结果" };
+    },
+  });
+  const parentId = h.e.dispatch({ ...h.f.input, key: uuid() });
+  const worker = h.input.workers[0].botId;
+  const other = delegate(h.e, { parentId, botId: worker, prompt: "独立的普通委派", key: uuid() });
+  const work = [h.id("A"), other].map((id) => approveLive(h.e, id));
+  await new Promise((r) => setImmediate(r));
+  release.resolve();
+  await Promise.all(work);
+  await h.drain();
+  assert.equal(sent, 2);
+  assert.equal(peak, 1);
+  assert.equal(h.e.coordinator.busy.size, 0);
+  assert.equal(h.e.coordinator.waiting.size, 0);
+});
+
+test("three concurrent projects same workers", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  const { f, e } = h;
+  const roots = [h.root];
+  for (let n = 0; n < 2; n++) {
+    const root = await e.coordinator.start({ ...h.input, key: uuid() }, signal);
+    roots.push(root);
+    await h.drain();
+    f.receipt = { id: uuid(), outcome: "success", reply: plan };
+    await approveLive(e, root);
+    await h.drain();
+    await e.coordinator.decide(
+      "plan",
+      { root, key: uuid(), revision: project(e.s, root).revision, choice: "confirm" },
+      signal,
+    );
+    await h.drain();
+  }
+  const jobs = roots.flatMap((root) =>
+    steps(e.s, project(e.s, root))
+      .filter((s) => ["A", "B"].includes(s.role))
+      .map((x) => x.job),
+  );
+  const release = Promise.withResolvers();
+  let live = 0,
+    peak = 0,
+    sent = 0;
+  h.f.provider.prepare = () => ({
+    release() {},
+    async send() {
+      sent++;
+      peak = Math.max(peak, ++live);
+      await release.promise;
+      live--;
+      return { id: uuid(), outcome: "success", reply: "完成独立任务" };
+    },
+  });
+  const work = jobs.map((id) => approveLive(e, id));
+  await new Promise((r) => setImmediate(r));
+  release.resolve();
+  await Promise.all(work);
+  await h.drain();
+  assert.equal(sent, 6);
+  assert.equal(peak, 2);
+  assert.ok(roots.every((root) => project(e.s, root).state === "reviewing"));
+  assert.equal(e.coordinator.waiting.size, 0);
+});
+test("retired project routes leave the active projection but retain round evidence", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  assert.equal(h.e.snapshot().routes.filter((r) => r.projectId === h.root).length, 2);
+  h.e.cancel(h.root);
+  await h.drain();
+  assert.equal(h.e.snapshot().routes.length, 0);
+  assert.equal(
+    h.e.s.get("SELECT count(*) n FROM project_steps WHERE root=? AND edge IS NOT NULL", h.root).n,
+    2,
+  );
+});
+
+test("resume keeps a drifted identity paused without using a previous consent", async (t) => {
+  const h = await setup(t);
+  await h.confirm();
+  await h.decide("pause");
+  const previous = h.f.binding;
+  h.f.binding = { ...previous, account_stamp: "changed" };
+  await assert.rejects(h.decide("resume"));
+  assert.equal(h.run().paused, 1);
+  assert.equal(h.f.sent.length, 1);
+  h.f.binding = previous;
+  await h.decide("resume");
+  assert.equal(h.run().paused, 0);
+  assert.equal(h.f.sent.length, 1);
+});
+for (const field of ["ref", "ac"])
+  test("a correct review cannot borrow another assignment's " + field, async (t) => {
+    const h = await setup(t);
+    await h.confirm();
+    await h.approve("A", "结果A");
+    await h.approve("B", "结果B");
+    const report = JSON.parse(review());
+    const peer = h.f.job(h.id("V")).input_prompt.match(/【(B-[A-P]+)】结果B/u);
+    assert.ok(peer);
+    report.items[0][field] = field === "ref" ? peer[1] : "AC-B";
+    await h.approve("V", JSON.stringify(report));
+    assert.equal(h.run().state, "attention");
+    assert.equal(h.e.snapshot().tickets.length, 0);
+  });
+
+test("annotated review space includes prior findings, Unicode and the actual label width", async (t) => {
+  const h = await setup(t);
+  const { team } = spec(h.e, h.input);
+  const parsed = JSON.parse(plan);
+  const build = (a, prior = []) => reviewMaterial(team, parsed, h.root, 2, prior, [a, "确认B"]);
+  const size = build("验").prompt.length;
+  const body = "验".repeat(3501 - size);
+  assert.equal(build(body).prompt.length, 3500);
+  assert.throws(() => build(body, ["F-A 重新复查"]), ProjectHold);
+  assert.throws(() => build(body + "A"), ProjectHold);
+  assert.throws(() => build("条\n".repeat(1400)), ProjectHold);
+  assert.equal(checkedForm("🎹".repeat(1750), "评审").length, 3500);
+  assert.throws(() => checkedForm("🎹".repeat(1750) + "A", "评审"), ProjectHold);
+  const first = reviewMaterial(team, parsed, h.root, 1, [], ["验", "确认B"]);
+  for (const ref of first.refs.keys()) assert.equal(build("验").refs.has(ref), false);
+});
+test("oversized code evidence stops before integration and leaves the checkout untouched", async (t) => {
+  const h = await setup(t, { code: true });
+  await h.confirm();
+  for (const [role, name] of [
+    ["A", "answer.txt"],
+    ["B", "other.txt"],
+  ]) {
+    await h.approve(role, diff(name, "测试文字".repeat(450) + role));
+  }
+  assert.equal(h.run().state, "attention");
+  assert.match(h.run().issue, /评审材料超出/);
+  assert.equal(h.f.sent.length, 3);
+  assert.equal(h.id("I"), undefined);
+  assert.equal(h.e.snapshot().tickets.length, 0);
+  assert.equal(h.repo.read(), "old\n");
+});
+test("project Git mode validation narrows shared raw parsing to ordinary tracked files", () => {
+  const raw = (from, to, a, b, status) =>
+    ":" + from + " " + to + " " + a + " " + b + " " + status + "\0answer.txt\0";
+  for (const n of [40, 64]) {
+    const a = "a".repeat(n),
+      b = "b".repeat(n),
+      z = "0".repeat(n);
+    assert.deepEqual(regularChanges(raw("100644", "100644", a, b, "M"), true), ["answer.txt"]);
+    for (const change of [
+      raw("100644", "100755", a, b, "M"),
+      raw("000000", "100644", z, b, "A"),
+      raw("100644", "000000", a, z, "D"),
+    ]) {
+      assert.deepEqual(regularChanges(change), ["answer.txt"]);
+      assert.equal(regularChanges(change, true), null);
+    }
+    assert.equal(regularChanges(raw("100644", "100644", a + "f", b + "f", "M"), true), null);
+  }
+});
+
+test("a change to another authorized file cannot close a cited defect", async (t) => {
+  const h = await setup(t, { code: true, extraFile: true });
+  await h.confirm();
+  const patch = diff("answer.txt", "结果A");
+  await h.approve("A", patch);
+  await h.approve("B", diff("other.txt", "结果B"));
+  await h.approve("I");
+  await h.approve("I");
+  await h.approve("V", review(true, false, true));
+  assert.equal(h.run().round, 2);
+  await h.approve("A", patch + diff("notes.txt", "额外说明"));
+  assert.equal(h.run().state, "attention");
+  assert.match(h.run().issue, /原问题/);
+  assert.equal(h.id("I"), undefined);
+  assert.equal(h.e.snapshot().tickets.length, 0);
+  assert.equal(h.repo.read(), "old\n");
 });
