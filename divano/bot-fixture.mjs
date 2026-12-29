@@ -29,6 +29,20 @@ NodeTest.before(() => {
 NodeTest.after(() => {
   if (native) NodeFS.rmSync(native, { recursive: true, force: true });
 });
+// Pace the opt-in endurance run independently of the assertions. The normal
+// suite executes the same rounds without creating any clocks.
+export async function* connectionRounds(minimum, soak) {
+  let i = 0;
+  if (!soak) {
+    while (i < minimum) yield i++;
+    return;
+  }
+  const end = AbortSignal.timeout(30 * 60 * 1000);
+  for await (const _ of NodeTimersPromises.setInterval(500)) {
+    yield i++;
+    if (end.aborted && i >= minimum) return;
+  }
+}
 export function fixtureExchange() {
   return nativeExchange(NodePath.join(native, "SineRename"));
 }

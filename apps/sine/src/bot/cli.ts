@@ -1,4 +1,4 @@
-import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodePath } from "./platform.ts";
+import { NodeChildProcess, NodeCrypto, NodeFS, NodeNet, NodePath, deadline } from "./platform.ts";
 import { privateDirectoryId } from "./files.ts";
 import { botFor, authorized, isTrialJob, jobFor } from "./domain.ts";
 import { validCheckpoint } from "./checkpoint.ts";
@@ -147,7 +147,7 @@ export function verifyPeer(
   let bytes = 0;
   const chunks: Buffer[] = [];
   let peer: NodeChildProcess.ChildProcess | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let cancelDeadline: ReturnType<typeof deadline> | null = null;
   const stopPeer = () => {
     if (peer && peer.exitCode === null && peer.signalCode === null) {
       try {
@@ -160,9 +160,9 @@ export function verifyPeer(
   const finish = (valid: boolean) => {
     if (done) return;
     done = true;
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
+    if (cancelDeadline) {
+      cancelDeadline();
+      cancelDeadline = null;
     }
     socket.off("close", cancel);
     if (!valid || socket.destroyed) {
@@ -183,7 +183,7 @@ export function verifyPeer(
   };
   const cancel = () => finish(false);
   socket.once("close", cancel);
-  timer = setTimeout(cancel, timeoutMs);
+  cancelDeadline = deadline(timeoutMs, cancel);
   try {
     peer = NodeChildProcess.spawn(tool, ["--peer"], {
       stdio: extraDescriptor ? ["ignore", "pipe", "ignore", socket] : [socket, "pipe", "ignore"],

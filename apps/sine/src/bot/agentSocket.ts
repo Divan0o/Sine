@@ -2,7 +2,7 @@ import { listenUnixSocket, removeSocketDir, socketPath, verifyPeer } from "./cli
 import { privateDirectoryId } from "./files.ts";
 import { localError, need, strictObject, unavailable } from "./guards.ts";
 import { toolIdentity } from "./nativeHelper.ts";
-import { NodeNet, NodePath } from "./platform.ts";
+import { NodeNet, NodePath, deadline } from "./platform.ts";
 
 export type AgentPeer = {
   request: (tool: string, args: unknown) => Promise<unknown>;
@@ -132,7 +132,7 @@ export class AgentSocket {
     if (this.server.listening) {
       this.server.close(() => removeSocketDir(this.path, this.root));
     }
-    for (const stop of [...this.clients]) stop();
+    for (const stop of this.clients) stop();
     this.clients.clear();
   }
 
@@ -148,20 +148,20 @@ export class AgentSocket {
     let buffered: Buffer = EMPTY_BUFFER;
     let inFlight = 0;
     let writeBackpressured = false;
-    let frameTimer: ReturnType<typeof setTimeout> | null = null;
-    let writeTimer: ReturnType<typeof setTimeout> | null = null;
+    let frameTimer: ReturnType<typeof deadline> | null = null;
+    let writeTimer: ReturnType<typeof deadline> | null = null;
     const seenIds = new Set<number>();
 
     const clearFrameTimer = () => {
       if (frameTimer) {
-        clearTimeout(frameTimer);
+        frameTimer();
         frameTimer = null;
       }
     };
 
     const clearWriteTimer = () => {
       if (writeTimer) {
-        clearTimeout(writeTimer);
+        writeTimer();
         writeTimer = null;
       }
     };
@@ -214,7 +214,7 @@ export class AgentSocket {
           writeBackpressured = true;
           socket.pause();
           clearFrameTimer();
-          writeTimer = setTimeout(closeClient, WRITE_TIMEOUT_MS);
+          writeTimer = deadline(WRITE_TIMEOUT_MS, closeClient);
         }
       } catch {
         closeClient();
@@ -229,7 +229,7 @@ export class AgentSocket {
         return;
       }
       if (buffered.length > 0 && !buffered.includes(0x0a)) {
-        if (!frameTimer) frameTimer = setTimeout(closeClient, FRAME_TIMEOUT_MS);
+        if (!frameTimer) frameTimer = deadline(FRAME_TIMEOUT_MS, closeClient);
       } else {
         clearFrameTimer();
       }

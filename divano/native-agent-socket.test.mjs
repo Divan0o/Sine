@@ -94,18 +94,20 @@ function openClient(socketPath) {
 }
 
 async function waitClosed(socket, timeoutMs = 1500) {
-  await Promise.race([
-    new Promise((resolve) => (socket.destroyed ? resolve() : socket.once("close", resolve))),
-    new Promise((_, reject) => setTimeout(() => reject(new Error("close timeout")), timeoutMs)),
-  ]);
-}
-
-async function waitUntil(predicate, timeoutMs = 1500) {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("condition timeout");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  if (socket.closed) return;
+  await new Promise((resolve, reject) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const expired = () => {
+      socket.off("close", closed);
+      reject(new Error("close timeout"));
+    };
+    const closed = () => {
+      deadline.removeEventListener("abort", expired);
+      resolve();
+    };
+    deadline.addEventListener("abort", expired, { once: true });
+    socket.once("close", closed);
+  });
 }
 
 NodeTest.test(
@@ -117,13 +119,15 @@ NodeTest.test(
     let inFlight = 0;
     let maxInFlight = 0;
     const order = [];
+    const fifth = Promise.withResolvers();
     const server = new AgentSocket(f.root, f.validTool, () => {
       connects++;
       return {
         request: async (tool, args) => {
           inFlight++;
           if (inFlight > maxInFlight) maxInFlight = inFlight;
-          await new Promise((resolve) => setTimeout(resolve, args.delay));
+          if (args.label === "e") fifth.resolve();
+          else await fifth.promise;
           order.push(args.label);
           inFlight--;
           return { tool, label: args.label };
@@ -141,14 +145,14 @@ NodeTest.test(
 
     const client = await openClient(server.path);
     const requests = [
-      { id: 10, tool: "op", args: { label: "a", delay: 90 } },
-      { id: 2, tool: "op", args: { label: "b", delay: 80 } },
-      { id: 5, tool: "op", args: { label: "c", delay: 70 } },
-      { id: 1, tool: "op", args: { label: "d", delay: 60 } },
-      { id: 7, tool: "op", args: { label: "e", delay: 15 } },
-      { id: 3, tool: "op", args: { label: "f", delay: 10 } },
-      { id: 9, tool: "op", args: { label: "g", delay: 5 } },
-      { id: 4, tool: "op", args: { label: "h", delay: 5 } },
+      { id: 10, tool: "op", args: { label: "a" } },
+      { id: 2, tool: "op", args: { label: "b" } },
+      { id: 5, tool: "op", args: { label: "c" } },
+      { id: 1, tool: "op", args: { label: "d" } },
+      { id: 7, tool: "op", args: { label: "e" } },
+      { id: 3, tool: "op", args: { label: "f" } },
+      { id: 9, tool: "op", args: { label: "g" } },
+      { id: 4, tool: "op", args: { label: "h" } },
     ];
     client.send(requests.map((r) => JSON.stringify(r) + "\n").join(""));
 
@@ -166,7 +170,7 @@ NodeTest.test(
 
     client.socket.end();
     await waitClosed(client.socket);
-    await waitUntil(() => closedCount === 1);
+    await t.waitFor(() => NodeAssert.ok(closedCount === 1), { interval: 10, timeout: 1500 });
     NodeAssert.equal(closedCount, 1);
   },
 );
@@ -245,11 +249,12 @@ NodeTest.test(
   async (t) => {
     const f = makeFixture(t);
     let calls = 0;
+    const slow = Promise.withResolvers();
     let closedCount = 0;
     const server = new AgentSocket(f.root, f.validTool, () => ({
       request: async (tool, args) => {
         calls++;
-        if (tool === "slow") await new Promise((resolve) => setTimeout(resolve, 200));
+        if (tool === "slow") await slow.promise;
         return args.v ?? "ok";
       },
       close: () => {
@@ -274,8 +279,11 @@ NodeTest.test(
       JSON.stringify({ id: 2, tool: "echo", args: { v: "你好" } }) + "\n",
     );
     const splitAt = utf8Line.indexOf(0xe4) + 1;
-    exactClient.send(utf8Line.subarray(0, splitAt));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve, reject) => {
+      exactClient.socket.write(utf8Line.subarray(0, splitAt), (error) =>
+        error ? reject(error) : resolve(),
+      );
+    });
     exactClient.send(utf8Line.subarray(splitAt));
     NodeAssert.deepEqual(JSON.parse(await exactClient.nextLine()), {
       id: 2,
@@ -331,6 +339,7 @@ NodeTest.test(
         "\n",
     );
     await waitClosed(dup.socket);
+    slow.resolve();
     NodeAssert.equal(calls, beforeInflight + 1);
     NodeAssert.ok(closedCount >= badInputs.length + 2);
   },
@@ -366,8 +375,14 @@ NodeTest.test(
 
     const fallbackDir = NodePath.dirname(server.path);
     server.close();
-    await waitUntil(() => !NodeFS.existsSync(server.path));
-    await waitUntil(() => !NodeFS.existsSync(fallbackDir));
+    await t.waitFor(() => NodeAssert.ok(!NodeFS.existsSync(server.path)), {
+      interval: 10,
+      timeout: 1500,
+    });
+    await t.waitFor(() => NodeAssert.ok(!NodeFS.existsSync(fallbackDir)), {
+      interval: 10,
+      timeout: 1500,
+    });
 
     // Stale socket is cleaned up and replaced.
     const staleFixture = makeFixture(t);
@@ -443,12 +458,21 @@ NodeTest.test(
     const f = makeFixture(t);
     let connects = 0;
     let closes = 0;
+    const pending = Promise.withResolvers();
+    const burst = Promise.withResolvers();
+    let sent = 0;
     const server = new AgentSocket(f.root, f.validTool, () => {
       connects++;
       return {
         request: async (tool) => {
-          if (tool === "big") return "y".repeat(60000);
-          if (tool === "hang") return new Promise(() => {});
+          if (tool === "big") {
+            if (++sent === 5) burst.resolve();
+            return "y".repeat(60000);
+          }
+          if (tool === "hang") {
+            pending.resolve();
+            return new Promise(() => {});
+          }
           return "ok";
         },
         close: () => {
@@ -463,7 +487,7 @@ NodeTest.test(
     const bpClient = await openClient(server.path);
     bpClient.socket.pause();
     for (let i = 1; i <= 12; i++) bpClient.send({ id: i, tool: "big", args: {} });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await burst.promise;
     bpClient.socket.resume();
     const seen = new Set();
     for (let i = 1; i <= 12; i++) {
@@ -477,14 +501,15 @@ NodeTest.test(
     await waitClosed(bpClient.socket);
 
     // end invalidates promptly even with a pending request.
-    await waitUntil(() => closes === 1);
+    await t.waitFor(() => NodeAssert.ok(closes === 1), { interval: 10, timeout: 1500 });
     const beforeEnd = closes;
     const ending = await openClient(server.path);
     ending.send({ id: 1, tool: "hang", args: {} });
-    await waitUntil(() => connects === 2);
+    await pending.promise;
+    NodeAssert.equal(connects, 2);
     ending.socket.end();
     await waitClosed(ending.socket);
-    await waitUntil(() => closes === beforeEnd + 1);
+    await t.waitFor(() => NodeAssert.ok(closes === beforeEnd + 1), { interval: 10, timeout: 1500 });
 
     // Client cap (8 max active).
     const beforeCap = connects;
@@ -505,6 +530,9 @@ NodeTest.test(
     const closesBeforeServerStop = closes;
     server.close();
     await Promise.all(clients.map((c) => waitClosed(c.socket)));
-    await waitUntil(() => closes === closesBeforeServerStop + 8);
+    await t.waitFor(() => NodeAssert.ok(closes === closesBeforeServerStop + 8), {
+      interval: 10,
+      timeout: 1500,
+    });
   },
 );

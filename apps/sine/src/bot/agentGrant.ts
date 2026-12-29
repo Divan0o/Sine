@@ -1,4 +1,4 @@
-import { NodeCrypto, NodeFS } from "./platform.ts";
+import { NodeCrypto, NodeFS, deadline } from "./platform.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import { editableBot, botFor, sameBinding, terminalStatus, type Bot } from "./domain.ts";
 import {
@@ -53,7 +53,7 @@ export class Grant {
   readonly roots = new Set<string>();
   readonly e: BotEngine;
   private readonly drop: () => void;
-  private timer: ReturnType<typeof setTimeout>;
+  private cancelDeadline: ReturnType<typeof deadline>;
   private water: number;
   private cursor = uuid();
   private repoPin = "";
@@ -81,12 +81,12 @@ export class Grant {
     this.e = e;
     this.drop = drop;
     this.expires = e.clock() + 120000;
-    this.timer = setTimeout(() => this.close(), 120000).unref();
+    this.cancelDeadline = deadline(120000, () => this.close());
     this.water = e.s.cursor().cursor_seq;
   }
   close() {
     if (this.abort.signal.aborted) return;
-    clearTimeout(this.timer);
+    this.cancelDeadline();
     this.abort.abort();
     this.requests.clear();
     this.previews.clear();
@@ -151,8 +151,8 @@ export class Grant {
     this.permissions = new Set(enabled);
     this.budget = budget;
     this.expires = this.e.clock() + 600000;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.close(), 600000).unref();
+    this.cancelDeadline();
+    this.cancelDeadline = deadline(600000, () => this.close());
     this.water = this.e.s.cursor().cursor_seq;
   }
   check(scope = "read") {
@@ -398,7 +398,7 @@ export class Grant {
       const s = this.e.s,
         signal = this.abort.signal;
       const finish = () => {
-        clearTimeout(timer);
+        cancelDeadline();
         signal.removeEventListener("abort", cancel);
         s.listeners.delete(change);
         this.waiting = false;
@@ -418,10 +418,10 @@ export class Grant {
           cancel();
         }
       };
-      const timer = setTimeout(() => {
+      const cancelDeadline = deadline(25000, () => {
         finish();
         resolve({ cursor, resync: false });
-      }, 25000);
+      });
       signal.addEventListener("abort", cancel, { once: true });
       s.listeners.add(change);
     });
