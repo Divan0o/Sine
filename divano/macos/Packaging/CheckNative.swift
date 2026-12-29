@@ -39,6 +39,26 @@ import SwiftUI
     precondition(!CardDraftChoice.isEligibleBot(SineItem(["status":"active","provider":"gemini"])))
     precondition(SineItem(["removed":true]).isRemoved && !SineItem(["removed":"true"]).isRemoved)
     precondition(SineItem(["cardVersion":"1"]).cardVersionInt == 1)
+    for length in [80,81,120,121] {
+      precondition(CardDraftChoice.validLabel(String(repeating:"测", count:length)) == (length <= 120))
+    }
+    precondition(CardDraftChoice.validLabel(String(repeating:"e\u{301}", count:60)))
+    precondition(!CardDraftChoice.validLabel(String(repeating:"e\u{301}", count:61)))
+    precondition(!CardDraftChoice.validLabel("  ") && CardDraftChoice.validLabel("",allowEmpty:true))
+    let id = UUID().uuidString.lowercased()
+    func grant(_ repo:String = "") -> Bool {
+      manager.allowSession(model,id:id,code:"123456",botIds:["worker"],scopes:["read"],budget:1,repo:repo)
+    }
+    precondition(!grant("/tmp") && grant())
+    let failed = manager.lastSentAllowRequestId
+    precondition(manager.receive(SineItem(["requestId":failed,"issue":"短码已过期"])))
+    precondition(manager.allowConfirmed.isEmpty && grant())
+    let success = manager.lastSentAllowRequestId
+    let response:DeskObject = ["enabled":true,"sessions":[["id":id,"active":true,"remaining":1,"botIds":"worker"] as DeskObject]]
+    precondition(!manager.receive(SineItem(["requestId":failed,"management":response])))
+    precondition(manager.allowConfirmed.isEmpty)
+    precondition(manager.receive(SineItem(["requestId":success,"management":response])))
+    precondition(manager.allowConfirmed == success)
     manager.clear()
     precondition(!manager.loaded && !manager.enabled)
     print("PASS local management reply ownership, retired tracks and versioned card kinds")

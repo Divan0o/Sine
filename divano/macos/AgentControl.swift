@@ -31,7 +31,7 @@ enum AgentScope: String, CaseIterable, Identifiable {
 
   var impact: String {
     switch self {
-    case .read: return "仅返回授权内 Bot、任务状态和可用操作摘要。"
+    case .read: return "仅返回授权内 Bot 名称、任务标题、任务状态和可用操作摘要；外部 Agent 服务可能处理这些内容。"
     case .result: return "单独授权：允许读取脱敏结果正文，外部 Agent 服务可能处理该内容。"
     case .draft: return "可创建收件卡或编辑任务草稿，不会直接外发。"
     case .run: return "可发起任务启动请求，模型外发仍须经过 L3 审批。"
@@ -92,6 +92,8 @@ enum AgentScope: String, CaseIterable, Identifiable {
   @Published private(set) var agentBusy = false
   @Published private(set) var agentIssue = ""
   @Published private(set) var agentNotice = ""
+  @Published private(set) var allowConfirmed = ""
+  private(set) var lastSentAllowRequestId = ""
 
   // Bot removal preview/confirmation state.
   @Published private(set) var cancelPreview: SineItem?
@@ -119,6 +121,8 @@ enum AgentScope: String, CaseIterable, Identifiable {
     agentBusy = false
     agentIssue = ""
     agentNotice = ""
+    allowConfirmed = ""
+    lastSentAllowRequestId = ""
     clearRemoval()
     clearCleanup()
   }
@@ -216,6 +220,9 @@ enum AgentScope: String, CaseIterable, Identifiable {
     }
     let requestId = UUID().uuidString.lowercased()
     pending[requestId] = Pending(op: op, botId: botId, generation: generation)
+    if op == .allow {
+      lastSentAllowRequestId = requestId
+    }
     setBusy(true, for: group)
     setIssue("", for: group)
     if op == .previewRemoval {
@@ -233,6 +240,9 @@ enum AgentScope: String, CaseIterable, Identifiable {
     ]
     if !model.send("bot", body) {
       pending.removeValue(forKey: requestId)
+      if op == .allow && lastSentAllowRequestId == requestId {
+        lastSentAllowRequestId = ""
+      }
       setBusy(false, for: group)
       setIssue("无法发送管理请求，请检查本机连接。", for: group)
       return false
@@ -271,7 +281,15 @@ enum AgentScope: String, CaseIterable, Identifiable {
       switch entry.op {
       case .status: agentNotice = "已刷新 Agent 控制状态。"
       case .enable: agentNotice = enabled ? "已开启 Agent 控制。" : "已关闭 Agent 控制。"
-      case .allow: agentNotice = "已允许本次连接。"
+      case .allow:
+        guard requestId == lastSentAllowRequestId, sessions.contains(where: {
+          $0.id == entry.botId && $0.rawBool("active")
+        }) else {
+          agentIssue = "连接已变化，请重新核对状态。"
+          return true
+        }
+        agentNotice = "已允许本次连接。"
+        allowConfirmed = requestId
       case .revoke: agentNotice = "已吊销该连接。"
       case .resolve: agentNotice = "已处理 Agent 请求。"
       default: break
@@ -342,6 +360,11 @@ enum AgentScope: String, CaseIterable, Identifiable {
       agentIssue = "请先勾选读取工作台。"
       return false
     }
+    let trimmedRepo = repo.trimmed
+    if !allowedScopes.contains(AgentScope.project.rawValue) && !trimmedRepo.isEmpty {
+      agentIssue = "未勾选项目协作权限时不能携带仓库目录。"
+      return false
+    }
     let clampedBudget = min(16, max(1, budget))
     let cleanBotIds = Array(Set(botIds.map(\.trimmed).filter { !$0.isEmpty })).sorted()
     let fields: DeskObject = [
@@ -350,9 +373,9 @@ enum AgentScope: String, CaseIterable, Identifiable {
       "botIds": cleanBotIds,
       "scopes": allowedScopes,
       "budget": clampedBudget,
-      "repo": repo.trimmed,
+      "repo": trimmedRepo,
     ]
-    return send(model, op: .allow, fields: fields)
+    return send(model, op: .allow, fields: fields, botId: trimmedId)
   }
 
   func revokeSession(_ model: SineSession, id: String) {
@@ -449,6 +472,7 @@ struct AgentControlSection: View {
   @SineState private var budget = 1
   @SineState private var repo = ""
   @SineState private var confirmAllow = false
+  @SineState private var pendingAllowRequestId = ""
   @SineState private var revokeTarget: SineItem?
   @SineState private var pendingRequest: RequestDecision?
 
@@ -482,7 +506,9 @@ struct AgentControlSection: View {
       && !management.agentBusy
       && !enrollId.trimmed.isEmpty
       && !enrollCode.trimmed.isEmpty
-      && selectedScopes.contains(.read) && (!effectiveBotIds.isEmpty || selectedScopes.contains(.create))
+      && selectedScopes.contains(.read)
+      && (!effectiveBotIds.isEmpty || selectedScopes.contains(.create))
+      && (selectedScopes.contains(.project) || repo.trimmed.isEmpty)
   }
 
   private var allowSummary: String {
@@ -493,18 +519,19 @@ struct AgentControlSection: View {
       .filter { selectedScopes.contains($0) }
       .map { "\($0.title)（\($0.rawValue)）" }
     let lines = [
-      "本次授权有效 10 分钟，断线即失效。只核验本机中继签名，请核对外部 Agent 显示的 ID 和短码。外部服务可能处理授权内容。",
+      "本次授权有效 10 分钟，断线即失效。只核验本机中继签名，请核对外部 Agent 显示的 ID 和短码。外部服务可能处理授权内容（含 Bot 名称、任务标题及状态摘要）。",
       "连接 ID：\(enrollId.trimmed)",
       "配对短码：\(enrollCode.trimmed)",
       "允许的 Bot：" + (botNames.isEmpty ? "未选择" : botNames.joined(separator: "、")),
       "允许的能力：" + scopeLabels.joined(separator: "、"),
       "根任务预算：\(min(16, max(1, budget)))（范围 1–16）",
-      "仓库路径：" + (repo.trimmed.isEmpty ? "未选择（仅文本协作）" : repo.trimmed),
+      "仓库路径：" + (!selectedScopes.contains(.project) || repo.trimmed.isEmpty ? "未选择（仅文本协作）" : repo.trimmed),
     ]
     return lines.joined(separator: "\n")
   }
 
   private func chooseRepo() {
+    guard selectedScopes.contains(.project) else { return }
     let picker = NSOpenPanel()
     picker.canChooseFiles = false
     picker.canChooseDirectories = true
@@ -584,8 +611,7 @@ struct AgentControlSection: View {
           repo: repo
         )
         if ok {
-          enrollId = ""
-          enrollCode = ""
+          pendingAllowRequestId = management.lastSentAllowRequestId
         }
       }
       Button("取消", role: .cancel) {}
@@ -626,6 +652,14 @@ struct AgentControlSection: View {
       Button("取消", role: .cancel) {}
     } message: { decision in
       Text(verbatim: decision.summary)
+    }
+    .onChange(of: enrollId) { _, _ in pendingAllowRequestId = "" }
+    .onChange(of: enrollCode) { _, _ in pendingAllowRequestId = "" }
+    .onChange(of: management.allowConfirmed) { _, confirmed in
+      guard !confirmed.isEmpty, confirmed == pendingAllowRequestId else { return }
+      pendingAllowRequestId = ""
+      enrollId = ""
+      enrollCode = ""
     }
   }
 
@@ -735,7 +769,12 @@ struct AgentControlSection: View {
             isOn: Binding(
               get: { selectedScopes.contains(scope) },
               set: { on in
-                if on { selectedScopes.insert(scope) } else { selectedScopes.remove(scope) }
+                if on {
+                  selectedScopes.insert(scope)
+                } else {
+                  selectedScopes.remove(scope)
+                  if scope == .project { repo = "" }
+                }
               }
             )
           ) {
@@ -767,28 +806,30 @@ struct AgentControlSection: View {
         Spacer()
       }
 
-      VStack(alignment: .leading, spacing: 6) {
-        Text("可选仓库目录（最多一个，仅用于项目协作）")
-          .font(.callout.weight(.medium))
-        HStack(spacing: 8) {
-          Text(verbatim: repo.isEmpty ? "未选择（仅文本协作）" : repo)
-            .font(.system(size: 12, design: repo.isEmpty ? .default : .monospaced))
-            .foregroundStyle(repo.isEmpty ? Ink.sub : Ink.text)
-            .lineLimit(2)
-            .truncationMode(.middle)
-            .textSelection(.enabled)
-          Spacer()
-          Button("选择仓库…") { chooseRepo() }
-            .buttonStyle(QuietButton(hot: true))
-          if !repo.isEmpty {
-            Button("清除") { repo = "" }
-              .buttonStyle(QuietButton())
+      if selectedScopes.contains(.project) {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("可选仓库目录（最多一个，仅用于项目协作）")
+            .font(.callout.weight(.medium))
+          HStack(spacing: 8) {
+            Text(verbatim: repo.isEmpty ? "未选择（仅文本协作）" : repo)
+              .font(.system(size: 12, design: repo.isEmpty ? .default : .monospaced))
+              .foregroundStyle(repo.isEmpty ? Ink.sub : Ink.text)
+              .lineLimit(2)
+              .truncationMode(.middle)
+              .textSelection(.enabled)
+            Spacer()
+            Button("选择仓库…") { chooseRepo() }
+              .buttonStyle(QuietButton(hot: true))
+            if !repo.isEmpty {
+              Button("清除") { repo = "" }
+                .buttonStyle(QuietButton())
+            }
           }
+          Text("影响说明：仅将所选单一仓库路径作为本次连接的授权范围用于项目预览与协作参考；不授予任意路径读写、终端执行或自动外发权限。")
+            .font(.caption)
+            .foregroundStyle(Ink.sub)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        Text("影响说明：仅将所选单一仓库路径作为本次连接的授权范围用于项目预览与协作参考；不授予任意路径读写、终端执行或自动外发权限。")
-          .font(.caption)
-          .foregroundStyle(Ink.sub)
-          .fixedSize(horizontal: false, vertical: true)
       }
 
       HStack {
@@ -814,6 +855,20 @@ struct AgentControlSection: View {
       ForEach(management.sessions) { session in
         let active = session.rawBool("active")
         let expiry = formatExpiry(session)
+        let botIds = session["botIds"]
+          .split(separator: ",")
+          .map { id in
+            let key = String(id).trimmed
+            let name = selectableBots.first(where: { $0.id == key })?["name"] ?? ""
+            return name.isEmpty ? key : name + " · " + String(key.suffix(8))
+          }
+        let repoName = session["repo"].trimmed
+        let remaining = active ? String(session.count("remaining")) : ""
+        let meta = [
+          botIds.isEmpty ? (active ? "Bot: 无" : "") : "Bot: " + botIds.joined(separator: "、"),
+          repoName.isEmpty ? "" : "仓库: " + repoName,
+          remaining.isEmpty ? "" : "剩余预算: \(remaining)",
+        ].filter { !$0.isEmpty }
         HStack(alignment: .top, spacing: 10) {
           VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
@@ -833,6 +888,13 @@ struct AgentControlSection: View {
             )
             .font(.caption)
             .foregroundStyle(Ink.sub)
+            if !meta.isEmpty {
+              Text(verbatim: meta.joined(separator: " · "))
+                .font(.caption)
+                .foregroundStyle(Ink.sub)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
           }
           Spacer()
           if !active && management.enabled {

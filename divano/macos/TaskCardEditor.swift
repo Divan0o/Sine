@@ -50,12 +50,13 @@ extension SineItem {
 }
 
 enum CardDraftChoice {
-  static let maxLabelUTF16 = 80
+  static let maxLabelUTF16 = 120
   static let maxGoalUTF16 = 4096
 
-  static func validLabel(_ raw: String) -> Bool {
+  static func validLabel(_ raw: String, allowEmpty: Bool = false) -> Bool {
     let trimmed = raw.trimmed
-    return !trimmed.isEmpty && trimmed.utf16.count <= maxLabelUTF16
+    if trimmed.isEmpty { return allowEmpty }
+    return trimmed.utf16.count <= maxLabelUTF16
   }
 
   static func validGoal(_ raw: String) -> Bool {
@@ -314,7 +315,7 @@ struct TaskCardCreatorSheet: View {
         .disabled(isCreating)
         .accessibilityIdentifier("card-creator-title")
       if labelTooLong {
-        Text("标题超出长度限制。")
+        Text("标题超出 \(CardDraftChoice.maxLabelUTF16) 个 UTF-16 字符上限。")
           .font(.caption)
           .foregroundStyle(Ink.warning)
       }
@@ -526,7 +527,7 @@ struct TaskCardEditorSheet: View {
       && expectedVersion != nil
       && !versionStale
       && hasChanges
-      && CardDraftChoice.validLabel(trimmedLabel)
+      && CardDraftChoice.validLabel(trimmedLabel, allowEmpty: true)
       && CardDraftChoice.validGoal(trimmedGoal)
   }
 
@@ -560,7 +561,7 @@ struct TaskCardEditorSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         VStack(alignment: .leading, spacing: 6) {
           HStack {
-            Text("标题")
+            Text("标题（可选）")
               .font(.callout.weight(.medium))
               .foregroundStyle(Ink.sub)
             Spacer()
@@ -568,11 +569,16 @@ struct TaskCardEditorSheet: View {
               .font(.caption.monospacedDigit())
               .foregroundStyle(labelTooLong ? Ink.warning : Ink.sub)
           }
-          TextField("卡片标题", text: $label)
+          TextField("卡片标题（可留空）", text: $label)
             .sineField()
             .focused($titleFocused)
             .disabled(isSaving)
             .accessibilityIdentifier("card-editor-title")
+          if labelTooLong {
+            Text("标题超出 \(CardDraftChoice.maxLabelUTF16) 个 UTF-16 字符上限。")
+              .font(.caption)
+              .foregroundStyle(Ink.warning)
+          }
         }
 
         VStack(alignment: .leading, spacing: 6) {
@@ -590,6 +596,11 @@ struct TaskCardEditorSheet: View {
             .sineField()
             .disabled(isSaving)
             .accessibilityIdentifier("card-editor-goal")
+          if goalTooLong {
+            Text("目标描述超出 \(CardDraftChoice.maxGoalUTF16) 字符上限。")
+              .font(.caption)
+              .foregroundStyle(Ink.warning)
+          }
         }
 
         if expectedVersion == nil {
