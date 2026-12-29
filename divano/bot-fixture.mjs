@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
+import * as NodeTimersPromises from "node:timers/promises";
 import { dispatchCode } from "../apps/sine/src/bot/codeJob.ts";
 import { BotEngine } from "../apps/sine/src/bot/orchestrator.ts";
 import { decide } from "../apps/sine/src/bot/approvals.ts";
@@ -28,6 +29,34 @@ NodeTest.before(() => {
 NodeTest.after(() => {
   if (native) NodeFS.rmSync(native, { recursive: true, force: true });
 });
+export function fixtureExchange() {
+  return nativeExchange(NodePath.join(native, "SineRename"));
+}
+// Opt-in measurements only. The regression assertion uses SQL counts, not timings.
+export async function measureCleanupPreview(preview) {
+  global.gc?.();
+  const before = process.memoryUsage();
+  const start = performance.now();
+  const nextTurn = NodeTimersPromises.scheduler.yield().then(() => performance.now() - start);
+  const result = preview();
+  const ms = performance.now() - start;
+  const used = process.memoryUsage();
+  const delay = await nextTurn;
+  global.gc?.();
+  console.log(
+    JSON.stringify({
+      count: result.plan.items.length,
+      queries: result.queries,
+      ms,
+      delay,
+      rssDelta: used.rss - before.rss,
+      heapDelta: used.heapUsed - before.heapUsed,
+      afterGc: process.memoryUsage().heapUsed,
+      wire: Buffer.byteLength(JSON.stringify(result.plan)),
+    }),
+  );
+  return result;
+}
 function fixture(t, cliHome = false) {
   const root = NodeFS.mkdtempSync(
     NodePath.join(
@@ -62,7 +91,7 @@ function fixture(t, cliHome = false) {
   };
   const open = () => {
     const engine = new BotEngine(home, provider, () => f.now);
-    engine.exchangeMemory = nativeExchange(NodePath.join(native, "SineRename"));
+    engine.exchangeMemory = fixtureExchange();
     return engine;
   };
   let e = open();

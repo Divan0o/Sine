@@ -15,6 +15,7 @@ import {
   planCleanup,
   planDestruction,
   reconcileCleanup,
+  restoreFromPlan,
   restoreQuarantined,
 } from "../apps/sine/src/bot/retiredCleanup.ts";
 
@@ -22,6 +23,12 @@ function isTrustedError(err) {
   return err instanceof Error && knownIssues.includes(err.message);
 }
 
+import { fixtureExchange, measureCleanupPreview } from "./bot-fixture.mjs";
+let exchange;
+NodeTest.before(async () => {
+  exchange = fixtureExchange();
+  await exchange.prepare();
+});
 function makeSandbox(t) {
   const root = NodeFS.mkdtempSync(
     NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "sine-retired-"),
@@ -42,6 +49,7 @@ function makeSandbox(t) {
     }),
   };
   const engine = new BotEngine(root, provider, () => now);
+  engine.exchangeMemory = exchange;
   engine.s.db.exec(cleanupSchema);
   t.after(() => {
     engine.close();
@@ -576,5 +584,539 @@ NodeTest.test(
     await confirm(await plan("quarantine"));
     NodeAssert.equal((await confirm(await plan("destroy"))).processed, 1);
     NodeAssert.equal((await plan("restore")).items.length, 0);
+  },
+);
+
+NodeTest.test(
+  "blocks jobs with expired, revoked, or rejected approval tickets without actions and never cascades deletes",
+  (t) => {
+    const s = makeSandbox(t);
+    const { engine } = s;
+    const g = s.addGeminiBot();
+    const addTicket = (botId, jobId, status) => {
+      const ticketId = NodeCrypto.randomUUID();
+      engine.s.run(
+        `INSERT INTO approval_tickets(ticket_id,job_id,bot_id,risk_level,action_kind,title,rationale,payload_json,payload_sha256,preview_json,options_json,status,decision_token,auth_generation,expires_at,created_at)
+        VALUES(?,?,?,'L3','provider.send','测试','测试','{}',?,'{}','[]',?,?,1,?,?)`,
+        ticketId,
+        jobId,
+        botId,
+        hash("{}"),
+        status,
+        NodeCrypto.randomUUID(),
+        s.now + 60000,
+        s.now,
+      );
+      return ticketId;
+    };
+
+    const ticketCases = [];
+    for (const status of ["expired", "revoked", "rejected"]) {
+      const job = s.addJob(g.botId, g.vaultPath, { status: "completed" });
+      const ticketId = addTicket(g.botId, job.jobId, status);
+      ticketCases.push({ status, jobId: job.jobId, ticketId });
+      NodeAssert.equal(
+        engine.s.get("SELECT count(*) n FROM action_executions WHERE job_id=?", job.jobId).n,
+        0,
+      );
+    }
+    const cleanJob = s.addJob(g.botId, g.vaultPath, { status: "cancelled" });
+
+    const plan = planCleanup(engine, g.botId);
+    for (const tc of ticketCases) {
+      const item = plan.items.find((i) => i.id === `job:${tc.jobId}`);
+      NodeAssert.ok(item, `expected item for ${tc.status} ticket job`);
+      NodeAssert.ok(item.blocked.includes("审批"), `expected ${tc.status} ticket job blocked`);
+      NodeAssert.throws(
+        () => confirmCleanup(engine, g.botId, plan.digest, [item.id]),
+        isTrustedError,
+      );
+    }
+
+    // Deleting an unrelated clean job never removes ticket jobs or approval tickets.
+    const cleanItem = plan.items.find((i) => i.id === `job:${cleanJob.jobId}`);
+    NodeAssert.ok(cleanItem && cleanItem.blocked === "");
+    const cleanReport = confirmCleanup(engine, g.botId, plan.digest, [cleanItem.id]);
+    NodeAssert.deepEqual(cleanReport.processed, [
+      { id: cleanItem.id, state: "deleted", reason: "" },
+    ]);
+    NodeAssert.equal(
+      engine.s.get("SELECT 1 FROM job_runs WHERE job_id=?", cleanJob.jobId),
+      undefined,
+    );
+    for (const tc of ticketCases) {
+      NodeAssert.ok(engine.s.get("SELECT 1 FROM job_runs WHERE job_id=?", tc.jobId));
+      NodeAssert.ok(engine.s.get("SELECT 1 FROM approval_tickets WHERE ticket_id=?", tc.ticketId));
+      NodeAssert.equal(
+        engine.s.get("SELECT count(*) n FROM action_executions WHERE job_id=?", tc.jobId).n,
+        0,
+      );
+    }
+    NodeAssert.deepEqual(engine.s.all("PRAGMA foreign_key_check"), []);
+
+    // A ticket appearing after planning blocks deletion instead of FK-cascading.
+    const raceJob = s.addJob(g.botId, g.vaultPath, { status: "cancelled" });
+    const racePlan = planCleanup(engine, g.botId);
+    const raceItem = racePlan.items.find((i) => i.id === `job:${raceJob.jobId}`);
+    NodeAssert.ok(raceItem && raceItem.blocked === "");
+    let raceTicketId = "";
+    const origEvent = engine.s.event;
+    engine.s.event = function (...args) {
+      if (args[2] === "cleanup_planned" && !raceTicketId) {
+        raceTicketId = addTicket(g.botId, raceJob.jobId, "expired");
+      }
+      return origEvent.apply(this, args);
+    };
+    let raceReport;
+    try {
+      raceReport = confirmCleanup(engine, g.botId, racePlan.digest, [raceItem.id]);
+    } finally {
+      engine.s.event = origEvent;
+    }
+    NodeAssert.ok(raceTicketId);
+    NodeAssert.equal(raceReport.processed.length, 0);
+    NodeAssert.ok(raceReport.blocked.some((b) => b.id === raceItem.id));
+    NodeAssert.ok(engine.s.get("SELECT 1 FROM job_runs WHERE job_id=?", raceJob.jobId));
+    NodeAssert.ok(engine.s.get("SELECT 1 FROM approval_tickets WHERE ticket_id=?", raceTicketId));
+    NodeAssert.deepEqual(engine.s.all("PRAGMA foreign_key_check"), []);
+  },
+);
+
+NodeTest.test(
+  "restoreFromPlan restores the older quarantined batch when the same path appears in two batches",
+  async (t) => {
+    const s = makeSandbox(t);
+    const { engine } = s;
+    const g = s.addGeminiBot();
+    const qRoot = NodePath.join(engine.s.root, QUARANTINE_DIR_NAME);
+    const dupPath = NodePath.join(g.vaultPath, "dup.txt");
+
+    NodeFS.writeFileSync(dupPath, "older-batch-bytes", { mode: 0o600 });
+    const olderIno = NodeFS.lstatSync(dupPath, { bigint: true }).ino;
+    const plan1 = planCleanup(engine, g.botId);
+    const item1 = plan1.items.find((i) => i.label.includes("dup.txt"));
+    NodeAssert.ok(item1 && item1.blocked === "");
+    const report1 = confirmCleanup(engine, g.botId, plan1.digest, [item1.id]);
+    NodeAssert.equal(report1.processed[0].state, "quarantined");
+    const olderBlobPath = NodePath.join(qRoot, report1.planId, item1.id.slice(5) + ".blob");
+
+    NodeFS.writeFileSync(dupPath, "newer-batch-bytes", { mode: 0o600 });
+    const newerIno = NodeFS.lstatSync(dupPath, { bigint: true }).ino;
+    const plan2 = planCleanup(engine, g.botId);
+    const item2 = plan2.items.find((i) => i.id === item1.id);
+    NodeAssert.ok(item2 && item2.blocked === "");
+    const report2 = confirmCleanup(engine, g.botId, plan2.digest, [item2.id]);
+    NodeAssert.equal(report2.processed[0].state, "quarantined");
+    const newerBlobPath = NodePath.join(qRoot, report2.planId, item2.id.slice(5) + ".blob");
+
+    NodeAssert.notEqual(report1.planId, report2.planId);
+    NodeAssert.equal(NodeFS.existsSync(dupPath), false);
+
+    const dPlan = planDestruction(engine, g.botId);
+    const olderQId = `qfile:${hash(`${report1.planId}:${item1.id}`)}`;
+    const newerQId = `qfile:${hash(`${report2.planId}:${item2.id}`)}`;
+    NodeAssert.equal(dPlan.items.length, 2);
+    const olderEntry = dPlan.items.find((i) => i.id === olderQId);
+    const newerEntry = dPlan.items.find((i) => i.id === newerQId);
+    NodeAssert.ok(olderEntry && olderEntry.blocked === "");
+    NodeAssert.ok(newerEntry && newerEntry.blocked === "");
+
+    NodeAssert.throws(
+      () => restoreFromPlan(engine, g.botId, "0".repeat(64), olderEntry.id),
+      isTrustedError,
+    );
+    NodeAssert.throws(
+      () => restoreFromPlan(engine, g.botId, dPlan.digest, "qfile:" + "0".repeat(64)),
+      isTrustedError,
+    );
+
+    const restored = restoreFromPlan(engine, g.botId, dPlan.digest, olderEntry.id);
+    NodeAssert.equal(restored.state, "restored");
+    NodeAssert.equal(restored.itemId, item1.id);
+    NodeAssert.equal(NodeFS.readFileSync(dupPath, "utf8"), "older-batch-bytes");
+    NodeAssert.equal(NodeFS.lstatSync(dupPath, { bigint: true }).ino, olderIno);
+    NodeAssert.equal(NodeFS.existsSync(olderBlobPath), false);
+    NodeAssert.equal(NodeFS.existsSync(newerBlobPath), true);
+    NodeAssert.equal(NodeFS.readFileSync(newerBlobPath, "utf8"), "newer-batch-bytes");
+    NodeAssert.equal(NodeFS.lstatSync(newerBlobPath, { bigint: true }).ino, newerIno);
+    NodeAssert.equal(
+      engine.s.get(
+        "SELECT state FROM cleanup_items WHERE plan_id=? AND item_id=?",
+        report1.planId,
+        item1.id,
+      ).state,
+      "restored",
+    );
+    NodeAssert.equal(
+      engine.s.get(
+        "SELECT state FROM cleanup_items WHERE plan_id=? AND item_id=?",
+        report2.planId,
+        item2.id,
+      ).state,
+      "quarantined",
+    );
+    NodeAssert.equal(
+      engine.s.get("SELECT count(*) n FROM cleanup_locks WHERE bot_id=?", g.botId).n,
+      0,
+    );
+
+    // Stale digest and colliding restore of the newer batch are both refused.
+    NodeAssert.throws(
+      () => restoreFromPlan(engine, g.botId, dPlan.digest, newerEntry.id),
+      isTrustedError,
+    );
+    const dPlanAfter = planDestruction(engine, g.botId);
+    NodeAssert.equal(dPlanAfter.items.length, 1);
+    NodeAssert.equal(dPlanAfter.items[0].id, newerQId);
+    NodeAssert.throws(
+      () => restoreFromPlan(engine, g.botId, dPlanAfter.digest, newerQId),
+      isTrustedError,
+    );
+    NodeAssert.equal(NodeFS.readFileSync(dupPath, "utf8"), "older-batch-bytes");
+    NodeAssert.equal(NodeFS.readFileSync(newerBlobPath, "utf8"), "newer-batch-bytes");
+  },
+);
+
+NodeTest.test(
+  "confirmDestruction interrupted after destroy_planned commit reconciles intact blob, denies repeated stale unlock, and refuses missing source binding",
+  (t) => {
+    const s = makeSandbox(t);
+    const { engine } = s;
+    const qRoot = NodePath.join(engine.s.root, QUARANTINE_DIR_NAME);
+
+    const quarantineAndInterruptDestroy = (fileName, content) => {
+      const g = s.addGeminiBot();
+      const filePath = NodePath.join(g.vaultPath, fileName);
+      NodeFS.writeFileSync(filePath, content, { mode: 0o600 });
+      const origIno = NodeFS.lstatSync(filePath, { bigint: true }).ino;
+      const qPlan = planCleanup(engine, g.botId);
+      const qItem = qPlan.items.find((i) => i.label.includes(fileName));
+      NodeAssert.ok(qItem && qItem.blocked === "");
+      const qReport = confirmCleanup(engine, g.botId, qPlan.digest, [qItem.id]);
+      NodeAssert.equal(qReport.processed[0].state, "quarantined");
+      const blobPath = NodePath.join(qRoot, qReport.planId, qItem.id.slice(5) + ".blob");
+
+      const dPlan = planDestruction(engine, g.botId);
+      NodeAssert.equal(dPlan.items.length, 1);
+      const origTx = engine.s.tx;
+      const origEvent = engine.s.event;
+      let threwAfterCommit = false;
+      engine.s.tx = function (fn) {
+        let sawDestroyPlanned = false;
+        engine.s.event = function (...args) {
+          if (args[2] === "destroy_planned") sawDestroyPlanned = true;
+          return origEvent.apply(this, args);
+        };
+        let result;
+        try {
+          result = origTx.call(this, fn);
+        } finally {
+          engine.s.event = origEvent;
+        }
+        if (sawDestroyPlanned && !threwAfterCommit) {
+          threwAfterCommit = true;
+          throw new Error("simulated crash after destroy_planned commit");
+        }
+        return result;
+      };
+      try {
+        NodeAssert.throws(
+          () => confirmDestruction(engine, g.botId, dPlan.digest, [dPlan.items[0].id]),
+          /simulated crash after destroy_planned commit/,
+        );
+      } finally {
+        engine.s.tx = origTx;
+        engine.s.event = origEvent;
+      }
+      NodeAssert.equal(threwAfterCommit, true);
+      const lock = engine.s.get("SELECT plan_id FROM cleanup_locks WHERE bot_id=?", g.botId);
+      NodeAssert.ok(lock);
+      NodeAssert.notEqual(lock.plan_id, qReport.planId);
+      return {
+        botId: g.botId,
+        sourcePlanId: qReport.planId,
+        sourceItemId: qItem.id,
+        destroyPlanId: lock.plan_id,
+        dPlan,
+        blobPath,
+        origIno,
+        content,
+      };
+    };
+
+    // Case 1: Reconcile across source plan ID lock preserves blob and denies repeated stale unlock.
+    const c1 = quarantineAndInterruptDestroy("keep-me.txt", "destroy-interrupted-bytes");
+    NodeAssert.equal(
+      engine.s.get(
+        "SELECT state FROM cleanup_items WHERE plan_id=? AND item_id=?",
+        c1.sourcePlanId,
+        c1.sourceItemId,
+      ).state,
+      "destroying",
+    );
+    NodeAssert.equal(NodeFS.readFileSync(c1.blobPath, "utf8"), c1.content);
+    NodeAssert.equal(NodeFS.lstatSync(c1.blobPath, { bigint: true }).ino, c1.origIno);
+    NodeAssert.throws(
+      () => confirmDestruction(engine, c1.botId, c1.dPlan.digest, [c1.dPlan.items[0].id]),
+      isTrustedError,
+    );
+
+    const resume = planCleanup(engine, c1.botId);
+    NodeAssert.equal(resume.items.length, 1);
+    NodeAssert.equal(resume.items[0].id, `reconcile:${c1.destroyPlanId}`);
+    NodeAssert.throws(
+      () => confirmCleanup(engine, c1.botId, resume.digest, [c1.sourceItemId]),
+      isTrustedError,
+    );
+    NodeAssert.throws(
+      () => confirmCleanup(engine, c1.botId, "0".repeat(64), [resume.items[0].id]),
+      isTrustedError,
+    );
+
+    const rec = confirmCleanup(engine, c1.botId, resume.digest, [resume.items[0].id]);
+    NodeAssert.equal(rec.planId, c1.destroyPlanId);
+    NodeAssert.equal(rec.phase, "reconcile");
+    NodeAssert.equal(rec.processed.length, 0);
+    NodeAssert.equal(rec.needsReconcile.length, 0);
+    NodeAssert.equal(rec.retained.length, 1);
+    NodeAssert.equal(rec.retained[0].state, "quarantined");
+    NodeAssert.equal(NodeFS.readFileSync(c1.blobPath, "utf8"), c1.content);
+    NodeAssert.equal(NodeFS.lstatSync(c1.blobPath, { bigint: true }).ino, c1.origIno);
+    NodeAssert.equal(
+      engine.s.get("SELECT count(*) n FROM cleanup_locks WHERE bot_id=?", c1.botId).n,
+      0,
+    );
+    NodeAssert.equal(
+      engine.s.get(
+        "SELECT state FROM cleanup_items WHERE plan_id=? AND item_id=?",
+        c1.sourcePlanId,
+        c1.sourceItemId,
+      ).state,
+      "quarantined",
+    );
+    NodeAssert.equal(
+      engine.s.get("SELECT state FROM cleanup_plans WHERE plan_id=?", c1.destroyPlanId).state,
+      "partial",
+    );
+
+    // Repeated stale unlock attempts must be denied.
+    NodeAssert.throws(
+      () => confirmCleanup(engine, c1.botId, resume.digest, [resume.items[0].id]),
+      isTrustedError,
+    );
+    NodeAssert.throws(() => reconcileCleanup(engine, c1.botId), isTrustedError);
+    NodeAssert.equal(NodeFS.readFileSync(c1.blobPath, "utf8"), c1.content);
+    NodeAssert.equal(
+      engine.s.get("SELECT count(*) n FROM cleanup_locks WHERE bot_id=?", c1.botId).n,
+      0,
+    );
+
+    // Case 2: Missing source binding in the locked destroy plan refuses unlock.
+    const c2 = quarantineAndInterruptDestroy("binding-check.txt", "binding-required-bytes");
+    const origSelected = engine.s.get(
+      "SELECT selected_json FROM cleanup_plans WHERE plan_id=?",
+      c2.destroyPlanId,
+    ).selected_json;
+    const [binding] = JSON.parse(origSelected);
+    for (const badSelected of [
+      [{ id: binding.id, sourceItemId: binding.sourceItemId, pin: binding.pin }],
+      [{ id: binding.id, sourcePlanId: binding.sourcePlanId, pin: binding.pin }],
+      [{ id: binding.id, sourcePlanId: binding.sourcePlanId, sourceItemId: binding.sourceItemId }],
+      [
+        {
+          id: binding.id,
+          sourcePlanId: NodeCrypto.randomUUID(),
+          sourceItemId: binding.sourceItemId,
+          pin: binding.pin,
+        },
+      ],
+      [],
+    ]) {
+      engine.s.run(
+        "UPDATE cleanup_plans SET selected_json=? WHERE plan_id=?",
+        JSON.stringify(badSelected),
+        c2.destroyPlanId,
+      );
+      NodeAssert.throws(() => planCleanup(engine, c2.botId), isTrustedError);
+      NodeAssert.throws(() => reconcileCleanup(engine, c2.botId), isTrustedError);
+      NodeAssert.equal(
+        engine.s.get("SELECT count(*) n FROM cleanup_locks WHERE bot_id=?", c2.botId).n,
+        1,
+      );
+      NodeAssert.equal(NodeFS.readFileSync(c2.blobPath, "utf8"), c2.content);
+    }
+
+    // Restoring the intact source binding allows safe reconciliation without deleting the blob.
+    engine.s.run(
+      "UPDATE cleanup_plans SET selected_json=? WHERE plan_id=?",
+      origSelected,
+      c2.destroyPlanId,
+    );
+    const rec2 = reconcileCleanup(engine, c2.botId);
+    NodeAssert.equal(rec2.retained.length, 1);
+    NodeAssert.equal(rec2.retained[0].state, "quarantined");
+    NodeAssert.equal(NodeFS.readFileSync(c2.blobPath, "utf8"), c2.content);
+    NodeAssert.equal(
+      engine.s.get("SELECT count(*) n FROM cleanup_locks WHERE bot_id=?", c2.botId).n,
+      0,
+    );
+  },
+);
+
+NodeTest.test(
+  "recovery spans two quarantine batches and the last unlink before its receipt",
+  (t) => {
+    const s = makeSandbox(t),
+      { engine: e } = s,
+      g = s.addGeminiBot(),
+      db = e.s;
+    const ids = [];
+    for (const name of ["a.md", "b.md"]) {
+      NodeFS.writeFileSync(NodePath.join(g.vaultPath, name), name, { mode: 0o600 });
+      const plan = planCleanup(e, g.botId);
+      const item = plan.items.find((x) => x.id.startsWith("file:") && !x.blocked);
+      const batch = confirmCleanup(e, g.botId, plan.digest, [item.id]);
+      ids.push(batch.planId);
+    }
+    NodeAssert.notEqual(ids[0], ids[1]);
+    const plan = planDestruction(e, g.botId);
+    NodeAssert.equal(plan.items.length, 2);
+    const run = db.run;
+    let receipts = 0;
+    db.run = function (sql, ...args) {
+      if (sql.includes("SET state='destroyed'")) receipts++;
+      if (receipts === 2) throw new Error("offline receipt");
+      return run.call(this, sql, ...args);
+    };
+    try {
+      NodeAssert.throws(
+        () =>
+          confirmDestruction(
+            e,
+            g.botId,
+            plan.digest,
+            plan.items.map((x) => x.id),
+          ),
+        /offline receipt/,
+      );
+    } finally {
+      db.run = run;
+    }
+    NodeAssert.equal(receipts, 2);
+    NodeAssert.equal(db.get("select count(*) n from cleanup_locks").n, 1);
+    const report = reconcileCleanup(e, g.botId);
+    NodeAssert.equal(report.needsReconcile.length, 0);
+    NodeAssert.equal(db.get("select count(*) n from cleanup_items where state='destroyed'").n, 2);
+    NodeAssert.equal(db.get("select count(*) n from cleanup_locks").n, 0);
+    NodeAssert.throws(() => reconcileCleanup(e, g.botId), isTrustedError);
+  },
+);
+NodeTest.test(
+  "restore intent survives a crash after moving back but before the database receipt",
+  (t) => {
+    const s = makeSandbox(t),
+      { engine: e } = s,
+      g = s.addGeminiBot(),
+      db = e.s;
+    const file = NodePath.join(g.vaultPath, "pending.md");
+    NodeFS.writeFileSync(file, "same", { mode: 0o600 });
+    const p = planCleanup(e, g.botId);
+    confirmCleanup(e, g.botId, p.digest, [p.items.find((x) => x.id.startsWith("file:")).id]);
+    const q = planDestruction(e, g.botId);
+    const run = db.run;
+    db.run = function (sql, ...args) {
+      if (sql.includes("SET state='restored'")) throw new Error("interrupted restore");
+      return run.call(this, sql, ...args);
+    };
+    try {
+      NodeAssert.throws(
+        () => restoreFromPlan(e, g.botId, q.digest, q.items[0].id),
+        /interrupted restore/,
+      );
+    } finally {
+      db.run = run;
+    }
+    NodeAssert.equal(db.get("SELECT count(*) n FROM cleanup_locks").n, 1);
+    NodeAssert.equal(reconcileCleanup(e, g.botId).needsReconcile.length, 0);
+    NodeAssert.equal(db.get("SELECT count(*) n FROM cleanup_locks").n, 0);
+    NodeAssert.equal(db.get("SELECT count(*) n FROM cleanup_items WHERE state='restored'").n, 1);
+    NodeAssert.equal(NodeFS.readFileSync(file, "utf8"), "same");
+  },
+);
+NodeTest.test("cleanup savepoint rejects hidden changes even with equal row counts", (t) => {
+  const s = makeSandbox(t),
+    { engine: e } = s,
+    g = s.addGeminiBot(),
+    other = s.addGeminiBot(),
+    db = e.s;
+  const j = s.addJob(g.botId, g.vaultPath, { status: "cancelled" });
+  const original = db.get("select display_name from bots where bot_id=?", other.botId);
+  db.db.exec(
+    "CREATE TEMP TRIGGER simulate_unexpected_cleanup_write AFTER DELETE ON job_runs BEGIN UPDATE bots SET display_name='unexpected'; END",
+  );
+  const p = planCleanup(e, g.botId);
+  const r = confirmCleanup(e, g.botId, p.digest, ["job:" + j.jobId]);
+  NodeAssert.equal(r.processed.length, 0);
+  NodeAssert.equal(r.blocked.length, 1);
+  NodeAssert.ok(db.get("SELECT 1 FROM job_runs WHERE job_id=?", j.jobId));
+  NodeAssert.deepEqual(
+    db.get("select display_name from bots where bot_id=?", other.botId),
+    original,
+  );
+});
+
+NodeTest.test(
+  "preview dependency queries stay bounded with legacy UUID escapes and unrelated histories",
+  async (t) => {
+    const sandbox = makeSandbox(t),
+      { engine: e, codexBotId, codexVault, addJob } = sandbox;
+    const { botId, vaultPath } = sandbox.addGeminiBot(),
+      { s } = e;
+    const heavy = process.env.SINE_CLEANUP_BENCH === "1";
+    const count = heavy ? 500 : 25,
+      other = heavy ? 5000 : 90;
+    const target = addJob(botId, vaultPath, { createDir: false });
+    const source = addJob(codexBotId, codexVault, { providerId: "codex", createDir: false });
+    s.run(
+      "UPDATE job_runs SET scope_json=? WHERE job_id=?",
+      JSON.stringify({ ref: target.jobId }).replaceAll("-", "\\u002d"),
+      source.jobId,
+    );
+    const preview = () => {
+      const prepare = s.db.prepare;
+      let queries = 0;
+      s.db.prepare = function (...args) {
+        queries++;
+        return prepare.apply(this, args);
+      };
+      try {
+        return { plan: planCleanup(e, botId), queries };
+      } finally {
+        s.db.prepare = prepare;
+      }
+    };
+    const sample = async () => {
+      const { plan, queries } = heavy ? await measureCleanupPreview(preview) : preview();
+      NodeAssert.match(plan.items.find((x) => x.id === "job:" + target.jobId).blocked, /证据引用/u);
+      return queries;
+    };
+    const first = await sample();
+    s.tx(() => {
+      for (let i = 1; i < count; i++) addJob(botId, vaultPath, { createDir: false });
+      for (let i = 1; i < other; i++)
+        addJob(codexBotId, codexVault, { providerId: "codex", createDir: false });
+      s.run(
+        "UPDATE job_runs SET scope_json=? WHERE job_id<>?",
+        JSON.stringify({ sample: "x".repeat(1024) }),
+        source.jobId,
+      );
+    });
+    if (heavy)
+      NodeFS.writeFileSync(
+        NodePath.join(vaultPath, "sample.md"),
+        Buffer.alloc(8 * 1024 * 1024, 65),
+        { mode: 0o600 },
+      );
+    for (let i = 0; i < (heavy ? 5 : 1); i++) NodeAssert.ok((await sample()) <= first + 5);
   },
 );

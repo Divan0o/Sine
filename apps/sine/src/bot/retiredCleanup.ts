@@ -1,4 +1,6 @@
 import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
+import { canonical as canonicalStringify } from "./guards.ts";
+import { terminalStatus } from "./domain.ts";
 import { hasAttachmentTable } from "./attachments.ts";
 import {
   hash,
@@ -225,8 +227,7 @@ type NonTargetCounts = {
 };
 
 const MAX_DIR_ENTRIES = 256;
-const TERMINAL_JOB_STATUSES = new Set(["completed", "cancelled", "failed", "expired"]);
-const ACTIVE_ACTION_STATUSES = new Set(["executing", "outcome_unknown", "pending_exec"]);
+
 const PLAN_DOMAIN = "sine-retired-cleanup-v1";
 const DESTROY_DOMAIN = "sine-retired-destroy-v1";
 const VAULT_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/u;
@@ -324,28 +325,6 @@ function sameCounts(a: NonTargetCounts, b: NonTargetCounts): boolean {
   );
 }
 
-function canonicalStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(canonicalStringify).join(",") + "]";
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  return (
-    "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalStringify(record[k])).join(",") + "}"
-  );
-}
-
-function readFormEvidenceTexts(s: BotStore): string[] {
-  if (!hasTable(s, "form_evidence")) return [];
-  const rows = s.all<Record<string, unknown>>("SELECT * FROM form_evidence");
-  const texts: string[] = [];
-  for (const row of rows) {
-    for (const val of Object.values(row)) {
-      if (typeof val === "string") texts.push(val);
-    }
-  }
-  return texts;
-}
-
 function resolveVaultReadOnly(
   s: BotStore,
   bot: BotRow,
@@ -411,247 +390,126 @@ function resolveVaultReadOnly(
   return { path: vaultPath, pin, blocker: "" };
 }
 
-function collectJobBlockers(
-  s: BotStore,
-  bot: BotRow,
-  job: JobRow,
-  allBotJobIds: ReadonlySet<string>,
-  otherJobs: readonly JobRow[],
-  trials: readonly {
-    trial_id: string;
-    root_job_id: string;
-    ref_job_id: string | null;
-    candidate_ids_json: string;
-    bot_id: string;
-  }[],
-  skills: readonly {
-    skill_id: string;
-    bot_id: string | null;
-    created_from_job_id: string | null;
-  }[],
-  evidenceTexts: readonly string[],
-  hasAttachments: boolean,
-  hasProjectTables: boolean,
-  hasFormTables: boolean,
-  hasCardTables: boolean,
-): { reason: string; category: CleanupCategory } {
-  if (!TERMINAL_JOB_STATUSES.has(job.status)) {
-    return { reason: "任务尚未终结，禁止清理", category: "unresolved_dep" };
+// One read pass per relation. No per-task scans of all other jobs or evidence.
+function cleanupIndex(s: BotStore, botId: string, ids: ReadonlySet<string>) {
+  type Reason = { reason: string; category: CleanupCategory };
+  const blocked = new Map<string, Reason>();
+  const actions = new Map<string, number>(),
+    tickets = new Map<string, number>();
+  const block = (id: unknown, reason: string, category: CleanupCategory = "retain_evidence") => {
+    if (typeof id === "string" && ids.has(id) && !blocked.has(id))
+      blocked.set(id, { reason, category });
+  };
+  if (!ids.size) return { blocked, actions, tickets };
+  for (const [table, map, reason] of [
+    ["action_executions", actions, "保留动作回执与防重依据"],
+    ["approval_tickets", tickets, "保留审批授权记录（包括已过期、拒绝或撤销的审批）"],
+  ] as const) {
+    for (const { id, n } of s.all<{ id: string; n: number }>(
+      `SELECT job_id id,count(*) n FROM ${table} WHERE job_id IN (SELECT job_id FROM job_runs WHERE bot_id=?) GROUP BY job_id`,
+      botId,
+    )) {
+      map.set(id, n);
+      block(id, reason);
+    }
   }
-  const actions = s.all<{
-    action_id: string;
-    status: string;
-    receipt_json: string | null;
-  }>("SELECT action_id, status, receipt_json FROM action_executions WHERE job_id=?", job.job_id);
-  if (actions.some((a) => a.status === "executing" || a.status === "outcome_unknown")) {
-    return { reason: "存在未核对或执行中的外部动作", category: "unresolved_dep" };
-  }
-  if (actions.some((a) => ACTIVE_ACTION_STATUSES.has(a.status))) {
-    return { reason: "存在待执行动作，禁止清理", category: "unresolved_dep" };
-  }
-  if (actions.length > 0) {
-    return { reason: "保留动作回执与防重依据", category: "retain_evidence" };
-  }
-
-  const tickets = s.all<{ status: string; decided_via: string | null }>(
-    "SELECT status, decided_via FROM approval_tickets WHERE job_id=?",
-    job.job_id,
+  const mark = (query: string, reason: string, category: CleanupCategory = "retain_evidence") => {
+    for (const { id } of s.db.prepare(query).iterate()) block(id, reason, category);
+  };
+  mark("SELECT job_id id FROM runlog_entries", "保留运行日志证据");
+  if (hasAttachmentTable(s))
+    mark("SELECT job_id id FROM job_attachments", "存在关联附件，暂缓清理");
+  mark(
+    "SELECT from_job_id id FROM handoff_edges UNION ALL SELECT to_job_id FROM handoff_edges",
+    "存在委派记录（含跨 Bot），禁止清理",
+    "shared_disconnect",
   );
-  if (
-    tickets.some(
-      (t) =>
-        t.status === "pending" ||
-        t.status === "approved" ||
-        t.status === "modified" ||
-        t.status === "conflict",
-    )
-  ) {
-    return { reason: "保留审批授权记录", category: "retain_evidence" };
-  }
-
-  if (s.get("SELECT 1 FROM runlog_entries WHERE job_id=?", job.job_id)) {
-    return { reason: "保留运行日志证据", category: "retain_evidence" };
-  }
-
-  if (hasAttachments && s.get("SELECT 1 FROM job_attachments WHERE job_id=?", job.job_id)) {
-    return { reason: "存在关联附件，暂缓清理", category: "retain_evidence" };
-  }
-
-  const crossHandoff = s.get<{ from_bot_id: string; to_bot_id: string }>(
-    `SELECT from_bot_id, to_bot_id FROM handoff_edges
-     WHERE (from_job_id=? OR to_job_id=?) AND (from_bot_id<>? OR to_bot_id<>?) LIMIT 1`,
-    job.job_id,
-    job.job_id,
-    bot.bot_id,
-    bot.bot_id,
+  mark(
+    "SELECT upstream id FROM task_links UNION ALL SELECT downstream FROM task_links",
+    "存在任务引用（含跨 Bot），禁止清理",
+    "shared_disconnect",
   );
-  if (crossHandoff) {
-    return { reason: "存在跨 Bot 委派记录，禁止清理", category: "shared_disconnect" };
-  }
-  if (
-    s.get(
-      "SELECT 1 FROM handoff_edges WHERE from_job_id=? OR to_job_id=? LIMIT 1",
-      job.job_id,
-      job.job_id,
-    )
-  ) {
-    return { reason: "存在委派关联记录，禁止直接删除", category: "unresolved_dep" };
-  }
-
-  const crossLink = s.get<{ upstream: string; downstream: string }>(
-    `SELECT l.upstream, l.downstream FROM task_links l
-     JOIN job_runs u ON u.job_id=l.upstream
-     JOIN job_runs d ON d.job_id=l.downstream
-     WHERE (l.upstream=? OR l.downstream=?) AND (u.bot_id<>? OR d.bot_id<>?) LIMIT 1`,
-    job.job_id,
-    job.job_id,
-    bot.bot_id,
-    bot.bot_id,
+  mark(
+    "SELECT parent_job_id id FROM job_runs WHERE parent_job_id IS NOT NULL UNION ALL SELECT root_job_id FROM job_runs WHERE job_id<>root_job_id",
+    "存在子任务或根任务依赖",
+    "unresolved_dep",
   );
-  if (crossLink) {
-    return { reason: "存在跨 Bot 任务连线，禁止清理", category: "shared_disconnect" };
-  }
-  if (
-    s.get(
-      "SELECT 1 FROM task_links WHERE upstream=? OR downstream=? LIMIT 1",
-      job.job_id,
-      job.job_id,
-    )
-  ) {
-    return { reason: "存在未解除的任务引用连线", category: "unresolved_dep" };
-  }
-
-  if (
-    s.get(
-      "SELECT 1 FROM job_runs WHERE (parent_job_id=? OR (root_job_id=? AND job_id<>?)) LIMIT 1",
-      job.job_id,
-      job.job_id,
-      job.job_id,
-    )
-  ) {
-    return { reason: "存在子任务或根任务依赖", category: "unresolved_dep" };
-  }
-  if (job.parent_job_id && !allBotJobIds.has(job.parent_job_id)) {
-    return { reason: "父任务属于其他 Bot，禁止清理", category: "shared_disconnect" };
-  }
-
-  if (s.get("SELECT 1 FROM task_numbers WHERE previous_id=? LIMIT 1", job.job_id)) {
-    return { reason: "被任务链 previous_id 引用", category: "unresolved_dep" };
-  }
-
-  if (hasCardTables) {
-    const attempts = s.all<{ card_id: string }>(
-      "SELECT card_id FROM card_attempts WHERE job_id=?",
-      job.job_id,
+  mark(
+    "SELECT previous_id id FROM task_numbers WHERE previous_id IS NOT NULL",
+    "被后续任务引用",
+    "unresolved_dep",
+  );
+  mark(
+    `SELECT a.job_id id FROM card_attempts a WHERE EXISTS(SELECT 1 FROM card_attempts b WHERE b.card_id=a.card_id AND b.job_id<>a.job_id)`,
+    "任务卡存在其他尝试记录",
+    "unresolved_dep",
+  );
+  mark(
+    `WITH connected(id) AS (SELECT source_id FROM card_edges UNION SELECT target_id FROM card_edges)
+    SELECT id FROM connected UNION ALL SELECT job_id FROM card_attempts a JOIN connected c ON c.id=a.card_id`,
+    "任务卡存在触发边关联",
+    "shared_disconnect",
+  );
+  if (hasTable(s, "form_submissions")) {
+    mark(
+      `SELECT a.job_id id FROM card_attempts a WHERE a.card_id IN (SELECT target_id FROM form_deliveries UNION SELECT card_id FROM card_leases)
+      UNION ALL SELECT job_id FROM card_leases UNION ALL SELECT origin FROM form_submissions UNION ALL SELECT parent_id FROM form_submissions
+      UNION ALL SELECT previous_id FROM form_retries UNION ALL SELECT job_id FROM form_retries UNION ALL SELECT job_id FROM form_outbox`,
+      "存在表单投递或重试记录",
     );
-    for (const att of attempts) {
-      if (
-        s.get(
-          "SELECT 1 FROM card_attempts WHERE card_id=? AND job_id<>? LIMIT 1",
-          att.card_id,
-          job.job_id,
-        )
-      ) {
-        return { reason: "任务卡存在其他尝试记录", category: "unresolved_dep" };
+  }
+  if (hasTable(s, "project_runs"))
+    mark(
+      "SELECT root id FROM project_runs UNION ALL SELECT job FROM project_steps UNION ALL SELECT source FROM project_inputs UNION ALL SELECT review FROM project_findings",
+      "存在项目流程历史依赖",
+    );
+  mark("SELECT created_from_job_id id FROM bot_skills", "被技能来源记录引用", "unresolved_dep");
+  if (hasTable(s, "draft_cards"))
+    mark(
+      "SELECT a.job_id id FROM card_attempts a JOIN draft_cards d ON d.card_id=a.card_id UNION ALL SELECT card_id FROM draft_cards",
+      "存在独立草稿，禁止连带移除",
+      "unresolved_dep",
+    );
+  const legacy = [...ids].filter((id) => !protocolUUID(id));
+  function scan(raw: unknown, owner?: unknown) {
+    if (typeof raw !== "string") return;
+    const ref = (id: string) => {
+      if (id !== owner) block(id, "被任务、试验或表单证据引用");
+    };
+    for (const match of raw.matchAll(
+      /(?=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))/giu,
+    ))
+      ref(match[1]!);
+    for (const id of legacy) if (raw.includes(id)) ref(id);
+    // JSON escapes can disguise an otherwise ordinary UUID.
+    if (raw.includes("\\u")) {
+      try {
+        const decoded = JSON.stringify(JSON.parse(raw));
+        if (decoded !== raw) scan(decoded, owner);
+      } catch {
+        need(false, unsafe);
       }
-      if (
-        s.get(
-          "SELECT 1 FROM card_edges WHERE source_id=? OR target_id=? LIMIT 1",
-          att.card_id,
-          att.card_id,
-        )
-      ) {
-        return { reason: "任务卡存在触发边关联", category: "shared_disconnect" };
-      }
-      if (
-        hasFormTables &&
-        s.get("SELECT 1 FROM card_leases WHERE card_id=? LIMIT 1", att.card_id)
-      ) {
-        return { reason: "任务卡存在活动租约", category: "unresolved_dep" };
-      }
-      if (
-        hasFormTables &&
-        s.get("SELECT 1 FROM form_deliveries WHERE target_id=? LIMIT 1", att.card_id)
-      ) {
-        return { reason: "任务卡存在表单投递历史", category: "retain_evidence" };
-      }
-    }
-    if (
-      s.get(
-        "SELECT 1 FROM card_edges WHERE source_id=? OR target_id=? LIMIT 1",
-        job.job_id,
-        job.job_id,
-      )
-    ) {
-      return { reason: "任务卡存在触发边关联", category: "shared_disconnect" };
     }
   }
-
-  if (hasFormTables) {
-    if (
-      s.get("SELECT 1 FROM card_leases WHERE job_id=? LIMIT 1", job.job_id) ||
-      s.get(
-        "SELECT 1 FROM form_submissions WHERE origin=? OR parent_id=? LIMIT 1",
-        job.job_id,
-        job.job_id,
-      ) ||
-      s.get(
-        "SELECT 1 FROM form_retries WHERE previous_id=? OR job_id=? LIMIT 1",
-        job.job_id,
-        job.job_id,
-      ) ||
-      s.get("SELECT 1 FROM form_outbox WHERE job_id=? LIMIT 1", job.job_id)
-    ) {
-      return { reason: "存在表单投递或重试记录", category: "retain_evidence" };
-    }
+  for (const r of s.db
+    .prepare("SELECT root_job_id,ref_job_id,candidate_ids_json FROM harness_trials")
+    .iterate()) {
+    block(r.root_job_id, "存在试验记录引用");
+    block(r.ref_job_id, "存在试验记录引用");
+    scan(r.candidate_ids_json);
   }
-
-  if (hasProjectTables) {
-    if (
-      s.get("SELECT 1 FROM project_runs WHERE root=? LIMIT 1", job.job_id) ||
-      s.get("SELECT 1 FROM project_steps WHERE job=? LIMIT 1", job.job_id) ||
-      s.get("SELECT 1 FROM project_inputs WHERE source=? LIMIT 1", job.job_id) ||
-      s.get("SELECT 1 FROM project_findings WHERE review=? LIMIT 1", job.job_id)
-    ) {
-      return { reason: "存在项目流程历史依赖", category: "retain_evidence" };
-    }
+  if (hasTable(s, "form_evidence"))
+    for (const r of s.db.prepare("SELECT * FROM form_evidence").iterate())
+      for (const v of Object.values(r)) scan(v);
+  const filter = legacy.length
+    ? ""
+    : " WHERE instr(scope_json,'-') OR instr(artifacts_json,'-') OR instr(checkpoint_json,'-') OR instr(scope_json,'\\u') OR instr(artifacts_json,'\\u') OR instr(checkpoint_json,'\\u')";
+  for (const r of s.db
+    .prepare("SELECT job_id,scope_json,artifacts_json,checkpoint_json FROM job_runs" + filter)
+    .iterate()) {
+    for (const field of [r.scope_json, r.artifacts_json, r.checkpoint_json]) scan(field, r.job_id);
   }
-
-  if (
-    trials.some(
-      (t) =>
-        t.root_job_id === job.job_id ||
-        t.ref_job_id === job.job_id ||
-        t.candidate_ids_json.includes(job.job_id),
-    )
-  ) {
-    return { reason: "存在试验记录引用", category: "retain_evidence" };
-  }
-
-  if (skills.some((sk) => sk.created_from_job_id === job.job_id)) {
-    return { reason: "被技能来源记录引用", category: "unresolved_dep" };
-  }
-
-  for (const other of otherJobs) {
-    if (other.job_id === job.job_id) continue;
-    if (
-      other.scope_json.includes(job.job_id) ||
-      other.artifacts_json.includes(job.job_id) ||
-      (other.checkpoint_json?.includes(job.job_id) ?? false)
-    ) {
-      return {
-        reason:
-          other.bot_id === bot.bot_id ? "被其他任务的 JSON 引用" : "被其他 Bot 任务的 JSON 引用",
-        category: other.bot_id === bot.bot_id ? "unresolved_dep" : "shared_disconnect",
-      };
-    }
-  }
-
-  if (evidenceTexts.some((txt) => txt.includes(job.job_id))) {
-    return { reason: "被表单证据引用", category: "retain_evidence" };
-  }
-
-  return { reason: "", category: "exclusive_optional" };
+  return { blocked, actions, tickets };
 }
 
 function buildFileBlocker(
@@ -710,20 +568,18 @@ function buildCleanupSnapshot(e: BotEngine, botId: string): CleanupSnapshot {
 
   const botJobs = s.all<JobRow>("SELECT * FROM job_runs WHERE bot_id=? ORDER BY job_id ASC", botId);
   const allBotJobIds = new Set(botJobs.map((j) => j.job_id));
-  const otherJobs = s.all<JobRow>(
-    "SELECT job_id, bot_id, workspace_path, scope_json, artifacts_json, checkpoint_json FROM job_runs WHERE bot_id<>? ORDER BY job_id ASC",
-    botId,
-  );
-  const allComparableJobs: JobRow[] = [...botJobs, ...otherJobs];
-  const allTrials = s.all<{
-    trial_id: string;
-    root_job_id: string;
-    ref_job_id: string | null;
-    candidate_ids_json: string;
-    bot_id: string;
-  }>(
-    "SELECT trial_id, root_job_id, ref_job_id, candidate_ids_json, bot_id FROM harness_trials ORDER BY trial_id ASC",
-  );
+  const vault = resolveVaultReadOnly(s, bot);
+  const otherJobs =
+    !vault.path || vault.blocker
+      ? []
+      : s.all<JobRow>(
+          "SELECT job_id,bot_id,workspace_path,scope_json,artifacts_json FROM job_runs WHERE bot_id<>? AND (instr(workspace_path,?) OR instr(scope_json,?) OR instr(artifacts_json,?))",
+          botId,
+          vault.path,
+          vault.path,
+          vault.path,
+        );
+  const deps = cleanupIndex(s, botId, allBotJobIds);
   const allSkills = s.all<{
     skill_id: string;
     bot_id: string | null;
@@ -733,13 +589,10 @@ function buildCleanupSnapshot(e: BotEngine, botId: string): CleanupSnapshot {
     "SELECT skill_id, bot_id, created_from_job_id, file_path_rel FROM bot_skills ORDER BY skill_id ASC",
   );
 
-  const evidenceTexts = readFormEvidenceTexts(s);
-  const hasAttachments = hasAttachmentTable(s);
-  const hasProjectTables = hasTable(s, "project_runs");
   const hasFormTables = hasTable(s, "form_submissions");
   const hasCardTables = hasTable(s, "task_cards");
 
-  const activeJobCount = botJobs.filter((j) => !TERMINAL_JOB_STATUSES.has(j.status)).length;
+  const activeJobCount = botJobs.filter((j) => !terminalStatus(j.status)).length;
   const activeActionCount =
     s.get<{ n: number }>(
       `SELECT count(*) n FROM action_executions
@@ -764,20 +617,11 @@ function buildCleanupSnapshot(e: BotEngine, botId: string): CleanupSnapshot {
   const jobBlockerMap = new Map<string, string>();
 
   for (const job of botJobs) {
-    const own = collectJobBlockers(
-      s,
-      bot,
-      job,
-      allBotJobIds,
-      allComparableJobs,
-      allTrials,
-      allSkills,
-      evidenceTexts,
-      hasAttachments,
-      hasProjectTables,
-      hasFormTables,
-      hasCardTables,
-    );
+    const own: { reason: string; category: CleanupCategory } = !terminalStatus(job.status)
+      ? { reason: "任务尚未终结，禁止清理", category: "unresolved_dep" }
+      : job.parent_job_id && !allBotJobIds.has(job.parent_job_id)
+        ? { reason: "父任务属于其他 Bot，禁止清理", category: "shared_disconnect" }
+        : (deps.blocked.get(job.job_id) ?? { reason: "", category: "exclusive_optional" });
     const blocked = own.reason || globalBlocker;
     const category: CleanupCategory = own.reason
       ? own.category
@@ -785,12 +629,8 @@ function buildCleanupSnapshot(e: BotEngine, botId: string): CleanupSnapshot {
         ? "unresolved_dep"
         : "exclusive_optional";
     jobBlockerMap.set(job.job_id, blocked);
-    const actionCount =
-      s.get<{ n: number }>("SELECT count(*) n FROM action_executions WHERE job_id=?", job.job_id)
-        ?.n ?? 0;
-    const ticketCount =
-      s.get<{ n: number }>("SELECT count(*) n FROM approval_tickets WHERE job_id=?", job.job_id)
-        ?.n ?? 0;
+    const actionCount = deps.actions.get(job.job_id) ?? 0;
+    const ticketCount = deps.tickets.get(job.job_id) ?? 0;
     entries.push({
       id: `job:${job.job_id}`,
       kind: "job",
@@ -980,7 +820,6 @@ function buildCleanupSnapshot(e: BotEngine, botId: string): CleanupSnapshot {
     quarantineDev = null;
   }
 
-  const vault = resolveVaultReadOnly(s, bot);
   if (vault.blocker) {
     entries.push({
       id: `vault:${hash(`root:${bot.bot_id}`)}`,
@@ -1449,6 +1288,70 @@ function validateSelection(selected: unknown, entries: readonly SnapshotEntry[])
 // An interrupted plan must be reconciled explicitly before a new selection.
 // Only previously confirmed rows of the locked plan may be inspected. A
 // crash never turns a new file or an unselected row into a deletion target.
+type RecoveryRow = {
+  plan_id: string;
+  item_id: string;
+  kind: string;
+  state: string;
+  meta_json: string;
+  reason: string;
+};
+
+// A destroy batch owns the lock but its files still belong to one or more
+// quarantine batches. Resolve the complete authorized set before doing any work.
+function recoveryRows(s: BotStore, botId: string, plan: string) {
+  const batch = s.get<{ phase: string; selected_json: string; auth_generation: number }>(
+    "SELECT phase,selected_json,auth_generation FROM cleanup_plans WHERE bot_id=? AND plan_id=?",
+    botId,
+    plan,
+  );
+  need(batch && requireRemovedGeminiBot(s, botId).auth_generation === batch.auth_generation, stale);
+  const selected: unknown = JSON.parse(batch.selected_json);
+  need(Array.isArray(selected) && selected.length > 0, stale);
+  const destroy = batch.phase === "destroy";
+  const rows = s.all<RecoveryRow>(
+    `SELECT plan_id,item_id,kind,state,meta_json,reason FROM cleanup_items
+     WHERE bot_id=? AND ${destroy ? "kind='file'" : "plan_id=?"}
+     ORDER BY plan_id,item_id`,
+    ...(destroy ? [botId] : [botId, plan]),
+  );
+  const byKey = new Map(
+    rows.map((r) => [destroy ? "qfile:" + hash(r.plan_id + ":" + r.item_id) : r.item_id, r]),
+  );
+  const seen = new Set<string>();
+  const result = selected.map((p: unknown) => {
+    const binding = typeof p === "object" && p ? (p as Record<string, unknown>) : undefined;
+    const key = binding ? binding.id : p;
+    need(typeof key === "string" && !seen.has(key), stale);
+    seen.add(key);
+    const r = byKey.get(key);
+    need(r, stale);
+    if (destroy) {
+      need(["destroying", "destroyed", "quarantined", "needs_reconcile"].includes(r.state), stale);
+      if (binding)
+        need(
+          binding.sourcePlanId === r.plan_id &&
+            binding.sourceItemId === r.item_id &&
+            canonicalStringify(binding.pin) === canonicalStringify(JSON.parse(r.meta_json).pin),
+          stale,
+        );
+    } else need(!binding, stale);
+    return r;
+  });
+  const active = s.all<{ plan_id: string; item_id: string }>(
+    "SELECT plan_id,item_id FROM cleanup_items WHERE bot_id=? AND state IN ('planned','destroying','quarantining','needs_reconcile')",
+    botId,
+  );
+  for (const r of active)
+    need(
+      destroy
+        ? seen.has("qfile:" + hash(r.plan_id + ":" + r.item_id))
+        : r.plan_id === plan && seen.has(r.item_id),
+      stale,
+    );
+  return result;
+}
+
 function interruptedPlan(e: BotEngine, botId: string): CleanupPlan | undefined {
   const lock = e.s.get<{ plan_id: string; digest: string; auth_generation: number }>(
     `SELECT p.plan_id,p.digest,p.auth_generation FROM cleanup_locks l JOIN cleanup_plans p
@@ -1458,11 +1361,7 @@ function interruptedPlan(e: BotEngine, botId: string): CleanupPlan | undefined {
   if (!lock) return;
   const b = requireRemovedGeminiBot(e.s, botId);
   need(b.auth_generation === lock.auth_generation, stale);
-  const pending = e.s.all<{ item_id: string; state: string; meta_json: string }>(
-    "SELECT item_id,state,meta_json FROM cleanup_items WHERE bot_id=? AND plan_id=? ORDER BY item_id",
-    botId,
-    lock.plan_id,
-  );
+  const pending = recoveryRows(e.s, botId, lock.plan_id);
   return {
     digest: hash(canonicalStringify({ botId, lock, pending })),
     items: [
@@ -1499,11 +1398,25 @@ function emptyReport(phase: CleanupExecutionReport["phase"]): CleanupExecutionRe
   };
 }
 
+function changes(s: BotStore) {
+  return s.get<{ n: number }>("SELECT total_changes() n")!.n;
+}
+function revision(s: BotStore) {
+  return s.get<{ data_version: number }>("PRAGMA data_version")!.data_version + ":" + changes(s);
+}
+
 function deleteSelectedDbEntry(s: BotStore, bot: BotRow, entry: SnapshotEntry): void {
+  // Include trigger and FK side effects. Any write outside the explicit set rolls back this item.
+  function remove(sql: string, ...args: string[]) {
+    const before = changes(s);
+    const direct = s.run(sql, ...args);
+    need(changes(s) === before + Number(direct), stale);
+    return direct;
+  }
   if (entry.kind === "routine") {
     need(!s.get("SELECT 1 FROM job_runs WHERE routine_id=? LIMIT 1", entry.targetRef), stale);
     need(
-      s.run(
+      remove(
         "DELETE FROM bot_routines WHERE routine_id=? AND bot_id=? AND enabled=0",
         entry.targetRef,
         bot.bot_id,
@@ -1516,8 +1429,11 @@ function deleteSelectedDbEntry(s: BotStore, bot: BotRow, entry: SnapshotEntry): 
   if (entry.kind === "skill") {
     need(!s.get("SELECT 1 FROM bot_routines WHERE skill_id=? LIMIT 1", entry.targetRef), stale);
     need(
-      s.run("DELETE FROM bot_skills WHERE skill_id=? AND bot_id=?", entry.targetRef, bot.bot_id) ===
-        1,
+      remove(
+        "DELETE FROM bot_skills WHERE skill_id=? AND bot_id=?",
+        entry.targetRef,
+        bot.bot_id,
+      ) === 1,
       stale,
     );
     return;
@@ -1530,95 +1446,7 @@ function deleteSelectedDbEntry(s: BotStore, bot: BotRow, entry: SnapshotEntry): 
       jobId,
       bot.bot_id,
     );
-    need(job !== undefined && TERMINAL_JOB_STATUSES.has(job.status), stale);
-    need(!s.get("SELECT 1 FROM action_executions WHERE job_id=? LIMIT 1", jobId), stale);
-    need(
-      !s.get(
-        "SELECT 1 FROM approval_tickets WHERE job_id=? AND status IN ('pending','approved','modified','conflict') LIMIT 1",
-        jobId,
-      ),
-      stale,
-    );
-    need(!s.get("SELECT 1 FROM runlog_entries WHERE job_id=? LIMIT 1", jobId), stale);
-    need(
-      !(
-        hasAttachmentTable(s) &&
-        s.get("SELECT 1 FROM job_attachments WHERE job_id=? LIMIT 1", jobId)
-      ),
-      stale,
-    );
-    need(
-      !s.get("SELECT 1 FROM task_links WHERE upstream=? OR downstream=? LIMIT 1", jobId, jobId),
-      stale,
-    );
-    need(
-      !s.get(
-        "SELECT 1 FROM handoff_edges WHERE from_job_id=? OR to_job_id=? LIMIT 1",
-        jobId,
-        jobId,
-      ),
-      stale,
-    );
-    need(!s.get("SELECT 1 FROM task_numbers WHERE previous_id=? LIMIT 1", jobId), stale);
-    need(
-      !s.get(
-        "SELECT 1 FROM job_runs WHERE parent_job_id=? OR (root_job_id=? AND job_id<>?) LIMIT 1",
-        jobId,
-        jobId,
-        jobId,
-      ),
-      stale,
-    );
-    need(
-      !s.get(
-        "SELECT 1 FROM harness_trials WHERE root_job_id=? OR ref_job_id=? OR candidate_ids_json LIKE ? LIMIT 1",
-        jobId,
-        jobId,
-        `%${jobId}%`,
-      ),
-      stale,
-    );
-    need(!s.get("SELECT 1 FROM bot_skills WHERE created_from_job_id=? LIMIT 1", jobId), stale);
-    if (hasTable(s, "form_submissions")) {
-      need(
-        !s.get("SELECT 1 FROM card_leases WHERE job_id=? LIMIT 1", jobId) &&
-          !s.get(
-            "SELECT 1 FROM form_submissions WHERE origin=? OR parent_id=? LIMIT 1",
-            jobId,
-            jobId,
-          ) &&
-          !s.get(
-            "SELECT 1 FROM form_retries WHERE previous_id=? OR job_id=? LIMIT 1",
-            jobId,
-            jobId,
-          ) &&
-          !s.get("SELECT 1 FROM form_outbox WHERE job_id=? LIMIT 1", jobId),
-        stale,
-      );
-    }
-    if (hasTable(s, "project_runs")) {
-      need(
-        !s.get("SELECT 1 FROM project_runs WHERE root=? LIMIT 1", jobId) &&
-          !s.get("SELECT 1 FROM project_steps WHERE job=? LIMIT 1", jobId) &&
-          !s.get("SELECT 1 FROM project_inputs WHERE source=? LIMIT 1", jobId) &&
-          !s.get("SELECT 1 FROM project_findings WHERE review=? LIMIT 1", jobId),
-        stale,
-      );
-    }
-    for (const other of s.all<{
-      scope_json: string;
-      artifacts_json: string;
-      checkpoint_json: string | null;
-    }>("SELECT scope_json, artifacts_json, checkpoint_json FROM job_runs WHERE job_id<>?", jobId)) {
-      need(
-        !other.scope_json.includes(jobId) &&
-          !other.artifacts_json.includes(jobId) &&
-          !(other.checkpoint_json?.includes(jobId) ?? false),
-        stale,
-      );
-    }
-    need(!readFormEvidenceTexts(s).some((txt) => txt.includes(jobId)), stale);
-
+    need(job !== undefined && terminalStatus(job.status), stale);
     const cardIds: string[] = [];
     if (hasTable(s, "task_cards")) {
       for (const att of s.all<{ card_id: string }>(
@@ -1655,16 +1483,19 @@ function deleteSelectedDbEntry(s: BotStore, bot: BotRow, entry: SnapshotEntry): 
       }
     }
 
-    s.run("DELETE FROM task_order WHERE job_id=?", jobId);
-    if (hasTable(s, "card_attempts")) s.run("DELETE FROM card_attempts WHERE job_id=?", jobId);
-    s.run("DELETE FROM task_numbers WHERE job_id=?", jobId);
-    need(s.run("DELETE FROM job_runs WHERE job_id=? AND bot_id=?", jobId, bot.bot_id) === 1, stale);
+    remove("DELETE FROM task_order WHERE job_id=?", jobId);
+    if (hasTable(s, "card_attempts")) remove("DELETE FROM card_attempts WHERE job_id=?", jobId);
+    remove("DELETE FROM task_numbers WHERE job_id=?", jobId);
+    need(
+      remove("DELETE FROM job_runs WHERE job_id=? AND bot_id=?", jobId, bot.bot_id) === 1,
+      stale,
+    );
     for (const cardId of cardIds) {
       if (
         !s.get("SELECT 1 FROM card_attempts WHERE card_id=? LIMIT 1", cardId) &&
         !s.get("SELECT 1 FROM card_edges WHERE source_id=? OR target_id=? LIMIT 1", cardId, cardId)
       ) {
-        s.run("DELETE FROM task_cards WHERE card_id=? AND bot_id=?", cardId, bot.bot_id);
+        remove("DELETE FROM task_cards WHERE card_id=? AND bot_id=?", cardId, bot.bot_id);
       }
     }
     return;
@@ -1713,9 +1544,13 @@ export function confirmCleanup(
   let lockedBot: BotRow;
 
   // Phase 1: Short transaction verifies snapshot digest, persists plan & lock.
+  const beforeScan = revision(s);
+  const snap = buildCleanupSnapshot(e, botId);
   s.tx(() => {
-    need(!s.get("SELECT 1 FROM cleanup_locks WHERE bot_id=?", botId), stale);
-    const snap = buildCleanupSnapshot(e, botId);
+    need(
+      beforeScan === revision(s) && !s.get("SELECT 1 FROM cleanup_locks WHERE bot_id=?", botId),
+      stale,
+    );
     need(sameDigest(snap.digest, digest), stale);
     chosen = validateSelection(selected, snap.entries);
     preCounts = snap.nonTargetCounts;
@@ -1796,6 +1631,7 @@ export function confirmCleanup(
     });
     const req = {
       vaultRoot: fm.vaultRoot,
+      helper: e.exchangeMemory.ready,
       expectedVaultPin: fm.vaultPin,
       relativePath: fm.relativePath,
       expectedMeta: fm.pin,
@@ -1877,9 +1713,15 @@ export function confirmCleanup(
       need(!s.get("PRAGMA foreign_key_check"), invalid);
       const before = nonTargetCounts(s, botId);
       need(sameCounts(before, preCounts!), stale);
+      const fresh = cleanupIndex(
+        s,
+        botId,
+        new Set(dbEntries.filter((e) => e.kind === "job").map((e) => e.targetRef)),
+      );
       for (const entry of dbEntries) {
         s.db.exec("SAVEPOINT cleanup_item");
         try {
+          need(entry.kind !== "job" || !fresh.blocked.has(entry.targetRef), stale);
           deleteSelectedDbEntry(s, currentBot, entry);
           s.run(
             "UPDATE cleanup_items SET state='deleted',reason='',updated_at=? WHERE plan_id=? AND item_id=?",
@@ -2093,9 +1935,13 @@ export function confirmDestruction(
   };
 
   let chosen: DestructionEntry[] = [];
+  const beforeScan = revision(s);
+  const snap = buildDestructionSnapshot(e, botId);
   s.tx(() => {
-    need(!s.get("SELECT 1 FROM cleanup_locks WHERE bot_id=?", botId), stale);
-    const snap = buildDestructionSnapshot(e, botId);
+    need(
+      beforeScan === revision(s) && !s.get("SELECT 1 FROM cleanup_locks WHERE bot_id=?", botId),
+      stale,
+    );
     need(sameDigest(snap.digest, digest), stale);
     const byId = new Map(snap.entries.map((entry) => [entry.id, entry]));
     const seen = new Set<string>();
@@ -2113,7 +1959,14 @@ export function confirmDestruction(
       botId,
       snap.digest,
       snap.bot.auth_generation,
-      JSON.stringify(chosen.map((c) => c.id)),
+      JSON.stringify(
+        chosen.map(({ id, sourcePlanId, sourceItemId, pin }) => ({
+          id,
+          sourcePlanId,
+          sourceItemId,
+          pin,
+        })),
+      ),
       now,
       now,
     );
@@ -2140,6 +1993,7 @@ export function confirmDestruction(
   for (const entry of chosen) {
     try {
       destroyQuarantinedFile({
+        helper: e.exchangeMemory.ready,
         quarantineBase: s.root,
         planId: entry.sourcePlanId,
         itemId: entry.sourceItemId,
@@ -2210,9 +2064,11 @@ export function restoreQuarantined(
   }>(
     `SELECT plan_id, item_id, state, meta_json FROM cleanup_items
      WHERE bot_id=? AND kind='file' AND item_id=? AND state='quarantined'
-     ORDER BY updated_at DESC LIMIT 1`,
+     AND (? IS NULL OR plan_id=?) ORDER BY updated_at DESC LIMIT 1`,
     botId,
     itemId,
+    expectedPlan ?? null,
+    expectedPlan ?? null,
   );
   need(!expectedPlan || row?.plan_id === expectedPlan, stale);
   need(row !== undefined, stale);
@@ -2231,21 +2087,56 @@ export function restoreQuarantined(
   const vaultPin = parsePinString(meta.vaultPin);
   need(vaultPin !== null, unsafe);
 
-  const restoredPin = restoreQuarantinedFile({
-    vaultRoot: meta.vaultRoot,
-    expectedVaultPin: vaultPin,
-    relativePath: meta.relativePath,
-    expectedMeta: meta.pin,
-    quarantineBase: s.root,
-    planId: row.plan_id,
-    itemId: row.item_id,
+  s.tx(() => {
+    need(!s.get("SELECT 1 FROM cleanup_locks WHERE bot_id=?", botId), stale);
+    s.run("INSERT INTO cleanup_locks VALUES(?,?,?)", botId, row.plan_id, e.clock());
+    need(
+      s.run(
+        "UPDATE cleanup_items SET state='needs_reconcile',reason='restore_pending',updated_at=? WHERE plan_id=? AND item_id=? AND state='quarantined' AND meta_json=?",
+        e.clock(),
+        row.plan_id,
+        itemId,
+        row.meta_json,
+      ) === 1,
+      stale,
+    );
   });
-
+  let restoredPin: SerializedFilePin;
+  try {
+    restoredPin = restoreQuarantinedFile({
+      helper: e.exchangeMemory.ready,
+      vaultRoot: meta.vaultRoot,
+      expectedVaultPin: vaultPin,
+      relativePath: meta.relativePath,
+      expectedMeta: meta.pin,
+      quarantineBase: s.root,
+      planId: row.plan_id,
+      itemId: row.item_id,
+    });
+  } catch (err) {
+    // An occupied original leaves the verified single-link blob intact.
+    const intact = inspectQuarantinedBlob({
+      quarantineBase: s.root,
+      planId: row.plan_id,
+      itemId,
+      expectedMeta: meta.pin,
+    });
+    if (intact)
+      s.tx(() => {
+        s.run(
+          "UPDATE cleanup_items SET state='quarantined',reason='' WHERE plan_id=? AND item_id=?",
+          row.plan_id,
+          itemId,
+        );
+        s.run("DELETE FROM cleanup_locks WHERE bot_id=? AND plan_id=?", botId, row.plan_id);
+      });
+    throw err;
+  }
   s.tx(() => {
     const now = e.clock();
     need(
       s.run(
-        "UPDATE cleanup_items SET state='restored',meta_json=?,reason='',updated_at=? WHERE plan_id=? AND item_id=? AND state='quarantined'",
+        "UPDATE cleanup_items SET state='restored',meta_json=?,reason='',updated_at=? WHERE plan_id=? AND item_id=? AND reason='restore_pending'",
         JSON.stringify({ ...meta, pin: restoredPin }),
         now,
         row.plan_id,
@@ -2253,6 +2144,7 @@ export function restoreQuarantined(
       ) === 1,
       stale,
     );
+    s.run("DELETE FROM cleanup_locks WHERE bot_id=? AND plan_id=?", botId, row.plan_id);
     s.event("bot", botId, "cleanup_restored", now);
   });
 
@@ -2279,21 +2171,52 @@ export function reconcileCleanup(e: BotEngine, botId: string): CleanupExecutionR
   need(lock, stale);
   report.planId = lock.plan_id;
 
-  const pendingItems = s.all<{
-    plan_id: string;
-    item_id: string;
-    kind: string;
-    state: string;
-    meta_json: string;
-  }>(
-    `SELECT plan_id, item_id, kind, state, meta_json FROM cleanup_items
-     WHERE bot_id=? AND plan_id=? AND state IN ('planned','quarantining','destroying','needs_reconcile')
-     ORDER BY plan_id ASC, item_id ASC`,
-    botId,
-    lock.plan_id,
-  );
-
+  const pendingItems = recoveryRows(s, botId, lock.plan_id);
   for (const row of pendingItems) {
+    if (["deleted", "restored", "destroyed", "blocked", "quarantined"].includes(row.state))
+      continue;
+    if (
+      row.kind === "file" &&
+      row.state === "needs_reconcile" &&
+      row.reason === "restore_pending"
+    ) {
+      const meta = JSON.parse(row.meta_json);
+      const pin = parsePinString(meta.vaultPin);
+      need(pin, unsafe);
+      const status = reconcileQuarantinedFile(
+        {
+          helper: e.exchangeMemory.ready,
+          vaultRoot: meta.vaultRoot,
+          expectedVaultPin: pin,
+          relativePath: meta.relativePath,
+          expectedMeta: meta.pin,
+          quarantineBase: s.root,
+          planId: row.plan_id,
+          itemId: row.item_id,
+        },
+        true,
+      );
+      if (status === "needs_reconcile") {
+        report.needsReconcile.push({
+          id: row.item_id,
+          state: status,
+          reason: "恢复中断，仍需核对",
+        });
+      } else {
+        const state = status === "not_started" ? "restored" : "quarantined";
+        s.tx(() =>
+          s.run(
+            "UPDATE cleanup_items SET state=?,reason='',updated_at=? WHERE plan_id=? AND item_id=?",
+            state,
+            e.clock(),
+            row.plan_id,
+            row.item_id,
+          ),
+        );
+        report.retained.push({ id: row.item_id, state, reason: "已核对恢复位置" });
+      }
+      continue;
+    }
     if (row.state === "planned") {
       const reason = "清理中断，未执行";
       s.tx(() => {
@@ -2309,7 +2232,11 @@ export function reconcileCleanup(e: BotEngine, botId: string): CleanupExecutionR
       continue;
     }
 
-    if (row.state === "quarantining" && row.kind === "file") {
+    if (
+      (row.state === "quarantining" ||
+        (row.state === "needs_reconcile" && row.plan_id === lock.plan_id)) &&
+      row.kind === "file"
+    ) {
       let meta: {
         vaultRoot: string;
         vaultPin: string;
@@ -2322,6 +2249,7 @@ export function reconcileCleanup(e: BotEngine, botId: string): CleanupExecutionR
         const vaultPin = parsePinString(meta.vaultPin);
         need(vaultPin !== null, unsafe);
         status = reconcileQuarantinedFile({
+          helper: e.exchangeMemory.ready,
           vaultRoot: meta.vaultRoot,
           expectedVaultPin: vaultPin,
           relativePath: meta.relativePath,
@@ -2371,7 +2299,11 @@ export function reconcileCleanup(e: BotEngine, botId: string): CleanupExecutionR
       continue;
     }
 
-    if (row.state === "destroying" && row.kind === "file") {
+    if (
+      (row.state === "destroying" ||
+        (row.state === "needs_reconcile" && row.plan_id !== lock.plan_id)) &&
+      row.kind === "file"
+    ) {
       try {
         const meta = JSON.parse(row.meta_json) as { pin: SerializedFilePin };
         const blob = inspectQuarantinedBlob({
@@ -2437,11 +2369,15 @@ export function reconcileCleanup(e: BotEngine, botId: string): CleanupExecutionR
     if (report.needsReconcile.length === 0) {
       const now = e.clock();
       s.run(
-        "UPDATE cleanup_plans SET state='partial',updated_at=? WHERE bot_id=? AND state IN ('active','needs_reconcile')",
+        "UPDATE cleanup_plans SET state='partial',updated_at=? WHERE bot_id=? AND plan_id=? AND state IN ('active','needs_reconcile')",
         now,
         botId,
+        lock.plan_id,
       );
-      s.run("DELETE FROM cleanup_locks WHERE bot_id=?", botId);
+      need(
+        s.run("DELETE FROM cleanup_locks WHERE bot_id=? AND plan_id=?", botId, lock.plan_id) === 1,
+        stale,
+      );
       s.event("bot", botId, "cleanup_reconciled", now);
     }
   });

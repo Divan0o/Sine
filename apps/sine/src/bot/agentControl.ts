@@ -6,7 +6,7 @@ import { Grant } from "./agentGrant.ts";
 import { exact, invalid, need, stale, unavailable } from "./guards.ts";
 import { nativeHelper } from "./nativeHelper.ts";
 import type { BotEngine } from "./orchestrator.ts";
-import { NodeCrypto } from "./platform.ts";
+import { NodeCrypto, NodePath } from "./platform.ts";
 import {
   planCleanup,
   confirmCleanup,
@@ -121,7 +121,8 @@ export class AgentControl {
           g.check();
           const bytes = Buffer.byteLength(JSON.stringify(data));
           need(bytes <= 60000, unavailable);
-          g.charge(bytes);
+          // Receipt lookup stays available after the result budget is exhausted.
+          if (tool !== "sine.get_command_status") g.charge(bytes);
           return data;
         } finally {
           if (!wait) active--;
@@ -146,6 +147,9 @@ export class AgentControl {
         active: g.active,
         expiresAt: g.expires,
         scopes: [...g.permissions].join(" · "),
+        botIds: [...g.pins.keys()].join(", "),
+        repo: g.repo ? NodePath.basename(g.repo) : "",
+        remaining: g.budget,
       });
       for (const r of g.requests.values())
         if (g.pending(r))
@@ -276,6 +280,8 @@ export class AgentControl {
             selected.every((x) => typeof x === "string"),
           invalid,
         );
+        await this.e.exchangeMemory.prepare(signal);
+        need(!signal.aborted && this.e.clock() < preview.expires, stale);
         if (action === "restore") {
           need(selected.length === 1 && selected[0] !== undefined, invalid);
           restoreFromPlan(this.e, botId, digest, selected[0]);

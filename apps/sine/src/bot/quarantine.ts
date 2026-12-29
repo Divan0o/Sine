@@ -1,4 +1,4 @@
-import { NodeCrypto, NodeFS, NodePath } from "./platform.ts";
+import { NodeChildProcess, NodeCrypto, NodeFS, NodePath } from "./platform.ts";
 import { badFolder, invalid, localError, need, recordId, SHA256, stale, unsafe } from "./guards.ts";
 
 export type FilePin = {
@@ -26,6 +26,7 @@ export type SerializedFilePin = {
 };
 
 export type QuarantineRequest = {
+  readonly helper: () => string;
   readonly vaultRoot: string;
   readonly expectedVaultPin: FilePin;
   readonly relativePath: string;
@@ -41,15 +42,7 @@ export type QuarantineResult = {
   readonly pin: SerializedFilePin;
 };
 
-export type RestoreRequest = {
-  readonly vaultRoot: string;
-  readonly expectedVaultPin: FilePin;
-  readonly relativePath: string;
-  readonly expectedMeta: SerializedFilePin;
-  readonly quarantineBase: string;
-  readonly planId: string;
-  readonly itemId: string;
-};
+export type RestoreRequest = QuarantineRequest;
 
 export type DestroyRequest = {
   readonly quarantineBase: string;
@@ -406,6 +399,54 @@ function verifyVaultParents(
   }
 }
 
+function transfer(
+  helper: () => string,
+  op: "move" | "drop" | "detach",
+  src: string,
+  from: FilePin,
+  dst: string,
+  to: FilePin,
+  meta: VerifiedFileMeta,
+) {
+  const opened: number[] = [];
+  const open = (path: string, pin: FilePin, flags: number) => {
+    const fd = fsCall(() => NodeFS.openSync(path, flags), unsafe);
+    opened.push(fd);
+    const stat = fsCall(() => NodeFS.fstatSync(fd, { bigint: true }), unsafe);
+    need(samePin(stat, pin), stale);
+    return stat;
+  };
+  try {
+    open(NodePath.dirname(src), from, OPEN_DIR);
+    open(NodePath.dirname(dst), to, OPEN_DIR);
+    const file = open(src, meta, OPEN_READ);
+    need(
+      file.nlink === meta.nlink &&
+        file.size === meta.size &&
+        file.mtimeNs === meta.mtimeNs &&
+        file.ctimeNs === meta.ctimeNs,
+      stale,
+    );
+    const binary = helper();
+    fsCall(
+      () =>
+        NodeChildProcess.execFileSync(
+          binary,
+          ["retire-" + op, NodePath.basename(src), NodePath.basename(dst)],
+          {
+            stdio: ["ignore", "ignore", "ignore", ...opened],
+            env: {},
+            timeout: 2500,
+            killSignal: "SIGKILL",
+          },
+        ),
+      stale,
+    );
+  } finally {
+    for (const fd of opened) safeClose(fd);
+  }
+}
+
 export function quarantineFile(req: QuarantineRequest): QuarantineResult {
   need(recordId(req.planId), invalid);
   const expected = parseSerializedMeta(req.expectedMeta);
@@ -431,34 +472,8 @@ export function quarantineFile(req: QuarantineRequest): QuarantineResult {
   need(lstatIfExists(qPath) === null, stale);
 
   verifyVaultParents(req.vaultRoot, req.expectedVaultPin, parentPins);
-  fsCall(() => NodeFS.linkSync(srcPath, qPath), stale);
-
-  let unlinked = false;
-  try {
-    const linked = hashVerifiedRegularFile(qRoot.path, qPath, 2n);
-    need(matchesExpected(linked, expected), stale);
-    verifyVaultParents(req.vaultRoot, req.expectedVaultPin, parentPins);
-    const srcLinked = hashVerifiedRegularFile(req.vaultRoot, srcPath, 2n);
-    need(matchesExpected(srcLinked, expected), stale);
-    fsyncDir(planDir.path, planDir.pin);
-    fsCall(() => NodeFS.unlinkSync(srcPath), stale);
-    unlinked = true;
-    fsyncDir(srcDir, srcDirPin);
-  } catch (err) {
-    if (!unlinked) {
-      const qSt = lstatIfExists(qPath);
-      if (qSt && !qSt.isSymbolicLink() && qSt.isFile() && samePin(qSt, expected)) {
-        try {
-          NodeFS.unlinkSync(qPath);
-          fsyncDir(planDir.path, planDir.pin);
-        } catch {
-          /* Leave intact for reconciliation if rollback fails. */
-        }
-      }
-    }
-    throw err;
-  }
-
+  transfer(req.helper, "move", srcPath, srcDirPin, qPath, planDir.pin, srcBefore);
+  verifyVaultParents(req.vaultRoot, req.expectedVaultPin, parentPins);
   const finalBlob = hashVerifiedRegularFile(qRoot.path, qPath, 1n);
   need(matchesExpected(finalBlob, expected), stale);
   need(lstatIfExists(srcPath) === null, stale);
@@ -470,7 +485,10 @@ export function quarantineFile(req: QuarantineRequest): QuarantineResult {
   };
 }
 
-export function reconcileQuarantinedFile(req: QuarantineRequest): ReconcileStatus {
+export function reconcileQuarantinedFile(
+  req: QuarantineRequest,
+  restoring = false,
+): ReconcileStatus {
   const expected = parseSerializedMeta(req.expectedMeta);
   const { parents, leaf } = validateRelativeCleanupPath(req.relativePath);
   let parentPins: { path: string; pin: FilePin }[];
@@ -534,9 +552,13 @@ export function reconcileQuarantinedFile(req: QuarantineRequest): ReconcileStatu
       if (!matchesExpected(srcMeta, expected) || !matchesExpected(qMeta, expected)) {
         return "needs_reconcile";
       }
+      if (restoring) {
+        restoreQuarantinedFile(req);
+        return "not_started";
+      }
       verifyVaultParents(req.vaultRoot, req.expectedVaultPin, parentPins);
       fsyncDir(planDir, planDirPin);
-      fsCall(() => NodeFS.unlinkSync(srcPath), stale);
+      transfer(req.helper, "detach", srcPath, srcDirPin, qPath, planDirPin, srcMeta);
       fsyncDir(srcDir, srcDirPin);
       const finalBlob = hashVerifiedRegularFile(qRoot, qPath, 1n);
       return matchesExpected(finalBlob, expected) ? "quarantined" : "needs_reconcile";
@@ -570,11 +592,10 @@ export function restoreQuarantinedFile(req: RestoreRequest): SerializedFilePin {
     const blobMeta = hashVerifiedRegularFile(qRoot, blobPath, 2n);
     need(matchesExpected(targetMeta, expected) && matchesExpected(blobMeta, expected), stale);
     fsyncDir(srcDir, srcDirPin);
-    fsCall(() => NodeFS.unlinkSync(blobPath), stale);
+    transfer(req.helper, "detach", blobPath, planDirPin, targetPath, srcDirPin, blobMeta);
     fsyncDir(planDir, planDirPin);
     const finalMeta = hashVerifiedRegularFile(req.vaultRoot, targetPath, 1n);
     need(matchesExpected(finalMeta, expected), stale);
-    removeEmptyPlanDir(planDir, planDirPin, qRoot);
     return serializeMeta(finalMeta);
   }
 
@@ -582,47 +603,11 @@ export function restoreQuarantinedFile(req: RestoreRequest): SerializedFilePin {
   need(matchesExpected(blobMeta, expected), stale);
   verifyVaultParents(req.vaultRoot, req.expectedVaultPin, parentPins);
 
-  fsCall(() => NodeFS.linkSync(blobPath, targetPath), stale);
-  let unlinked = false;
-  try {
-    const linked = hashVerifiedRegularFile(req.vaultRoot, targetPath, 2n);
-    need(matchesExpected(linked, expected), stale);
-    const stillBlob = hashVerifiedRegularFile(qRoot, blobPath, 2n);
-    need(matchesExpected(stillBlob, expected), stale);
-    fsyncDir(srcDir, srcDirPin);
-    fsCall(() => NodeFS.unlinkSync(blobPath), stale);
-    unlinked = true;
-    fsyncDir(planDir, planDirPin);
-  } catch (err) {
-    if (!unlinked) {
-      const tSt = lstatIfExists(targetPath);
-      if (tSt && !tSt.isSymbolicLink() && tSt.isFile() && samePin(tSt, expected)) {
-        try {
-          NodeFS.unlinkSync(targetPath);
-          fsyncDir(srcDir, srcDirPin);
-        } catch {
-          /* Leave intact for manual inspection. */
-        }
-      }
-    }
-    throw err;
-  }
-
+  transfer(req.helper, "move", blobPath, planDirPin, targetPath, srcDirPin, blobMeta);
+  verifyVaultParents(req.vaultRoot, req.expectedVaultPin, parentPins);
   const restored = hashVerifiedRegularFile(req.vaultRoot, targetPath, 1n);
   need(matchesExpected(restored, expected), stale);
-  removeEmptyPlanDir(planDir, planDirPin, qRoot);
   return serializeMeta(restored);
-}
-
-function removeEmptyPlanDir(planDir: string, planDirPin: FilePin, qRoot: string): void {
-  try {
-    if (!isStrictWithin(qRoot, planDir)) return;
-    if (!samePin(pinPrivateDir(planDir), planDirPin)) return;
-    const entries = NodeFS.readdirSync(planDir);
-    if (entries.length === 0) NodeFS.rmdirSync(planDir);
-  } catch {
-    /* Leaving an empty directory never harms safety. */
-  }
 }
 
 export function inspectQuarantinedBlob(req: DestroyRequest): VerifiedFileMeta | null {
@@ -633,6 +618,7 @@ export function inspectQuarantinedBlob(req: DestroyRequest): VerifiedFileMeta | 
     req.itemId,
   );
   need(expected.dev === planDirPin.dev, unsafe);
+  need(!lstatIfExists(blobPath + ".drop"), stale);
   const st = lstatIfExists(blobPath);
   if (st === null) return null;
   const meta = hashVerifiedRegularFile(qRoot, blobPath, 1n);
@@ -640,7 +626,9 @@ export function inspectQuarantinedBlob(req: DestroyRequest): VerifiedFileMeta | 
   return meta;
 }
 
-export function destroyQuarantinedFile(req: DestroyRequest): "destroyed" {
+export function destroyQuarantinedFile(
+  req: DestroyRequest & { helper: () => string },
+): "destroyed" {
   const expected = parseSerializedMeta(req.expectedMeta);
   const { qRoot, planDir, planDirPin, blobPath } = resolveExistingBlobPaths(
     req.quarantineBase,
@@ -650,9 +638,9 @@ export function destroyQuarantinedFile(req: DestroyRequest): "destroyed" {
   need(expected.dev === planDirPin.dev, unsafe);
   const meta = hashVerifiedRegularFile(qRoot, blobPath, 1n);
   need(matchesExpected(meta, expected), stale);
-  fsCall(() => NodeFS.unlinkSync(blobPath), stale);
+  transfer(req.helper, "drop", blobPath, planDirPin, blobPath, planDirPin, meta);
   fsyncDir(planDir, planDirPin);
   need(lstatIfExists(blobPath) === null, stale);
-  removeEmptyPlanDir(planDir, planDirPin, qRoot);
+  // Keep the pinned parent available until the destruction receipt is durable.
   return "destroyed";
 }

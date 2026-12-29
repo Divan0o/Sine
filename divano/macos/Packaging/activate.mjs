@@ -198,8 +198,9 @@ function idleStore(db, sql, daemon = false) {
     if (version >= 6)
       sql +=
         " + (SELECT COUNT(*) FROM form_deliveries WHERE state='pending') + (SELECT COUNT(*) FROM form_outbox WHERE state='ready')";
-    if(version>=8)
-      sql += " + (SELECT COUNT(*) FROM cleanup_locks) + (SELECT COUNT(*) FROM cleanup_plans WHERE state IN ('active','needs_reconcile')) + (SELECT COUNT(*) FROM draft_cards WHERE card_version<1) + (SELECT COUNT(*) FROM removed_bots WHERE removed_at IS NULL)";
+    if (version >= 8)
+      sql +=
+        " + (SELECT COUNT(*) FROM cleanup_locks) + (SELECT COUNT(*) FROM cleanup_items WHERE state IN ('planned','destroying','quarantining','needs_reconcile')) + (SELECT COUNT(*) FROM cleanup_plans WHERE state IN ('active','needs_reconcile')) + (SELECT COUNT(*) FROM draft_cards WHERE card_version<1) + (SELECT COUNT(*) FROM removed_bots WHERE removed_at IS NULL)";
     if (version >= 7)
       sql +=
         " + (SELECT COUNT(*) FROM project_runs WHERE state NOT IN ('completed','failed','cancelled'))";
