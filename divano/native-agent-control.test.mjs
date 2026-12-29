@@ -1118,3 +1118,33 @@ NodeTest.test(
     NodeAssert.equal(e.s.get("SELECT 1 FROM form_submissions WHERE parent_id=?", jobId), undefined);
   },
 );
+
+NodeTest.test(
+  "closing during socket start detaches the old listener before a new enable",
+  async (t) => {
+    const { AgentSocket } = await import("../apps/sine/src/bot/agentSocket.ts");
+    const { a, manage } = setup(t);
+    a.helper.prepare = async () => {};
+    a.helper.ready = () => process.execPath;
+    const entered = Promise.withResolvers(),
+      gate = Promise.withResolvers();
+    const sockets = [];
+    t.mock.method(AgentSocket.prototype, "start", async function () {
+      sockets.push(this);
+      if (sockets.length === 1) {
+        entered.resolve();
+        await gate.promise;
+      }
+    });
+    const enable = () => manage("enable", { enabled: true });
+    const old = NodeAssert.rejects(enable());
+    await entered.promise;
+    await manage("enable", { enabled: false });
+    NodeAssert.equal(sockets[0].closed, true);
+    NodeAssert.equal((await enable()).enabled, true);
+    gate.resolve();
+    await old;
+    NodeAssert.equal((await manage("status")).enabled, true);
+    NodeAssert.equal(sockets[1].closed, false);
+  },
+);

@@ -360,6 +360,7 @@ function urgentControl(a) {
 }
 
 const formMethods = new Set([
+  "workbench.startProject",
   "workbench.configureTrigger",
   "workbench.submitForm",
   "workbench.resolveForm",

@@ -930,7 +930,7 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "trigger commits wait for their own projection and survive post-write read failure",
+  "trigger and project commits wait for their own projection and survive post-write read failure",
   async () => {
     const uuid = NodeCrypto.randomUUID,
       epoch = uuid(),
@@ -955,7 +955,7 @@ NodeTest.test(
             if (response === "read-error") throw new Error("/private/never-expose");
             return { daemon_epoch: epoch, cursor_seq: ++snaps, data: { tickets: [] } };
           }
-          NodeAssert.equal(method, "workbench.configureTrigger");
+          NodeAssert.ok(["workbench.configureTrigger", "workbench.startProject"].includes(method));
           if (response === "unknown") throw new Error("/private/never-expose");
           return response === "deny" ? { ok: false, issue: 1 } : { ok: true, id };
         },
@@ -963,33 +963,35 @@ NodeTest.test(
     };
     await openBots(c);
     try {
-      for (const state of ["ok", "read-error", "deny", "unknown"]) {
-        response = state;
-        const requestId = uuid(),
-          before = snapshots.findLast((v) => v.projectionId);
-        await handleBot(c, {
-          method: "workbench.configureTrigger",
-          requestId,
-          sourceId: uuid(),
-          mode: "manual",
-          targetId: uuid(),
-        });
-        const event = events.at(-1);
-        NodeAssert.equal(event.requestId, requestId);
-        NodeAssert.equal(
-          event.writeState,
-          state === "deny" ? "rejected" : state === "unknown" ? "unknown" : "committed",
-        );
-        NodeAssert.equal(event.projectionId, before.projectionId);
-        NodeAssert.equal(event.projectionSeq, before.projectionSeq + 1);
-        if (state === "ok") NodeAssert.equal(event.projectionSeq, snapshots.at(-1).projectionSeq);
-        if (state === "read-error") {
-          NodeAssert.equal(event.id, id);
-          NodeAssert.ok(event.issue);
-          NodeAssert.ok(snapshots.at(-1).issue);
+      for (const method of ["workbench.configureTrigger", "workbench.startProject"])
+        for (const state of ["ok", "read-error", "deny", "unknown"]) {
+          response = state;
+          const requestId = uuid(),
+            before = snapshots.findLast((v) => v.projectionId);
+          await handleBot(c, {
+            method,
+            requestId,
+            workers: [],
+            sourceId: uuid(),
+            mode: "manual",
+            targetId: uuid(),
+          });
+          const event = events.at(-1);
+          NodeAssert.equal(event.requestId, requestId);
+          NodeAssert.equal(
+            event.writeState,
+            state === "deny" ? "rejected" : state === "unknown" ? "unknown" : "committed",
+          );
+          NodeAssert.equal(event.projectionId, before.projectionId);
+          NodeAssert.equal(event.projectionSeq, before.projectionSeq + 1);
+          if (state === "ok") NodeAssert.equal(event.projectionSeq, snapshots.at(-1).projectionSeq);
+          if (state === "read-error") {
+            NodeAssert.equal(event.id, id);
+            NodeAssert.ok(event.issue);
+            NodeAssert.ok(snapshots.at(-1).issue);
+          }
+          NodeAssert.doesNotMatch(JSON.stringify(event), /never-expose/);
         }
-        NodeAssert.doesNotMatch(JSON.stringify(event), /never-expose/);
-      }
     } finally {
       for (const dispose of c.extra) dispose();
     }

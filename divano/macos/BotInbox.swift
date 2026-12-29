@@ -9,10 +9,12 @@ import SwiftUI
 // Opening settings must not invalidate every task, composer and inbox observer.
 @MainActor @Observable final class WorkbenchSettingsNavigation {
   private(set) var isOpen = false
-  var section = ""
+  private(set) var jump: UInt64 = 0
+  var section = "" { didSet { jump &+= 1 } }
   var historySelection = ""
   var page: String? {
     didSet {
+      if page == "安全与审批" && !section.isEmpty { jump &+= 1 }
       if (oldValue == nil) != (page == nil) { isOpen = page != nil }
       if page != "历史记录" && !historySelection.isEmpty { historySelection = "" }
       if page != "安全与审批" && !section.isEmpty { section = "" }
@@ -25,7 +27,17 @@ import SwiftUI
   enum State { case sending, rejected, unknown, syncing, saved, changed, preview }
   let id = UUID().uuidString.lowercased()
   let inspect: UInt64
-  let edge, source, target, targetBot, mode, slot, key: String
+  let edge, source, target, targetBot, mode, decisionID: String
+  let reservation: CollabKeyStore.Entry?
+  let accepted: Bool
+  var successMessage: String {
+    if !decisionID.isEmpty { return accepted ? "已接收投递，请查看最新轮次。" : "已拒绝该投递。" }
+    return mode.isEmpty ? "已记录请求，请核对轮次结果。" : "已保存并同步。"
+  }
+  func notSent() {
+    reservation?.finish(committed:false)
+    state = .rejected
+  }
   let revision: Int
   let automatic: Bool
   var state: State = .sending
@@ -34,11 +46,12 @@ import SwiftUI
   private var stream = ""
   private var floor = 0
 
-  init(_ fields: DeskObject, inspect: UInt64, slot: String = "") {
+  init(_ fields: DeskObject, inspect: UInt64, reservation: CollabKeyStore.Entry? = nil) {
     let item = SineItem(fields)
     self.inspect = inspect
-    self.slot = slot
-    key = item["key"]
+    self.reservation = reservation
+    decisionID = item["id"]
+    accepted = item.flag("accept")
     edge = item["edgeId"]
     revision = item.count("revision")
     source = item["sourceId"]
@@ -57,15 +70,11 @@ import SwiftUI
     }
     result = data.id
     guard data["writeState"] == "committed", !result.isEmpty else {
-      state = data["writeState"] == "rejected" ? .rejected : .unknown
+      if data["writeState"] == "rejected" { notSent() } else { state = .unknown }
       return
     }
-    if !slot.isEmpty, !key.isEmpty {
-      let bucket = method == "workbench.retryForm" ? CollabKeyStore.retryBucket : CollabKeyStore.submitBucket
-      if CollabKeyStore.load(bucket: bucket, slot: slot) == key {
-        CollabKeyStore.clear(bucket: bucket, slot: slot)
-      }
-    }
+    guard decisionID.isEmpty || decisionID == result else { state = .changed; return }
+    if reservation?.bucket != CollabKeyStore.receiverBucket { reservation?.finish(committed:true) }
     stream = data["projectionId"]
     floor = data.count("projectionSeq")
     guard !stream.isEmpty && floor > 0 else { state = .unknown; return }
@@ -75,6 +84,7 @@ import SwiftUI
   func reconcile(stream: String, sequence: Int, routes: [SineItem]) {
     guard state == .syncing, !stream.isEmpty, sequence > 0,
       self.stream != stream || sequence >= floor else { return }
+    reservation?.finish(committed:true)
     guard !mode.isEmpty else { state = .saved; return }
     guard edge.isEmpty || result == edge else { state = .changed; return }
     let current = routes.first { $0.id == result && BotSlice.routeKind($0) == .trigger }
@@ -119,6 +129,7 @@ import SwiftUI
   private(set) var cardAlerts = [String:String]()
   @Published private var projection = Projection() {
     didSet {
+      collaborationCache = nil
       trackVersion &+= 1
       attentionIDs = Set(tickets.map { $0["jobId"] }).union(waiting.map(\.id))
       cardAlerts = [:]
@@ -143,7 +154,31 @@ import SwiftUI
   @Published var formRows = [SineItem]()
   @Published var ticketImage: SineItem?
   @Published var formMore = false
-  @Published var formReceipt = ""
+  // Build only while inspecting collaboration. No extra work in track rendering.
+  struct CollaborationRoutes {
+    var byID = [String:SineItem]()
+    var related = [String:[SineItem]]()
+    var outgoing = [String:[SineItem]]()
+    var active = [SineItem]()
+    init(_ rows:[SineItem]) {
+      for row in rows {
+        if byID[row.id] == nil { byID[row.id] = row }
+        let source = row["sourceId"], target = row["targetId"]
+        related[source,default:[]].append(row)
+        if target != source { related[target,default:[]].append(row) }
+        guard row["projectId"].isEmpty, row["status"] != "removed", row["status"] != "revoked", row["mode"] != "reference" else { continue }
+        active.append(row)
+        outgoing[source,default:[]].append(row)
+      }
+    }
+  }
+  private var collaborationCache: CollaborationRoutes?
+  var collaborationRoutes: CollaborationRoutes {
+    if let index = collaborationCache { return index }
+    let index = CollaborationRoutes(routes)
+    collaborationCache = index
+    return index
+  }
   @Published private(set) var formRoundsCardId = ""
   @Published private(set) var formRoundsLoading = false
   private var roundsGeneration: UInt64 = 0
@@ -393,14 +428,17 @@ import SwiftUI
   private var projectionStream = ""
   private var projectionSequence = 0
   private var syncingForms = [FormOperation]()
+  @Published private(set) var formsWaiting = false
   private func reconcileForms() {
     for op in syncingForms {
       op.reconcile(stream: projectionStream, sequence: projectionSequence, routes: routes)
     }
     syncingForms.removeAll { $0.state != .syncing }
+    if formsWaiting != !syncingForms.isEmpty { formsWaiting = !syncingForms.isEmpty }
   }
   private struct Write {
     let form: FormOperation?
+    let project: CollabKeyStore.Entry?
     let method: String, owner: String, resource: String
     let draft: SentDraft?
     let uploadKey: String
@@ -911,7 +949,10 @@ import SwiftUI
         if method == "workbench.preferences" { preferenceIssue = failure }
         if method == "workbench.move" { loadTrack(model, requestOwner) }
         if !failure.isEmpty {
-          if method == "workbench.startProject" { projectPreview = SineItem() }
+          if method == "workbench.startProject" {
+            if data["writeState"] == "rejected" { write?.project?.finish(committed:false) }
+            projectPreview = SineItem()
+          }
           if method == "workbench.createCard" { cardCreatorIssue = failure }
           if method == "workbench.updateCard" { cardUpdateIssue = failure }
           if method == "workbench.stageAttachment" {
@@ -942,9 +983,7 @@ import SwiftUI
       if method == "workbench.startProject" {
         projectPreview = data.child("preflight")
         if !projectPreview["pin"].isEmpty { return }
-        if !data.id.isEmpty, let request = projectRequest {
-          CollabKeyStore.clear(bucket: CollabKeyStore.projectBucket, slot: projectSlot(request.digest))
-        }
+        if !data.id.isEmpty { write?.project?.finish(committed:true) }
         projectRequest = nil
         if projectsOpen { showProject(model, root: data.id) }
         return
@@ -953,7 +992,6 @@ import SwiftUI
         showProject(model, root: projectRoot)
       }
       if ["workbench.configureTrigger","workbench.submitForm","workbench.resolveForm","workbench.retryForm"].contains(method) {
-        formReceipt = data.id
         if method == "workbench.configureTrigger",let r = routes.first(where: { $0.id == data.id }) {
           loadTrack(model,r["targetBot"])
         }
@@ -1186,7 +1224,7 @@ import SwiftUI
     formTarget = canonicalCardId(targetId)
     formBot = targetBot
     clearRounds(cardId: formTarget.isEmpty ? formSource : formTarget)
-    if !formReceipt.isEmpty { formReceipt = "" }
+
     formInspectSeq &+= 1
     collaborationOpen = true
   }
@@ -1245,7 +1283,7 @@ import SwiftUI
         formEdgeId = edgeId
         formEdgeRevision = requestedRev
         formRouteAction = .remove
-        if !formReceipt.isEmpty { formReceipt = "" }
+
         formInspectSeq &+= 1
         collaborationOpen = true
         return
@@ -1274,7 +1312,7 @@ import SwiftUI
       formRouteAction = resolvedKind == .revoked ? .inspect : action
       let roundsTarget = !canonicalTarget.isEmpty ? canonicalTarget : canonicalSource
       clearRounds(cardId: roundsTarget)
-      if !formReceipt.isEmpty { formReceipt = "" }
+
       formInspectSeq &+= 1
       collaborationOpen = true
     }
@@ -1312,10 +1350,11 @@ import SwiftUI
       !model.isAuthorizingOrConfirming else {
       if operation == "workbench.listRounds" && formRoundsLoading { formRoundsLoading = false }
       rejectUpload()
-      form?.state = .rejected
+      form?.notSent()
       return
     }
     var body = fields
+    var projectEntry: CollabKeyStore.Entry?
     var roundGeneration: UInt64 = 0
     if operation == "workbench.listRounds" {
       let reqCard = fields["cardId"] as? String ?? ""
@@ -1336,15 +1375,18 @@ import SwiftUI
       let slot = projectSlot(digest)
       let pendingKey = CollabKeyStore.load(bucket: bucket, slot: slot)
       if let ready = preflight(for: fields), let request = projectRequest {
-        if pendingKey == nil && (UserDefaults.standard.dictionary(forKey: bucket)?.count ?? 0) >= 32 {
+        guard let entry = CollabKeyStore.reserve(bucket:bucket,slot:slot,proposed:request.key) else {
           issue = "待核对的项目请求已满，请先重新预检未确认的项目。"
           return
         }
-        CollabKeyStore.save(bucket: bucket, slot: slot, key: request.key)
+        projectEntry = entry
         body["expected"] = ready["pin"]
       } else {
         projectPreview = SineItem()
         body["previewOnly"] = true
+        if let pendingKey {
+          projectEntry = CollabKeyStore.Entry(bucket:bucket,slot:slot,key:pendingKey,fresh:false)
+        }
         let previous = projectRequest?.digest == digest ? projectRequest?.key : nil
         projectRequest = (digest, pendingKey ?? previous ?? UUID().uuidString.lowercased())
       }
@@ -1377,7 +1419,7 @@ import SwiftUI
       reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection, generation: roundGeneration)
     } else {
       if operation == "workbench.preferences" && !preferenceIssue.isEmpty { preferenceIssue = "" }
-      writes[id] = Write(form: form, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
+      writes[id] = Write(form: form, project:projectEntry, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
       if !issue.isEmpty { issue = "" }
     }
     body["method"] = operation
@@ -1391,7 +1433,8 @@ import SwiftUI
         clearRead(operation, fields: fields)
       } else {
         writes[id] = nil
-        form?.state = .rejected
+        projectEntry?.finish(committed:false)
+        form?.notSent()
         rejectUpload()
       }
     }
