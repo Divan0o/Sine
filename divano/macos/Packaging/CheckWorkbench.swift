@@ -53,7 +53,7 @@ private struct Element {
       with: type, location: point, modifierFlags: [],
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
       context: nil,
-      eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+      eventNumber: 1, clickCount: 1, pressure: (type == .leftMouseUp || type == .rightMouseUp) ? 0 : 1)!
     if let isolated = window as? OffscreenWindow {
       isolated.deliver(event, at: point)
       return
@@ -104,18 +104,37 @@ private final class OffscreenWindow: NSWindow {
   }
 
   private weak var pressed: NSView?
+  private weak var rightPressed: NSView?
   private(set) var firstRowHit = false
+  private(set) var lastHitKey: String?
   func deliver(_ event: NSEvent, at point: NSPoint) {
     guard let host = contentView else { return }
-    if event.type == .leftMouseDown {
-      pressed = host.hitTest(host.superview?.convert(point, from: nil) ?? point)
-      firstRowHit = pressed != nil && pressed === WorkbenchClick.HitArea.firstOption
-      pressed?.mouseDown(with: event)
-    } else if event.type == .leftMouseUp {
+    let local = host.superview?.convert(point, from: nil) ?? point
+    switch event.type {
+    case .leftMouseDown:
+      let hit = host.hitTest(local)
+      pressed = hit
+      firstRowHit = hit != nil && hit === WorkbenchClick.HitArea.firstOption
+      lastHitKey = (hit as? WorkbenchClick.HitArea)?.key
+      hit?.mouseDown(with: event)
+    case .leftMouseDragged:
+      pressed?.mouseDragged(with: event)
+    case .leftMouseUp:
       pressed?.mouseUp(with: event)
       pressed = nil
-    } else if event.type == .leftMouseDragged {
-      pressed?.mouseDragged(with: event)
+    case .rightMouseDown:
+      let hit = host.hitTest(local)
+      rightPressed = hit
+      firstRowHit = hit != nil && hit === WorkbenchClick.HitArea.firstOption
+      lastHitKey = (hit as? WorkbenchClick.HitArea)?.key
+      hit?.rightMouseDown(with: event)
+    case .rightMouseDragged:
+      rightPressed?.rightMouseDragged(with: event)
+    case .rightMouseUp:
+      rightPressed?.rightMouseUp(with: event)
+      rightPressed = nil
+    default:
+      break
     }
   }
   override var canBecomeKey: Bool { false }
@@ -178,8 +197,26 @@ private final class CheckWorkbench: NSObject {
         "previousId": "P\(i)", "updatedAt": jobs - i, "createdAt": jobs - i,
       ]
     }
+    if projectFixture {
+      for i in tracks.indices {
+        tracks[i]["role"] = i == 0 ? "standard" : "worker"
+        tracks[i]["tier"] = "L1A_FILE_IO"
+        tracks[i]["armed"] = 1
+        tracks[i]["fanout"] = 4
+      }
+    }
     model.post = { [unowned self] payload in
       let request = SineItem(payload)
+      if projectFixture && request["method"] == "workbench.getProject" {
+        projectReads += 1
+        let id = request["root"]
+        model.receive("botResult",["requestId":request["requestId"],"project":fixtureDetail(id)])
+        return true
+      }
+      if projectFixture && request["method"] == "workbench.startProject" {
+        misses += 1
+        return false
+      }
       if request["method"] == "workbench.reorder" {
         let input = tracks.compactMap { $0["id"] as? String }
         let output = request.strings("ids")
@@ -264,7 +301,16 @@ private final class CheckWorkbench: NSObject {
           "pending":0, "revision":1])
       }
     }
-    bots.receive("botInbox", SineItem(["jobs": projected, "bots": tracks, "routes":routes]), model: model)
+    var snapshot:DeskObject = ["jobs": projected, "bots": tracks, "routes":routes]
+    if projectFixture {
+      snapshot["projectionId"] = "fixture"
+      snapshot["projectionSeq"] = 1
+      snapshot["projects"] = ["P","Q"].map { ["id":$0,"goal":"协作项目 " + $0,"revision":2,"stage":"评审"] as DeskObject }
+      snapshot["tickets"] = [1,2].map { i in
+        ["ref":"t\(i)", "jobId":"J\(i)", "risk":"L3", "summary":"模型外发审批 \(i)", "status":"pending"]
+      }
+    }
+    bots.receive("botInbox", SineItem(snapshot), model: model)
   }
   func backgroundIsolated() -> Bool {
     guard background else { return true }
@@ -452,6 +498,11 @@ private final class CheckWorkbench: NSObject {
       check("generalControl", 100)
       check("returnCard", 100)
     }
+    if scenario.hasPrefix("cycles-") {
+      check("projectOpen",100)
+      check("projectReturn",100)
+    }
+    if scenario.hasPrefix("gear-") { check("gearMenuOffscreen",50) }
     if scenario == "collapsed" {
       check(frameMetric("collapsedSwitch", "collapsedSwitchOffscreen"), 50)
     }
@@ -903,7 +954,7 @@ private final class CheckWorkbench: NSObject {
         for y in stride(from:20.0,to:Double(host.bounds.height),by:80) {
           let point = host.convert(NSPoint(x:x,y:y),to:host.superview)
           var hit = host.hitTest(point)
-          while hit != nil && !(hit is SettingsSurface.Container) { hit = hit?.superview }
+          while hit != nil && !(hit is WorkbenchSurface<WorkbenchSettings>.Container) { hit = hit?.superview }
           guard hit != nil else { add("leakedHitX",x); add("leakedHitY",y); return false }
           checked += 1
         }
@@ -1165,23 +1216,25 @@ private final class CheckWorkbench: NSObject {
   }
 
   // Exercise real cached sections, including repeated requests for an anchor.
-  private func checkAnchors() -> Bool {
+  private func anchorVisible(_ name:String) -> Bool {
     func probe(_ view:NSView,_ name:String) -> NSView? {
       if view.identifier?.rawValue == "security-" + name { return view }
       for child in view.subviews { if let match = probe(child,name) { return match } }
       return nil
     }
+    guard let host = window.contentView, let v = probe(host,name), !v.isHiddenOrHasHiddenAncestor else { return false }
+    let frame = v.convert(v.bounds,to:nil)
+    return frame.height > 0 && v.visibleRect.intersects(v.bounds) && host.bounds.contains(NSPoint(x:frame.midX,y:frame.midY))
+  }
+
+  private func checkAnchors() -> Bool {
     defer { bots.settingsPage = nil }
     for name in ["resident","agent","remote","resident"] {
       bots.settingsPage = "通用"
       guard settleFrame() else { return false }
       bots.settingsNavigation.section = name
       bots.settingsPage = "安全与审批"
-      guard wait(for:{
-        guard let host = window.contentView, let v = probe(host,name), !v.isHiddenOrHasHiddenAncestor else { return false }
-        let frame = v.convert(v.bounds,to:nil)
-        return frame.height > 0 && v.visibleRect.height > 0 && host.bounds.contains(NSPoint(x:frame.midX,y:frame.midY))
-      }) else { add("missing-" + name,1); return false }
+      guard wait(for:{ anchorVisible(name) }) else { add("missing-" + name,1); return false }
       add("visible-" + name,1)
       bots.settingsPage = nil
       guard settleFrame() else { return false }
@@ -1345,7 +1398,12 @@ private final class CheckWorkbench: NSObject {
 
     // 4. Project edge routes read-only to ProjectPanel; never opens trigger editor
     for action: BotSlice.WireInspectAction in [.inspect, .edit, .remove] {
+      let fromSheet = bots.collaborationOpen
       bots.inspectRoute(model, route: projectRoute, action: action)
+      if fromSheet {
+        verify(!bots.projectsOpen && !bots.collaborationOpen,"waitForProjectSheet")
+        bots.panelDismissed(model,wires:true)
+      }
       verify(
         bots.projectsOpen && bots.projectRoot == "PROJ-1" && !bots.collaborationOpen,
         "projectRouteReadOnly_\(action.rawValue)"
@@ -1683,6 +1741,281 @@ private final class CheckWorkbench: NSObject {
       }
     }
   }
+  private var projectReads = 0
+  private var projectFixture:Bool {
+    args.contains("--project-cycles") || args.contains("--draft-cycles") || args.contains("--project-widths")
+  }
+  private func fixtureDetail(_ id:String) -> DeskObject {
+    var rows = [DeskObject]()
+    for r in 1...2 {
+      for (i,role) in ["R","A","B","V"].enumerated() {
+        rows.append(["round":r,"role":role,"attempt":1,"botId":"B\(i)",
+          "job":"J\(i+(2-r)*4)","status":r == 2 && i == 1 ? "needs_approval" : "completed",
+          "retained":i == 1 ? 1 : 0])
+      }
+    }
+    return ["id":id,"revision":2,"stage":"评审","round":2,"state":"reviewing",
+      "goal":String(repeating:"多轮协作方案 Long bilingual project ",count:7),
+      "plan":"核验第一轮结果，复用已确认步骤。","rows":rows,"used":6,"budget":8,
+      "notes":[["round":1,"issue":"校验","severity":"需整改","finding":"补充边界检查。"]]]
+  }
+
+  private func projectTrial(draft:Bool) -> Bool {
+    let before = projectReads
+    let saved = bots.projectDraft.fields
+    let start = now()
+    bots.openProject(model,root:draft ? "" : "P")
+    guard settleFrame(), bots.projectsOpen,
+          let close = root.find({ $0.id == "closeProjectPanel" && $0.enabled }),
+          close.rect.intersects(window.contentLayoutRect) else { return false }
+    add("projectOpen",now()-start)
+    if draft {
+      bots.showProject(model,root:"Q")
+      guard settleFrame(), bots.projectDetail.id == "Q" else { return false }
+      bots.showProject(model,root:"")
+      guard settleFrame(), bots.projectDraft.fields == saved else { return false }
+    } else if bots.projectDetail.items("rows").count != 8 { return false }
+    let end = now()
+    _ = close.read("accessibilityPerformPress")
+    guard settleFrame(), !bots.projectsOpen, bots.projectRoot.isEmpty,
+          bots.projectDetail.empty, !bots.projectIsReading, projectReads == before+1,
+          bots.projectDraft.fields == saved else {
+      add("openAfterClose",bots.projectsOpen ? 1 : 0)
+      add("projectReadDelta",Double(projectReads - before))
+      add("draftChanged",bots.projectDraft.fields != saved ? 1 : 0)
+      add("detailAfterClose",bots.projectDetail.empty ? 0 : 1)
+      return false
+    }
+    add("projectReturn",now()-end)
+    return backgroundIsolated()
+  }
+
+  private func projectWidths() -> Bool {
+    guard background, let host = window.contentView else { return false }
+    let widths:[CGFloat] = [620,854,979,980,981,1099,1100,1101,1280,1440]
+    window.minSize = NSSize(width:320,height:320)
+    for page in ["","P","draft"] {
+      if page == "draft" { prepareDraft() }
+      let rootID = page == "P" ? "P" : ""
+      bots.openProject(model,root:rootID)
+      guard settleFrame() else { return false }
+      let before = projectReads
+      let original = bots.projectDraft.fields
+      for scale:CGFloat in [1,1.3,1.5] {
+        model.scale = scale
+        for w in widths + widths.reversed() {
+          window.setContentSize(NSSize(width:w,height:594))
+          guard settleFrame(), settleFrame(), abs(host.bounds.width-w) < 1,
+                let close = root.find({ $0.id == "closeProjectPanel" && $0.enabled }),
+                close.rect.minX >= 0, close.rect.maxX <= w, close.rect.minY > 0,
+                close.rect.maxY <= window.contentLayoutRect.height + 1,
+                bots.projectDetail.id == rootID, projectReads == before, bots.projectDraft.fields == original
+          else { add("clipped-"+page,Double(w)); return false }
+          add("width-"+page,Double(w))
+        }
+      }
+      bots.closeProject(model)
+      guard settleFrame(), bots.projectDetail.empty else { return false }
+    }
+    return true
+  }
+  private func prepareDraft() {
+    let draft = bots.projectDraft
+    draft.begin("B0")
+    draft.fields.goal = String(repeating:"保留用户输入和工作区。",count:20)
+    draft.select("B1",true)
+    draft.fields.reviewer = "B2"
+    draft.changeRepo("/fixture/repo")
+    draft.fields.paths["B1"] = "src/one.swift\nsrc/two.swift"
+  }
+
+  private enum GearButton: String, CaseIterable {
+    case left, right
+    var down: NSEvent.EventType { self == .left ? .leftMouseDown : .rightMouseDown }
+    var dragged: NSEvent.EventType { self == .left ? .leftMouseDragged : .rightMouseDragged }
+    var up: NSEvent.EventType { self == .left ? .leftMouseUp : .rightMouseUp }
+  }
+
+  private func gearTrial(_ index:Int,_ button:GearButton,delay:Int,round:Int) -> Bool {
+    guard let isolated = window as? OffscreenWindow, backgroundIsolated(),
+          let gear = root.find({ $0.id == "gear" }), settleFrame() else { return false }
+    let menu = bots.gear
+    let before = menu.choices, clips = TaskLane.cardClicks, selected = bots.target
+    let key = index == 7 ? "zoom" : WorkbenchMenuController.items[index].id
+    func point(_ name:String) -> NSPoint? {
+      guard let r = menu.rect(name) else { return nil }
+      return NSPoint(x:r.midX,y:r.midY)
+    }
+    let origin = gear.center
+    let start = now()
+    gear.event(button.down,at:origin)
+    guard menu.isOpen, isolated.lastHitKey == "gear" else { return false }
+    if delay > 0 { gear.event(button.up,at:origin) }
+    guard menu.isOpen, settleFrame(), let target = point(key) else { return false }
+    let ready = now()-start
+    add("gearMenuOffscreen",ready)
+    if delay > 0 {
+      guard ready < Double(delay) else { return false }
+      pump(until:Date().addingTimeInterval(max(0,Double(delay) - (now()-start))/1000))
+      add("dispatchLag",now()-start-Double(delay))
+      gear.event(.leftMouseDown,at:target)
+      guard isolated.lastHitKey == key else { return false }
+    } else {
+      gear.event(button.dragged,at:target)
+    }
+    if index == 7 {
+      if delay > 0 { gear.event(.leftMouseUp,at:target) }
+      let step = delay == 0 ? 15 : 10 + round % 6
+      guard menu.zoom, settleFrame(), let last = point("scale-\(step)") else { return false }
+      for i in 1...12 {
+        let t = CGFloat(i)/12
+        let p = NSPoint(x:target.x+(last.x-target.x)*t,y:target.y+(last.y-target.y)*t)
+        if delay == 0 { gear.event(button.dragged,at:p) } else { menu.move(p) }
+        guard menu.zoom else { return false }
+      }
+      if delay > 0 { gear.event(.leftMouseDown,at:last) }
+      gear.event(delay == 0 ? button.up : .leftMouseUp,at:last)
+      guard model.scaleStep == step, menu.choices == before, settleFrame() else { return false }
+    } else {
+      let item = WorkbenchMenuController.items[index]
+      let sent = now()
+      gear.event(delay == 0 ? button.up : .leftMouseUp,at:target)
+      guard menu.choices == before+1, bots.settingsPage == item.page, settleFrame(),
+            bots.settingsNavigation.section == item.section,
+            let back = root.find({ $0.id == "back" && $0.enabled }) else { return false }
+      if !item.section.isEmpty {
+        guard wait(for:{ anchorVisible(item.section) }) else {
+          add("wrongSection",1)
+          return false
+        }
+      }
+      add("open-" + key,now() - sent)
+      back.click()
+      guard wait(for:{ bots.settingsPage == nil }), settleFrame() else { return false }
+    }
+    guard !menu.isOpen, WorkbenchMenuController.monitors == 0, bots.target == selected,
+          TaskLane.cardClicks == clips, backgroundIsolated() else { return false }
+    let i = Int(selected.dropFirst()) ?? 0
+    guard let card = task(i), card.enabled else { return false }
+    card.click()
+    return bots.target == "J\(i)" && TaskLane.cardClicks == clips + 1
+  }
+
+  private struct AnchoredMenuProbe: View {
+    let controller: WorkbenchMenuController
+    let anchorPoint: CGPoint
+    let scale: CGFloat
+    var body: some View {
+      Color.clear
+        .overlay(alignment: .topLeading) {
+          Color.clear
+            .frame(width: 24, height: 24)
+            .anchorPreference(key: GearAnchor.self, value: .bounds) { $0 }
+            .padding(.leading, anchorPoint.x)
+            .padding(.top, anchorPoint.y)
+        }
+        .overlayPreferenceValue(GearAnchor.self) { anchor in
+          if let anchor {
+            WorkbenchMenuOverlay(controller: controller, anchor: anchor, scale: scale)
+          }
+        }
+    }
+  }
+
+  private func gearEdges() -> Bool {
+    guard window is OffscreenWindow, let gear = root.find({ $0.id == "gear" }),
+          let card = task(0), settleFrame() else { return false }
+    let menu = bots.gear
+    let clicks = TaskLane.cardClicks, choices = menu.choices
+    let origin = gear.center, outside = card.center
+    for button in GearButton.allCases {
+      gear.event(button.down,at:origin)
+      guard menu.isOpen, settleFrame() else { return false }
+      gear.event(button.dragged,at:outside)
+      gear.event(button.up,at:outside)
+      guard !menu.isOpen, settleFrame() else { return false }
+      gear.event(button.down,at:origin)
+      gear.event(button.dragged,at:outside)
+      gear.event(button.dragged,at:origin)
+      gear.event(button.up,at:origin)
+      guard menu.isOpen, settleFrame() else { return false }
+      card.click()
+      guard !menu.isOpen, settleFrame() else { return false }
+      gear.event(button.down,at:origin)
+      gear.event(button.up,at:origin)
+      guard menu.isOpen, settleFrame(), let first = menu.rect("通用"), let second = menu.rect("工作目录") else { return false }
+      gear.event(button.down,at:NSPoint(x:first.midX,y:first.midY))
+      gear.event(button.up,at:NSPoint(x:second.midX,y:second.midY))
+      guard menu.isOpen, bots.settingsPage == nil else { return false }
+      gear.event(button.down,at:origin)
+      gear.event(button.up,at:origin)
+      guard !menu.isOpen, settleFrame() else { return false }
+    }
+    guard clicks == TaskLane.cardClicks, choices == menu.choices else { return false }
+    let probeWindow = OffscreenWindow(contentRect:NSRect(x:0,y:0,width:750,height:520),
+      styleMask:.borderless,backing:.buffered,defer:false)
+    defer { probeWindow.contentView = nil }
+    for (w,h,x,y) in [(750,520,30,14),(750,520,670,470),(376,218,280,16)] {
+      let menu = WorkbenchMenuController()
+      defer { menu.dismiss() }
+      let probe = NSHostingView(rootView:AnchoredMenuProbe(controller:menu,
+        anchorPoint:CGPoint(x:x,y:y),scale:1))
+      probe.sizingOptions = []
+      probeWindow.setContentSize(NSSize(width:w,height:h))
+      probe.frame = NSRect(x:0,y:0,width:w,height:h)
+      probeWindow.contentView = probe
+      menu.toggle(in:probeWindow,bots:bots,session:model)
+      guard menu.isOpen, settleFrame() else { return false }
+      probe.layoutSubtreeIfNeeded()
+      guard let parent = menu.rect("zoom"),let first = menu.rect("通用") else { return false }
+      add("parentX",parent.midX)
+      add("parentY",parent.midY)
+      add("firstY",first.midY)
+      if y > 400 && first.midY >= parent.midY { return false }
+      menu.move(NSPoint(x:parent.midX,y:parent.midY))
+      guard menu.zoom, settleFrame() else { return false }
+      probe.layoutSubtreeIfNeeded()
+      if w < 400 {
+        guard menu.rect("zoom-back") != nil else { return false }
+        _ = menu.key(126)
+        guard settleFrame() else { return false }
+      } else {
+        guard let target = menu.rect("scale-15") else { return false }
+        add("childX",target.midX)
+        guard (target.midX < parent.midX) == (x > 400) else { return false }
+      }
+      menu.dismiss()
+      probeWindow.contentView = nil
+      guard settleFrame(), !probeWindow.actuallyVisible, WorkbenchMenuController.monitors == 0 else { return false }
+      add("edgeWidth",Double(w))
+    }
+    return backgroundIsolated()
+  }
+
+  private func gearMatrix() {
+    guard background else { misses += 1; return }
+    let rounds = args.contains("--smoke") ? 1 : 100
+    let subset = args.filter { $0.hasPrefix("--row=") }.compactMap { Int($0.dropFirst(6)) }
+    for index in 0...7 where subset.isEmpty || subset.contains(index) {
+      for button in GearButton.allCases {
+        for delay in [0,95,110,130] {
+          for i in 0..<(delay == 0 ? 1 : rounds) {
+            guard autoreleasepool(invoking: { gearTrial(index,button,delay:delay,round:i) }) else {
+              misses += 1
+              add("failure-\(index)-\(button.rawValue)-\(delay)",Double(i))
+              bots.gear.dismiss()
+              bots.settingsPage = nil
+              _ = settleFrame()
+              break
+            }
+            add("\(index)-\(button.rawValue)-\(delay)",1)
+          }
+        }
+      }
+      report("gear-\(index)")
+    }
+  }
+
   func benchmark() {
     // Window-linked timestamps report display cadence, not GPU work duration.
     // A heartbeat gap measures main-run-loop unavailability, including modal tracking.
@@ -1726,6 +2059,17 @@ private final class CheckWorkbench: NSObject {
       model.scale = 1.5
       if !settleFrame() { misses += 1 }
     }
+    if args.contains("--project-widths") {
+      if !projectWidths() { misses += 1 }
+      report("projectWidths")
+      return
+    }
+    if args.contains("--gear-edges") {
+      if !gearEdges() { misses += 1 }
+      report("gearEdges")
+      return
+    }
+    if args.contains("--gear-matrix") { gearMatrix(); return }
     if args.contains("--anchors") {
       if !checkAnchors() { misses += 1 }
       report("anchors")
@@ -1750,10 +2094,12 @@ private final class CheckWorkbench: NSObject {
       }
       if args.contains("--cycles") {
         let batches = args.contains("--soak") ? 20 : 5
+        let withDraft = args.contains("--draft-cycles")
+        if withDraft { prepareDraft() }
         var warmRSS: Double?
         for batch in 0...batches {
-          for _ in 0..<(batch == 0 ? 50 : 100) {
-            guard autoreleasepool(invoking: { settingsTrial() }) else {
+          for _ in 0..<(projectFixture && args.contains("--smoke") ? 10 : batch == 0 ? 50 : 100) {
+            guard autoreleasepool(invoking: { projectFixture ? projectTrial(draft:withDraft) : settingsTrial() }) else {
               misses += 1
               report("cycles")
               return
@@ -1782,6 +2128,12 @@ private final class CheckWorkbench: NSObject {
           add("monitors",Double(WorkbenchMenuController.monitors))
           add("pending",Double(outstanding))
           if bots.gear.isOpen || WorkbenchMenuController.monitors != 0 || outstanding != 0 { misses += 1 }
+          if projectFixture {
+            add("projectReads",Double(projectReads))
+            add("projectPending",Double(bots.projectReadCount))
+            if bots.projectReadCount != 0 { misses += 1 }
+            if bots.projectsOpen || !bots.projectDetail.empty || bots.projectIsReading || !bots.projectSync.isEmpty { misses += 1 }
+          }
           report("cycles-" + String(batch))
         }
         return

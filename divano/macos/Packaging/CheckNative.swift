@@ -6408,6 +6408,15 @@ import SwiftUI
     precondition(invalidations == 0 && bots.target == "j0-0")
     let menuWindow = NSWindow(contentRect:.init(x:0,y:0,width:800,height:600), styleMask:.borderless, backing:.buffered,defer:false)
     let menu = bots.gear
+    menu.toggle(in:menuWindow,bots:bots,session:model,keyboard:false)
+    precondition(menu.highlight == -1 && !menu.key(49,flags:.control) && !menu.key(49,flags:.option))
+    precondition(menu.key(49) && menu.isOpen && bots.settingsPage == nil)
+    precondition(menu.key(125) && menu.highlight == 0)
+    precondition(menu.key(125) && menu.highlight == 7)
+    precondition(menu.key(124) && menu.zoom)
+    precondition(menu.key(53) && !menu.zoom && menu.isOpen)
+    precondition(menu.key(53) && !menu.isOpen && WorkbenchMenuController.monitors == 0)
+    precondition(SineSession.scaleStep(1.3000000000000003) == 13 && SineSession.scaleStep(99) == 15)
     let destinations = WorkbenchMenuController.items
     precondition(destinations.map(\.id) == ["通用","模型连接","工作目录","agent","remote","历史记录","帮助与诊断"])
     for i in destinations.indices {
@@ -6447,6 +6456,14 @@ import SwiftUI
   }
 
   static func checkStudioLifecycle() {
+    let suite = "SineProjectLifecycle-" + UUID().uuidString
+    let previous = CollabKeyStore.defaults
+    let isolated = UserDefaults(suiteName:suite)!
+    CollabKeyStore.defaults = isolated
+    defer {
+      CollabKeyStore.defaults = previous
+      isolated.removePersistentDomain(forName:suite)
+    }
     let host = Workbench()
     let model = host.session, bots = model.botSlice
     var posted = [SineItem]()
@@ -6476,8 +6493,9 @@ import SwiftUI
     next.botSlice.send(next, "workbench.startProject", projectDraft)
     let resumed = posted.removeLast()
     precondition(resumed.flag("previewOnly") && resumed["key"] == launch["key"])
-    next.receive("botResult",["requestId":resumed["requestId"],"id":"p"])
-    model.receive("botResult",["requestId":launch["requestId"],"id":"p"])
+    next.receive("botResult",["requestId":resumed["requestId"],"id":"p","writeState":"committed"])
+    precondition(next.botSlice.pendingProjectEntries.count == 1)
+    model.receive("botResult",["requestId":launch["requestId"],"id":"p","writeState":"committed","projectionId":"s","projectionSeq":1])
     precondition(bots.preflight(for: projectDraft) == nil)
     let project: DeskObject = ["id":"p","state":"confirming","stage":"待确认分工","revision":4,"goal":"离线协作"]
     model.receive("botInbox",["projects":[project]])
@@ -6814,6 +6832,214 @@ import SwiftUI
     window.contentView = nil
     print("PASS Bot filter, pause, trigger policy, gate comparison, locked L3, shared Needs You and artifact routing")
   }
+  static func checkProjectTimingGuards() {
+    let suite = "ProjectTimingChecks-" + UUID().uuidString
+    let previous = CollabKeyStore.defaults
+    let defaults = UserDefaults(suiteName: suite)!
+    CollabKeyStore.defaults = defaults
+    defer {
+      CollabKeyStore.defaults = previous
+      defaults.removePersistentDomain(forName: suite)
+    }
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let member: (String, String) -> DeskObject = { id, role in
+      ["id": id, "name": id, "role": role, "status": "active", "generation": 1, "tier": "L1A_FILE_IO"]
+    }
+    let members = [member("o", "standard"), member("a", "worker"), member("v", "worker")]
+    func project(_ id: String, _ revision: Int) -> DeskObject {
+      ["id": id, "revision": revision, "goal": "时序验收", "round": 1, "stage": "待确认",
+       "state": "confirming", "action": "confirm",
+       "rows": [["id": "j", "round": 1, "role": "R", "attempt": 1, "job": "j"]]]
+    }
+    func snap(_ stream: String, _ seq: Int, projects: [DeskObject]) {
+      model.receive("botInbox", [
+        "bots": members, "projects": projects, "projectionId": stream, "projectionSeq": seq,
+      ])
+    }
+    func readProject(_ request: SineItem, _ rev: Int) {
+      model.receive("botResult", [
+        "requestId": request["requestId"], "project": project(request["root"], rev),
+      ])
+    }
+    let pin = String(repeating: "c", count: 64)
+    let draft = bots.projectDraft
+    func fillDraft(_ goal: String) {
+      draft.fields.goal = goal
+      draft.fields.owner = "o"
+      if !draft.fields.members.contains("a") { draft.select("a", true) }
+      draft.fields.reviewer = "v"
+    }
+
+    // 1. Committed create across stream switch must not reconcile against pre-write stream.
+    snap("stream-a", 10, projects: [project("p", 1), project("q", 1)])
+    bots.openProject(model, root: "")
+    fillDraft("跨流创建")
+    bots.send(model, "workbench.startProject", draft.fields.payload)
+    let pre1 = posted.removeLast()
+    model.receive("botResult", ["requestId": pre1["requestId"], "writeState":"preview", "preflight": ["pin": pin]])
+    bots.send(model, "workbench.startProject", draft.fields.payload)
+    let create1 = posted.removeLast()
+    model.receive("botResult", [
+      "requestId": create1["requestId"], "id": "created", "writeState": "committed",
+      "projectionId": "stream-b", "projectionSeq": 1,
+    ])
+    precondition(bots.projectSync["created"]?.state == .syncing && bots.formsWaiting)
+    precondition(bots.projectRoot == "created" && bots.projectReadError == "已提交，页面同步中。")
+    precondition(bots.issue == "已提交，页面同步中。" && draft.fields.goal.isEmpty)
+    precondition(bots.pendingProjectEntries.count == 1)
+    let staleGet = posted.removeLast()
+    precondition(staleGet["method"] == "workbench.getProject" && staleGet["root"] == "created")
+    model.receive("botResult", ["requestId": staleGet["requestId"], "issue": "暂不可读"])
+    precondition(bots.projectReadError == "已提交，页面同步中。")
+    // Stream switches to stream-b seq 1: sync completes and re-reads.
+    snap("stream-b", 1, projects: [project("created", 1), project("p", 1), project("q", 1)])
+    precondition(bots.projectSync.isEmpty && !bots.formsWaiting && bots.pendingProjectEntries.isEmpty)
+    readProject(posted.removeLast(), 1)
+    precondition(bots.canActOnProject(bots.projectDetail))
+    // Out-of-order lower sequence on the same stream must not roll back projection.
+    snap("stream-b", 2, projects: [project("created", 2), project("p", 1), project("q", 1)])
+    snap("stream-b", 1, projects: [project("created", 1), project("p", 1), project("q", 1)])
+    precondition(bots.projects.first(where: { $0.id == "created" })?.count("revision") == 2)
+    readProject(posted.removeLast(), 2)
+
+    precondition(bots.issue.isEmpty)
+  }
+
+  static func checkProjectWorkbench() {
+    let suite = "ProjectChecks-" + UUID().uuidString
+    let previous = CollabKeyStore.defaults
+    let defaults = UserDefaults(suiteName:suite)!
+    CollabKeyStore.defaults = defaults
+    defer {
+      CollabKeyStore.defaults = previous
+      defaults.removePersistentDomain(forName:suite)
+    }
+    let host = Workbench()
+    let model = host.session, bots = model.botSlice
+    var posted = [SineItem]()
+    model.post = { posted.append(SineItem($0)); return true }
+    model.online = true
+    let member: (String,String) -> DeskObject = { id,role in
+      ["id":id,"name":id,"role":role,"status":"active","generation":1,"tier":"L1A_FILE_IO"]
+    }
+    let members = [member("o","standard"),member("a","worker"),member("v","worker")]
+    func project(_ id:String,_ revision:Int) -> DeskObject {
+      ["id":id,"revision":revision,"goal":"验收项目","round":1,"stage":"待确认","state":"confirming",
+       "action":"confirm","rows":[["id":"j","round":1,"role":"R","attempt":1,"job":"j"]]]
+    }
+    func snap(_ n:Int, rev:Int = 1) {
+      model.receive("botInbox",["bots":members,"projects":[project("p",rev),project("q",1)],"projectionId":"stream","projectionSeq":n])
+    }
+    func read(_ request:SineItem,_ rev:Int) {
+      model.receive("botResult",["requestId":request["requestId"],"project":project(request["root"],rev)])
+    }
+    snap(1)
+    let draft = bots.projectDraft
+    draft.fields.goal = "保留输入"
+    draft.fields.owner = "o"
+    draft.select("a",true)
+    draft.fields.reviewer = "v"
+    draft.changeRepo("/fixture/one")
+    draft.fields.paths["a"] = "a.txt"
+    draft.changeRepo("/fixture/one")
+    precondition(draft.fields.files("a") == ["a.txt"])
+    draft.changeRepo("")
+    precondition(draft.fields.members == ["a"] && draft.fields.paths.isEmpty && draft.fields.errors(bots.bots).isEmpty)
+    var invalid = draft.fields
+    invalid.reviewer = "a"
+    precondition(!invalid.errors(bots.bots).isEmpty)
+    invalid = draft.fields
+    invalid.repo = "fixture"
+    invalid.paths["a"] = "A.txt\na.txt"
+    precondition(!invalid.errors(bots.bots).isEmpty)
+    invalid.paths["a"] = (0...8).map { "\($0).txt" }.joined(separator:"\n")
+    precondition(!invalid.errors(bots.bots).isEmpty)
+    precondition(ProjectColumns.fit(979,scale:1) == .compact)
+    precondition(ProjectColumns.fit(980,scale:1) == .split)
+    precondition(ProjectColumns.fit(1099,scale:1) == .split)
+    precondition(ProjectColumns.fit(1100,scale:1) == .full)
+    precondition(ProjectColumns.fit(1100,scale:1.5) == .split)
+    precondition(ProjectColumns.fit(1099,scale:1,previous:.full) == .full)
+    bots.openProject(model,root:"p")
+    bots.showProject(model,root:"q")
+    bots.showProject(model,root:"p")
+    let recent = posted.removeLast()
+    let old = posted.removeLast(), first = posted.removeLast()
+    read(first,3); read(old,4)
+    precondition(bots.projectDetail.id.isEmpty)
+    read(recent,1)
+    let detail = bots.projectDetail
+    precondition(bots.canActOnProject(detail))
+    snap(2,rev:2)
+    precondition(!bots.canActOnProject(detail) && bots.projectDetail.id == "p")
+    bots.decideProject(model,detail:detail,choice:"cancel")
+    precondition(posted.count == 1 && posted[0]["method"] == "workbench.getProject")
+    read(posted.removeLast(),2)
+    bots.decideProject(model,detail:bots.projectDetail,choice:"pause")
+    bots.decideProject(model,detail:bots.projectDetail,choice:"cancel")
+    precondition(posted.count == 1 && posted[0]["choice"] == "pause")
+    let decision = posted.removeLast()
+    precondition(decision.count("revision") == 2 && !decision["key"].isEmpty)
+    model.receive("botInbox",["issue":"快照暂不可用。"])
+    model.receive("botResult",["requestId":decision["requestId"],"id":"p","writeState":"committed",
+      "issue":"刷新失败","projectionId":"stream","projectionSeq":3])
+    precondition(bots.projectSync["p"]?.state == .syncing && posted.isEmpty)
+    snap(3,rev:3)
+    precondition(bots.projectSync.isEmpty && bots.pendingProjectEntries.isEmpty)
+    read(posted.removeLast(),3)
+    bots.decideProject(model,detail:bots.projectDetail,choice:"confirm")
+    let lost = posted.removeLast()
+    model.receive("botResult",["requestId":lost["requestId"],"writeState":"unknown","issue":"断线"])
+    precondition(bots.hasUnresolvedDecision("p"))
+    bots.decideProject(model,detail:bots.projectDetail,choice:"confirm")
+    precondition(posted.isEmpty)
+    bots.closeProject(model)
+    model.showBotReader("botInbox")
+    bots.openProject(model,root:"q",anchor:"q")
+    precondition(!bots.projectsOpen && posted.isEmpty)
+    bots.panelDismissed(model)
+    precondition(bots.projectsOpen && bots.projectRoot == "q")
+    read(posted.removeLast(),1)
+    precondition(bots.canActOnProject(bots.projectDetail))
+    bots.closeProject(model)
+    precondition(model.panel?.id == "botInbox" && bots.inboxAnchor == "q")
+    model.closePanel()
+    precondition(draft.fields.goal == "保留输入" && draft.fields.members == ["a"])
+    let pin = String(repeating:"a",count:64)
+    func preview() {
+      bots.send(model,"workbench.startProject",draft.fields.payload)
+      let r = posted.removeLast()
+      precondition(r.flag("previewOnly"))
+      model.receive("botResult",["requestId":r["requestId"],"preflight":["pin":pin]])
+    }
+    preview()
+    bots.send(model,"workbench.startProject",draft.fields.payload)
+    let create = posted.removeLast()
+    precondition(!create.flag("previewOnly") && create["expected"] == pin)
+    model.receive("botResult",["requestId":create["requestId"],"writeState":"unknown"])
+    preview()
+    precondition(bots.projectPreview.empty && bots.pendingProjectEntries.count == 2)
+    bots.send(model,"workbench.startProject",draft.fields.payload)
+    let again = posted.removeLast()
+    precondition(again.flag("previewOnly") && again["key"] == create["key"])
+    model.receive("botResult",["requestId":again["requestId"],"writeState":"committed","id":"created",
+      "projectionId":"stream","projectionSeq":4])
+    precondition(bots.pendingProjectEntries.count == 2 && draft.fields.goal.isEmpty)
+    snap(4,rev:3)
+    precondition(bots.pendingProjectEntries.count == 1 && bots.projectSync.isEmpty)
+    draft.fields.goal = "旧输入"
+    bots.send(model,"workbench.startProject",draft.fields.payload)
+    let late = posted.removeLast()
+    draft.fields.goal = "新输入"
+    model.receive("botResult",["requestId":late["requestId"],"preflight":["pin":pin]])
+    precondition(bots.projectPreview.empty && draft.fields.goal == "新输入")
+    print("PASS responsive projects, preserved drafts, stale decisions, navigation sequencing and post-commit recovery")
+  }
+
   static func checkWriteReceipts() {
     let fields: DeskObject = ["edgeId":"a","sourceId":"s","targetId":"t","mode":"auto","revision":4,"autoSubmit":true]
     let route = SineItem(["id":"a","sourceId":"s","targetId":"t","mode":"auto","revision":5,"autoSubmit":1])
@@ -6866,8 +7092,8 @@ import SwiftUI
       SineItem(["id":"new","sourceId":"s","targetBot":"worker","mode":"manual","revision":1])
     ])
     precondition(committed.state == .saved && CollabKeyStore.entries.isEmpty)
-    for bucket in [CollabKeyStore.projectBucket,CollabKeyStore.submitBucket,CollabKeyStore.retryBucket] {
-      let capacity = bucket == CollabKeyStore.projectBucket ? 32 : 128
+    for bucket in [CollabKeyStore.projectBucket,CollabKeyStore.decisionBucket,CollabKeyStore.submitBucket,CollabKeyStore.retryBucket] {
+      let capacity = [CollabKeyStore.projectBucket,CollabKeyStore.decisionBucket].contains(bucket) ? 32 : 128
       for i in 0..<capacity {
         let slot = "slot-" + String(i)
         let entry = CollabKeyStore.reserve(bucket:bucket,slot:slot)!
@@ -6905,6 +7131,8 @@ import SwiftUI
     checkStudioReads()
     checkCollapsedTracks()
     checkStudioConsent()
+    checkProjectWorkbench()
+    checkProjectTimingGuards()
     checkStudioLifecycle()
     checkStudioProgress()
     checkStudioContinuation()
