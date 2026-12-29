@@ -1138,7 +1138,60 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert.equal(inbox().bots.find((b) => b.id === dedicated).removed, true);
       assert.equal((await rpc.request("jobs.get", { jobId: manual })).job.status, "cancelled");
       assert.equal((await manage("enable", { enabled: true })).enabled, true);
-      assert.equal((await manage("enable", { enabled: false })).enabled, false);
+      if (process.env.SINE_TRIGGER_BENCH === "1") {
+        // A real desktop write occupies the bridge queue AND waits inside
+        // discovery. The urgent stop must reach the same authenticated socket
+        // before the provider (an isolated fixture) responds or times out.
+        const original = read(peerFile);
+        const marker = join(home, "refresh-started");
+        const stops = [];
+        try {
+          for (const delay of [3000, 6000]) {
+            if (stops.length)
+              assert.equal((await manage("enable", { enabled: true })).enabled, true);
+            NodeFS.rmSync(marker, { force: true });
+            NodeFS.writeFileSync(
+              peerFile,
+              '(await import("node:fs")).writeFileSync(' +
+                JSON.stringify(marker) +
+                ', "ready");\n' +
+                "await new Promise(resolve => setTimeout(resolve, " +
+                delay +
+                "));\n" +
+                original,
+            );
+            const requestId = crypto.randomUUID();
+            let finished = false;
+            const pending = act({
+              ...creation,
+              name: "隔离等待" + delay,
+              key: crypto.randomUUID(),
+              op: "bot",
+              method: "workbench.create",
+              requestId,
+            }).finally(() => {
+              finished = true;
+            });
+            try {
+              await until(() => NodeFS.existsSync(marker), "slow fixture discovery");
+              const start = performance.now();
+              assert.equal((await manage("enable", { enabled: false })).enabled, false);
+              const elapsed = performance.now() - start;
+              assert.equal(finished, false, "stop must bypass in-flight discovery");
+              assert(elapsed <= 1000);
+              stops.push(elapsed);
+            } finally {
+              await pending;
+            }
+            assert.equal((await manage("status")).enabled, false);
+          }
+          console.log("PASS urgent Agent stop on the same WS during 3s/6s provider delays", stops);
+        } finally {
+          NodeFS.writeFileSync(peerFile, original);
+        }
+      } else {
+        assert.equal((await manage("enable", { enabled: false })).enabled, false);
+      }
       console.log(
         "PASS v8 empty card, first send, preview-bound cancellation, history retention and signed agent opt-in",
       );
