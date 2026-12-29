@@ -860,10 +860,13 @@ final class TaskWireController: ObservableObject {
         addItem("查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.inspectRoute(route, action: .inspect) }
       }
       if !route["sourceId"].isEmpty {
-        addItem("查看上游历史", "arrow.up.left") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
+        addItem("查看上游历史", "arrow.up.left") { [weak self] in
+          guard let self, let model = self.model else { return }
+          self.bots?.openReference(model, route: route, upstream: true)
+        }
       }
       menu.addItem(.separator())
-      let canUnlink = online && !route["sourceId"].isEmpty && !route["targetId"].isEmpty
+      let canUnlink = online && !route["sourceJobId"].isEmpty && !route["targetJobId"].isEmpty
       addItem("解除引用…", "link.badge.plus", enabled: canUnlink) { [weak self] in
         self?.inspectRoute(route, action: .remove)
       }

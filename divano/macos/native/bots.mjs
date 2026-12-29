@@ -445,6 +445,8 @@ class Inbox {
           "targetBot",
           "sourceShort",
           "targetShort",
+          "sourceJobId",
+          "targetJobId",
           "mode",
           "autoSubmit",
           "projectId",
@@ -645,6 +647,8 @@ class Inbox {
           "mode",
           "autoSubmit",
           "upgradeReference",
+          "sourceJobId",
+          "targetJobId",
         ]);
         break;
       case "workbench.submitForm":
@@ -1023,7 +1027,7 @@ class Inbox {
         management: {
           enabled: data.enabled === true,
           sessions: data.sessions.map((s) =>
-            pick(s, ["id", "code", "active", "expiresAt", "scopes"]),
+            pick(s, ["id", "code", "active", "expiresAt", "scopes", "remaining", "botIds", "repo"]),
           ),
           requests: data.requests.map((r) => pick(r, ["id", "title", "detail"])),
         },

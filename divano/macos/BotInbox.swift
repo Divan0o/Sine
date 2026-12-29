@@ -201,7 +201,10 @@ import SwiftUI
   @Published private(set) var preferenceIssue = ""
   @Published private(set) var issue = ""
   @Published private(set) var granted = ""
-  @Published var target = ""
+  private(set) var exactHistoryJob = ""
+  @Published var target = "" {
+    didSet { if target != exactHistoryJob { exactHistoryJob = "" } }
+  }
   @Published var selectedBot = ""
   @Published var prompt = ""
   @Published var editor: SineItem?
@@ -468,6 +471,7 @@ import SwiftUI
   /// - Cards with rounds/retries resolve to the latest execution job ID.
   func executionId(for cardId: String) -> String? {
     guard !cardId.isEmpty else { return nil }
+    if cardId == exactHistoryJob { return cardId }
     if let index = latestIndex[cardId] { return jobs[index].id }
     if let index = jobIndex[cardId] { return Self.resolveExecutionId(jobs[index], for: cardId) }
     if let detailJob = detail?.child("job") {
@@ -647,6 +651,7 @@ import SwiftUI
 
   func clearReader() {
     rememberHistory()
+    exactHistoryJob = ""
     selection &+= 1
     preview = ""
     if canLoadOlder { canLoadOlder = false }
@@ -1123,7 +1128,7 @@ import SwiftUI
         loadTrack(model, targetBot, anchor: refTarget)
       }
       let existingReads = Set(reads.keys)
-      openClip(model, refTarget)
+      openReference(model, route: route)
       tagRouteReads(since: existingReads, seq: reqSeq)
     case .trigger, .revoked:
       projectsOpen = false
@@ -1142,10 +1147,22 @@ import SwiftUI
       collaborationOpen = true
     }
   }
+  func openReference(_ model: SineSession, route: SineItem, upstream: Bool = false) {
+    let job = route[upstream ? "sourceJobId" : "targetJobId"]
+    let bot = route[upstream ? "sourceBot" : "targetBot"]
+    guard !job.isEmpty, !bot.isEmpty else { return }
+    choose(bot)
+    clearReader()
+    exactHistoryJob = job
+    target = job
+    if layout.collapsed { layout.collapsed = false }
+    send(model, "jobs.get", ["jobId": job])
+  }
+
   func openFormJob(_ model:SineSession,jobId:String) {
     guard !jobId.isEmpty else { return }
     collaborationOpen = false
-    clearReader(); target = jobId
+    clearReader(); exactHistoryJob = jobId; target = jobId
     send(model,"jobs.get",["jobId":jobId])
     let needsInbox = tickets.contains(where: { $0["jobId"] == jobId })
       || jobs.first(where: { $0.id == jobId })?["status"] == "needs_verification"

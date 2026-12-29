@@ -894,12 +894,12 @@ private final class CheckWorkbench: NSObject {
       "mode": "auto", "projectId": "PROJ-1", "status": "active", "revision": 2,
     ])
     let refRouteA = SineItem([
-      "id": "edge-ref-a", "sourceId": "J0", "targetId": "J_REF_A",
+      "id": "edge-ref-a", "sourceId": "J0", "targetId": "J1", "sourceJobId": "J0", "targetJobId": "J_REF_A",
       "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-RA",
       "mode": "reference", "status": "completed", "revision": 1,
     ])
     let refRouteB = SineItem([
-      "id": "edge-ref-b", "sourceId": "J0", "targetId": "J1",
+      "id": "edge-ref-b", "sourceId": "J0", "targetId": "J1", "sourceJobId": "J0", "targetJobId": "J_REF_B",
       "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
       "mode": "reference", "status": "completed", "revision": 1,
     ])
@@ -983,6 +983,7 @@ private final class CheckWorkbench: NSObject {
     // Rapidly click reference B before A resolves.
     bots.inspectRoute(model, route: refRouteB, action: .inspect)
     let targetAfterB = bots.target
+    verify(targetAfterB == "J_REF_B" && bots.executionId(for: targetAfterB) == "J_REF_B", "exactRoundHistory")
     // Deliver stale late response for A.
     bots.receive("botResult", SineItem([
       "requestId": heldRefRequestId,

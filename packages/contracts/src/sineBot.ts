@@ -206,6 +206,8 @@ const trialFields = {
 const trials = Schema.Array(Schema.Struct(trialFields));
 const trialKey = Schema.Struct({ trialId: Schema.String });
 const routeView = Schema.Struct({
+  sourceJobId: Schema.optional(Schema.String),
+  targetJobId: Schema.optional(Schema.String),
   projectId: Schema.optional(Schema.String),
   id: Schema.String,
   sourceId: Schema.String,
@@ -453,6 +455,8 @@ export const SineBotRpcGroup = RpcGroup.make(
       mode: Schema.Literals(["auto", "manual", "remove"]),
       autoSubmit: Schema.Boolean,
       upgradeReference: Schema.optional(Schema.Boolean),
+      sourceJobId: Schema.optional(Schema.String),
+      targetJobId: Schema.optional(Schema.String),
     }),
     success: result,
   }),

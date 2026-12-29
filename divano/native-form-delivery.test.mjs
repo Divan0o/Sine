@@ -5,6 +5,7 @@ import { fixture, approveLive, plan, settings } from "./bot-fixture.mjs";
 import { createBot, editLink, sendTurn } from "../apps/sine/src/bot/workbench.ts";
 import {
   configureTrigger,
+  referenceViews,
   routeViews,
   submitForm,
   resolveForm,
@@ -229,4 +230,157 @@ test("pausing the sender leaves a delivery ticket usable after resuming", async 
   await e.active.get(job);
   assert.equal(f.job(job).status, "completed");
   assert.equal(f.sent.length, 2);
+});
+
+test("referenceViews preserves two attempts per card pair, editLink removes exact pair, and upgradeReference refuses mismatched pairs", async (t) => {
+  const f = fixture(t),
+    e = f.engine(),
+    src1 = f.run();
+  await approveLive(e, src1);
+  const src2 = e.dispatch({ ...f.input, key: randomUUID() });
+  await approveLive(e, src2);
+  const dstBot = createBot(e, {
+    key: randomUUID(),
+    name: "接收",
+    provider: "codex",
+    model: settings.model,
+    waveform: "square",
+    color: "#7CB4FF",
+  });
+  const dst1 = e.dispatch({ ...f.input, botId: dstBot, key: randomUUID() });
+  await approveLive(e, dst1);
+  const dst2 = e.dispatch({ ...f.input, botId: dstBot, key: randomUUID() });
+  await approveLive(e, dst2);
+
+  e.s.run(
+    "UPDATE card_attempts SET card_id=?, round_no=0, attempt_no=2 WHERE job_id=?",
+    src1,
+    src2,
+  );
+  e.s.run(
+    "UPDATE card_attempts SET card_id=?, round_no=0, attempt_no=2 WHERE job_id=?",
+    dst1,
+    dst2,
+  );
+  e.s.run("DELETE FROM task_order WHERE job_id IN (?, ?)", src2, dst2);
+  e.s.run("DELETE FROM task_cards WHERE card_id IN (?, ?)", src2, dst2);
+
+  e.s.run("INSERT INTO task_links VALUES(?,?)", src1, dst1);
+  e.s.run("INSERT INTO task_links VALUES(?,?)", src2, dst2);
+
+  const srcShort = e.s.get("SELECT short_id FROM task_cards WHERE card_id=?", src1).short_id;
+  const dstShort = e.s.get("SELECT short_id FROM task_cards WHERE card_id=?", dst1).short_id;
+
+  const refs = referenceViews(e.s);
+  assert.equal(refs.length, 2);
+  const ref1 = refs.find((r) => r.id === `ref-${src1}-${dst1}`);
+  const ref2 = refs.find((r) => r.id === `ref-${src2}-${dst2}`);
+  assert.deepEqual(
+    { ...ref1 },
+    {
+      id: `ref-${src1}-${dst1}`,
+      sourceJobId: src1,
+      targetJobId: dst1,
+      sourceId: src1,
+      targetId: dst1,
+      sourceBot: f.botId,
+      targetBot: dstBot,
+      sourceShort: `${srcShort} · 0.1`,
+      targetShort: `${dstShort} · 0.1`,
+      mode: "reference",
+      autoSubmit: 0,
+      revision: 0,
+      status: "idle",
+      pending: 0,
+    },
+  );
+  assert.deepEqual(
+    { ...ref2 },
+    {
+      id: `ref-${src2}-${dst2}`,
+      sourceJobId: src2,
+      targetJobId: dst2,
+      sourceId: src1,
+      targetId: dst1,
+      sourceBot: f.botId,
+      targetBot: dstBot,
+      sourceShort: `${srcShort} · 0.2`,
+      targetShort: `${dstShort} · 0.2`,
+      mode: "reference",
+      autoSubmit: 0,
+      revision: 0,
+      status: "idle",
+      pending: 0,
+    },
+  );
+
+  // Stale unlink on cross-paired attempts must fail without altering existing links.
+  assert.throws(() => editLink(e, src1, dst2, true));
+  assert.throws(() => editLink(e, src2, dst1, true));
+  assert.equal(referenceViews(e.s).length, 2);
+
+  const upgradeBase = {
+    sourceId: src1,
+    targetId: dst1,
+    mode: "auto",
+    autoSubmit: true,
+    upgradeReference: true,
+  };
+  assert.throws(() => configureTrigger(e, { ...upgradeBase, sourceJobId: src1 }));
+  assert.throws(() => configureTrigger(e, { ...upgradeBase, targetJobId: dst1 }));
+  assert.throws(() =>
+    configureTrigger(e, { ...upgradeBase, sourceJobId: src1, targetJobId: dst2 }),
+  );
+  assert.throws(() =>
+    configureTrigger(e, { ...upgradeBase, sourceJobId: src2, targetJobId: dst1 }),
+  );
+
+  // Even when a foreign job pair exists in task_links, upgradeReference must refuse it.
+  const otherSrc = e.dispatch({ ...f.input, key: randomUUID() });
+  await approveLive(e, otherSrc);
+  const otherDst = e.dispatch({ ...f.input, botId: dstBot, key: randomUUID() });
+  await approveLive(e, otherDst);
+  e.s.run("INSERT INTO task_links VALUES(?,?)", otherSrc, dst1);
+  e.s.run("INSERT INTO task_links VALUES(?,?)", src1, otherDst);
+
+  assert.throws(() =>
+    configureTrigger(e, { ...upgradeBase, sourceJobId: otherSrc, targetJobId: dst1 }),
+  );
+  assert.throws(() =>
+    configureTrigger(e, { ...upgradeBase, sourceJobId: src1, targetJobId: otherDst }),
+  );
+  assert.equal(
+    e.s.get("SELECT count(*) n FROM task_links WHERE upstream=? AND downstream=?", otherSrc, dst1)
+      .n,
+    1,
+  );
+  assert.equal(
+    e.s.get("SELECT count(*) n FROM task_links WHERE upstream=? AND downstream=?", src1, otherDst)
+      .n,
+    1,
+  );
+  assert.equal(e.s.get("SELECT count(*) n FROM card_edges").n, 0);
+
+  editLink(e, otherSrc, dst1, true);
+  editLink(e, src1, otherDst, true);
+
+  // Removing one exact relation preserves the other attempt pair on the same cards.
+  editLink(e, src1, dst1, true);
+  assert.deepEqual(
+    referenceViews(e.s).map((r) => [r.id, r.sourceJobId, r.targetJobId, r.sourceId, r.targetId]),
+    [[`ref-${src2}-${dst2}`, src2, dst2, src1, dst1]],
+  );
+  assert.throws(() => editLink(e, src1, dst1, true));
+  assert.throws(() =>
+    configureTrigger(e, { ...upgradeBase, sourceJobId: src1, targetJobId: dst1 }),
+  );
+
+  // Upgrading the remaining matching original pair removes it and anchors the route on card IDs.
+  const edgeId = configureTrigger(e, { ...upgradeBase, sourceJobId: src2, targetJobId: dst2 });
+  assert.equal(referenceViews(e.s).length, 0);
+  const route = routeViews(e.s).find((r) => r.id === edgeId);
+  assert.equal(route.sourceId, src1);
+  assert.equal(route.targetId, dst1);
+  assert.equal(route.mode, "auto");
+  assert.equal(e.s.get("SELECT count(*) n FROM task_links").n, 0);
 });

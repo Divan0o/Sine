@@ -249,6 +249,18 @@ struct TaskCollaboration: View {
     CollabKeyStore.load(bucket: CollabKeyStore.submitBucket, slot: currentSubmitSlot)
   }
 
+  @SineState private var selectedReference = ""
+  private var matchingReferences: [SineItem] {
+    guard editingEdgeId.isEmpty, !useNewCard else { return [] }
+    return bots.routes.filter {
+      BotSlice.routeKind($0) == .reference && $0["sourceId"] == sourceCardId && $0["targetId"] == targetCardId
+    }
+  }
+  private var referenceToUpgrade: SineItem? {
+    let matches = matchingReferences
+    if matches.count == 1 { return matches.first }
+    return matches.first(where: { $0.id == selectedReference })
+  }
   private var canConfigureTrigger: Bool {
     guard onlineReady, !bots.busy, !sourceCardId.isEmpty, !isSourceRetired else { return false }
     if !editingEdgeId.isEmpty {
@@ -261,6 +273,9 @@ struct TaskCollaboration: View {
     guard !isTargetRetired else { return false }
     if useNewCard {
       return !targetBotId.isEmpty && !edgeLabel.trimmed.isEmpty
+    }
+    if !matchingReferences.isEmpty {
+      guard let route = referenceToUpgrade, !route["sourceJobId"].isEmpty, !route["targetJobId"].isEmpty else { return false }
     }
     return !targetCardId.isEmpty && targetCardId != sourceCardId
   }
@@ -783,6 +798,14 @@ struct TaskCollaboration: View {
 
   @ViewBuilder
   private var triggerButtons: some View {
+    if matchingReferences.count > 1 {
+      Picker("升级引用", selection: $selectedReference) {
+        Text("选择轮次").tag("")
+        ForEach(matchingReferences) { route in
+          Text(route["sourceShort"] + " → " + route["targetShort"]).tag(route.id)
+        }
+      }
+    }
     if !editingEdgeId.isEmpty {
       Button("移除连线…") {
         let payload = buildTriggerPayload(mode: "remove")
@@ -1080,21 +1103,21 @@ struct TaskCollaboration: View {
           Spacer(minLength: 4)
           if !route["targetId"].isEmpty {
             Button("查看目标历史") {
-              bots.openClip(model, route["targetId"])
+              bots.inspectRoute(model, route: route)
               dismiss()
             }
             .buttonStyle(QuietButton(pad: 5))
           }
           Button("解除引用…") {
             referenceRemoveConfirm = ReferenceRemoveConfirm(
-              sourceId: route["sourceId"],
-              targetId: route["targetId"],
+              sourceId: route["sourceJobId"],
+              targetId: route["targetJobId"],
               sourceShort: route["sourceShort"],
               targetShort: route["targetShort"]
             )
           }
           .buttonStyle(QuietButton(pad: 5))
-          .disabled(!onlineReady || bots.busy || route["sourceId"].isEmpty || route["targetId"].isEmpty)
+          .disabled(!onlineReady || bots.busy || route["sourceJobId"].isEmpty || route["targetJobId"].isEmpty)
         } else {
           Text(
             verbatim: [
@@ -1918,8 +1941,8 @@ struct TaskCollaboration: View {
         let kind = BotSlice.routeKind(exactRoute)
         if kind == .reference {
           referenceRemoveConfirm = ReferenceRemoveConfirm(
-            sourceId: exactRoute["sourceId"],
-            targetId: exactRoute["targetId"],
+            sourceId: exactRoute["sourceJobId"],
+            targetId: exactRoute["targetJobId"],
             sourceShort: exactRoute["sourceShort"],
             targetShort: exactRoute["targetShort"]
           )
@@ -2046,8 +2069,10 @@ struct TaskCollaboration: View {
       payload["instruction"] = edgeInstruction.trimmed
     } else {
       payload["targetId"] = effectiveTarget
-      if editingEdgeId.isEmpty && bots.routes.contains(where: { $0["mode"] == "reference" && $0["sourceId"] == effectiveSource && $0["targetId"] == effectiveTarget }) {
+      if let route = referenceToUpgrade {
         payload["upgradeReference"] = true
+        payload["sourceJobId"] = route["sourceJobId"]
+        payload["targetJobId"] = route["targetJobId"]
       }
     }
     return payload
@@ -2055,10 +2080,13 @@ struct TaskCollaboration: View {
 
   private func triggerConfirmSummary() -> String {
     var parts: [String] = []
+    if let route = referenceToUpgrade {
+      parts.append("仅升级 " + route["sourceShort"] + " → " + route["targetShort"] + "，保留其他轮次的引用。")
+    }
     let source = sourceTask?["shortId"] ?? shortIdTail(sourceCardId)
     let target = useNewCard ? edgeLabel.trimmed : (targetTask?["shortId"] ?? shortIdTail(targetCardId))
     parts.append("从 \(source) 递交到 \(target)")
-    parts.append("新增连线默认处理未来提交，补投过去结果需单独发起。若已有同向摘要引用，将升级为触发连线。外发仍须 L3 审批。")
+    parts.append("新增连线默认处理未来提交，补投过去结果需单独发起。外发仍须 L3 审批。")
     parts.append("上游自动提交（auto_submit）：\(autoSubmit ? "开启（完成后自动创建待投递表单）" : "关闭")")
     if let bot = targetBotItem {
       let armed = bot.count("armed") == 1

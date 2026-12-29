@@ -84,6 +84,7 @@ extension BotSlice {
   }
   func openClip(_ model: SineSession, _ id: String) {
     guard !id.isEmpty else { return }
+    if !exactHistoryJob.isEmpty { clearReader() }
     let execId = executionId(for: id)
     if target == id, let execId, history.last?.id == execId {
       if layout.collapsed { layout.collapsed = false }

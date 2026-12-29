@@ -116,6 +116,8 @@ export type Setup = {
   mode: "auto" | "manual" | "remove";
   autoSubmit: boolean;
   upgradeReference?: boolean | undefined;
+  sourceJobId?: string | undefined;
+  targetJobId?: string | undefined;
 };
 function revoke(e: BotEngine, r: Edge) {
   const { s } = e;
@@ -131,6 +133,14 @@ function revoke(e: BotEngine, r: Edge) {
   for (const row of s.all<{ job_id: string }>(
     `SELECT a.job_id FROM card_attempts a
     JOIN form_deliveries d ON a.card_id=d.target_id AND a.round_no=d.round_no
+    JOIN (
+      WITH RECURSIVE affected(id) AS (
+        SELECT job_id FROM job_runs WHERE status IN ('queued','running','needs_approval','blocked')
+        UNION SELECT job_id FROM form_outbox WHERE state='ready'
+        UNION SELECT f.parent_id FROM form_submissions f JOIN form_deliveries x ON x.submission_id=f.id WHERE x.state='pending'
+        UNION SELECT j.parent_job_id FROM job_runs j JOIN affected p ON p.id=j.job_id WHERE j.parent_job_id IS NOT NULL
+      ) SELECT id FROM affected
+    ) live ON live.id=a.job_id
     WHERE d.edge_id=?`,
     r.edge_id,
   )) {
@@ -174,7 +184,7 @@ export function configureTrigger(e: BotEngine, p: Setup) {
       createReceiver(
         s,
         p.botId ?? "",
-        text(p.label ?? "", 80),
+        text(p.label ?? "", 120),
         p.instruction ? text(p.instruction, 512, true) : "",
       );
     const dst = card(s, id),
@@ -197,16 +207,13 @@ export function configureTrigger(e: BotEngine, p: Setup) {
     need(supportedBot(s, from) && supportedBot(s, to), invalid);
     need(from.bot_id !== to.bot_id && from.status === "active" && to.status === "active", stale);
     if (p.upgradeReference && !old) {
-      // Upgrade only the selected direction. A failed cycle check rolls this
-      // deletion back with the rest of the change, including receiver creation.
+      // Legacy callers can only address a pair where job IDs equal the anchors.
+      const up = p.sourceJobId ?? src.card_id,
+        down = p.targetJobId ?? id;
+      need((p.sourceJobId === undefined) === (p.targetJobId === undefined), invalid);
+      need(sourceCard(s, up) === src.card_id && sourceCard(s, down) === id, stale);
       need(
-        s.run(
-          `DELETE FROM task_links WHERE upstream IN (
-        SELECT job_id FROM card_attempts WHERE card_id=?
-      ) AND downstream IN (SELECT job_id FROM card_attempts WHERE card_id=?)`,
-          src.card_id,
-          id,
-        ) === 1,
+        s.run("DELETE FROM task_links WHERE upstream=? AND downstream=?", up, down) === 1,
         stale,
       );
     }
@@ -747,6 +754,8 @@ function commitRetry(e: BotEngine, p: Retry, prepared?: ReturnType<typeof source
 
 type Route = {
   projectId?: string;
+  sourceJobId?: string;
+  targetJobId?: string;
   id: string;
   sourceId: string;
   targetId: string;
@@ -1044,9 +1053,11 @@ function resolveRouteStatus(
 }
 
 export function referenceViews(s: BotStore) {
-  return s.all<Route>(`SELECT DISTINCT 'ref-'||src.card_id||'-'||dst.card_id id,
+  return s.all<Route>(`SELECT 'ref-'||l.upstream||'-'||l.downstream id,
+    l.upstream sourceJobId,l.downstream targetJobId,
     src.card_id sourceId,dst.card_id targetId,src.bot_id sourceBot,dst.bot_id targetBot,
-    src.short_id sourceShort,dst.short_id targetShort,'reference' mode,0 autoSubmit,
+    src.short_id||' · '||a.round_no||'.'||a.attempt_no sourceShort,
+    dst.short_id||' · '||b.round_no||'.'||b.attempt_no targetShort,'reference' mode,0 autoSubmit,
     0 revision,'idle' status,0 pending
     FROM task_links l JOIN card_attempts a ON a.job_id=l.upstream JOIN card_attempts b ON b.job_id=l.downstream
     JOIN task_cards src ON src.card_id=a.card_id JOIN task_cards dst ON dst.card_id=b.card_id
