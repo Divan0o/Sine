@@ -2,7 +2,13 @@ import { cancellation } from "./cancelPreview.ts";
 import { jobFor, independentResult } from "./domain.ts";
 import { createCard, updateCard, type CreateCardInput } from "./draftCards.ts";
 import { createBot, renameBot, sendTurn } from "./workbench.ts";
-import { configureTrigger, submitLive } from "./forms.ts";
+import {
+  configureTrigger,
+  submitLive,
+  preflightTrigger,
+  previewTriggerChange,
+  type Setup,
+} from "./forms.ts";
 import { canonical, hash, invalid, need, stale, unavailable } from "./guards.ts";
 import { mobileText } from "../remote/projection.ts";
 import { Grant, publicName, uuid } from "./agentGrant.ts";
@@ -409,30 +415,60 @@ export async function execute(g: Grant, name: string, input: unknown) {
       case "request_disconnect": {
         const remove = name === "request_disconnect",
           r = remove ? edge(g, a.edgeId, a.revision) : a;
-        if (!remove && (a.autoSubmit || a.mode === "auto")) g.check("run");
-        if (!remove && a.autoSubmit) g.check("result");
         const source = card(g, r.sourceId),
           target = card(g, r.targetId);
+        const setup: Setup = {
+          sourceId: source.id,
+          targetId: target.id,
+          mode: remove ? "remove" : a.mode,
+          autoSubmit: !remove && a.autoSubmit,
+          ...(remove ? { edgeId: a.edgeId, revision: a.revision } : {}),
+        };
+        function checkAccess() {
+          g.check("connect");
+          if (setup.autoSubmit || setup.mode === "auto") g.check("run");
+          if (setup.autoSubmit) g.check("result");
+        }
+        checkAccess();
+        if (!remove) preflightTrigger(s, source.id, target.id);
+        const impact = remove ? previewTriggerChange(s, setup) : undefined;
+        const stopping = impact && (impact.jobs || impact.actions || impact.tickets);
+        if (impact) {
+          need(
+            !impact.derived && !impact.outputs && impact.botIds.every((id) => g.pins.has(id)),
+            unavailable,
+          );
+          if (stopping) g.check("cancel");
+          setup.expectedImpact = impact.digest;
+        }
         const summary =
           who(source.botId) + " / " + source.id + " → " + who(target.botId) + " / " + target.id;
+        const details = impact
+          ? "撤回 " +
+            impact.pending +
+            " 份投递 · 停止 " +
+            impact.jobs +
+            " 项任务 · 撤销 " +
+            impact.tickets +
+            " 张审批 · " +
+            impact.unknown +
+            " 项待核对"
+          : (setup.mode === "auto" ? "自动接收" : "手动接收") +
+            (setup.autoSubmit ? " · 自动提交" : "");
         return g.request(
-          remove ? "断开触发线" : "启用触发线",
-          summary + "\n" + r.mode + (r.autoSubmit ? " · 自动提交" : ""),
+          remove ? (stopping ? "断开触发线并停止关联任务" : "断开触发线") : "启用触发线",
+          summary + "\n" + details,
           () => {
-            g.check("connect");
+            checkAccess();
+            if (stopping) g.check("cancel");
             need(
               canonical(card(g, source.id)) === canonical(source) &&
                 canonical(card(g, target.id)) === canonical(target),
               stale,
             );
-            return configureTrigger(e, {
-              sourceId: r.sourceId,
-              targetId: r.targetId,
-              mode: remove ? "remove" : a.mode,
-              autoSubmit: !remove && a.autoSubmit,
-              ...(remove ? { edgeId: a.edgeId, revision: a.revision } : {}),
-            });
+            return configureTrigger(e, setup);
           },
+          remove ? "disconnect" : "connect",
         );
       }
       case "submit_form": {

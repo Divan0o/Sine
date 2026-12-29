@@ -34,6 +34,7 @@ export function publicName(text: string) {
   }
 }
 export type Confirmation = {
+  kind: "live" | "connect" | "disconnect";
   id: string;
   title: string;
   detail: string;
@@ -265,10 +266,16 @@ export class Grant {
       throw error;
     }
   }
-  request(title: string, detail: string, perform: NonNullable<Confirmation["perform"]>) {
+  request(
+    title: string,
+    detail: string,
+    perform: NonNullable<Confirmation["perform"]>,
+    kind: Confirmation["kind"] = "live",
+  ) {
     need(this.requests.size < 32 && detail.length <= 2000, unavailable);
     const id = uuid();
     this.requests.set(id, {
+      kind,
       id,
       title,
       detail,

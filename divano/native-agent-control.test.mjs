@@ -803,3 +803,133 @@ NodeTest.test("draft titles use UTF-16 units without clipping existing long titl
   await NodeAssert.rejects(create(label + "e"));
   await NodeAssert.rejects(create(""));
 });
+
+NodeTest.test(
+  "a human-confirmed disconnect cannot borrow cancellation or change its impact",
+  async (t) => {
+    const { configureTrigger, submitForm, routeViews, resolveForm } =
+      await import("../apps/sine/src/bot/forms.ts");
+    let refreshes = 0;
+    const { e, f, manage, connect } = setup(t, async () => {
+      refreshes++;
+    });
+    const targetBot = worker(e, "接收");
+    const sourceId = f.run();
+    await approveLive(e, sourceId);
+    const edgeId = configureTrigger(e, {
+      sourceId,
+      botId: targetBot,
+      label: "核对",
+      mode: "manual",
+      autoSubmit: false,
+    });
+    const targetId = routeViews(e.s).find((r) => r.id === edgeId).targetId;
+    const grant = async (cancel) => {
+      const c = connect();
+      await c.allow(["read", "connect", ...(cancel ? ["cancel"] : [])], [f.botId, targetBot], 8);
+      return c.call;
+    };
+    const limited = await grant(false),
+      full = await grant(true);
+    const request = (call) =>
+      call("request_disconnect", { edgeId, revision: 1, key: NodeCrypto.randomUUID() });
+    const approve = (req) => manage("resolve", { id: req.id, approve: true });
+    const preview = () =>
+      manage("previewTriggerChange", {
+        sourceId,
+        targetId,
+        edgeId,
+        revision: 1,
+        mode: "remove",
+        autoSubmit: false,
+      });
+    const first = await request(limited);
+    const submission = submitForm(e, {
+      jobId: sourceId,
+      key: NodeCrypto.randomUUID(),
+      targets: [{ edgeId, revision: 1 }],
+      title: "核对",
+      goal: "检查材料",
+      checks: "",
+      constraints: "",
+      includeResult: false,
+      newWork: false,
+    });
+    await NodeAssert.rejects(approve(first));
+    const before = await preview();
+    NodeAssert.equal(before.pending, 1);
+    const waiting = await request(limited);
+    const delivery = e.s.get("SELECT id FROM form_deliveries WHERE submission_id=?", submission);
+    resolveForm(e, { id: delivery.id, accept: true });
+    const job = e.s.get("SELECT job_id FROM card_attempts WHERE card_id=?", targetId).job_id;
+    NodeAssert.equal(f.job(job).status, "needs_approval");
+    await NodeAssert.rejects(approve(waiting));
+    await NodeAssert.rejects(request(limited));
+    const change = { edgeId, sourceId, targetId, revision: 1, mode: "manual", autoSubmit: true };
+    NodeAssert.throws(() => configureTrigger(e, { ...change, expectedImpact: before.digest }));
+    const current = await preview();
+    NodeAssert.equal(current.jobs, 1);
+    NodeAssert.equal(current.tickets, 1);
+    NodeAssert.throws(() => configureTrigger(e, { ...change, expectedImpact: current.digest }));
+    const permitted = await request(full);
+    NodeAssert.equal(permitted.status, "waiting_for_user");
+    NodeAssert.equal(f.job(job).status, "needs_approval");
+    NodeAssert.match(
+      (await manage("status")).requests.find((r) => r.id === permitted.id).detail,
+      /停止 1 项任务/,
+    );
+    await approve(permitted);
+    await NodeAssert.rejects(approve(permitted));
+    NodeAssert.equal(refreshes, 0);
+    NodeAssert.equal(f.job(job).status, "cancelled");
+    NodeAssert.equal(
+      e.s.get("SELECT status FROM approval_tickets WHERE job_id=?", job).status,
+      "revoked",
+    );
+    NodeAssert.equal(e.s.get("SELECT enabled FROM card_edges WHERE edge_id=?", edgeId).enabled, 0);
+  },
+);
+
+NodeTest.test(
+  "Agent link checks the graph and permissions before asking, then rechecks at approval",
+  async (t) => {
+    let refreshes = 0;
+    const { e, f, manage, call, allow } = setup(t, async () => {
+      refreshes++;
+    });
+    const dst = worker(e, "接收");
+    await allow(["read", "draft", "connect", "run"], [f.botId, dst], 12);
+    const create = async (botId) =>
+      (
+        await call("create_task", {
+          key: NodeCrypto.randomUUID(),
+          botId,
+          kind: botId === dst ? "receiver" : "manual",
+          label: "核对",
+          instruction: "",
+        })
+      ).cardId;
+    const sourceId = await create(f.botId),
+      other = await create(f.botId),
+      targetId = await create(dst);
+    const request = (targetId, autoSubmit = false) =>
+      call("connect_tasks", {
+        sourceId,
+        targetId,
+        autoSubmit,
+        mode: "manual",
+        key: NodeCrypto.randomUUID(),
+      });
+    await NodeAssert.rejects(request(sourceId));
+    await NodeAssert.rejects(request(other));
+    await NodeAssert.rejects(request(targetId, true));
+    NodeAssert.equal((await manage("status")).requests.length, 0);
+    const first = await request(targetId);
+    const second = await request(targetId);
+    await manage("resolve", { id: first.id, approve: true });
+    await NodeAssert.rejects(manage("resolve", { id: second.id, approve: true }));
+    await NodeAssert.rejects(request(targetId));
+    NodeAssert.equal(refreshes, 0);
+    NodeAssert.equal(e.s.get("SELECT count(*) n FROM card_edges").n, 1);
+  },
+);

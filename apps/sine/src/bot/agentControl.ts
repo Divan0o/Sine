@@ -1,3 +1,4 @@
+import { previewTriggerChange } from "./forms.ts";
 import { cancellation } from "./cancelPreview.ts";
 import { validateTool } from "../../../../divano/macos/native/agentTools.mjs";
 import { AgentSocket, type AgentPeer } from "./agentSocket.ts";
@@ -192,13 +193,46 @@ export class AgentControl {
         need(typeof id === "string" && typeof approve === "boolean", invalid);
         const g = [...this.sessions.values()].find((x) => x.requests.has(id));
         need(g, stale);
-        need(g.pending(g.requests.get(id)!), stale);
-        if (approve) {
+        const request = g.requests.get(id);
+        need(request && g.pending(request), stale);
+        if (approve && request.kind !== "connect" && request.kind !== "disconnect") {
           await this.refresh(AbortSignal.any([signal, g.abort.signal]));
           need(!signal.aborted, stale);
         }
         await g.decide(id, approve);
         break;
+      }
+      case "previewTriggerChange": {
+        const { sourceId, targetId, edgeId, revision, mode, autoSubmit } = exact(
+          input,
+          "sourceId",
+          "targetId",
+          "edgeId",
+          "revision",
+          "mode",
+          "autoSubmit",
+        );
+        need(
+          typeof sourceId === "string" &&
+            typeof targetId === "string" &&
+            typeof edgeId === "string" &&
+            typeof revision === "number" &&
+            Number.isSafeInteger(revision) &&
+            (mode === "manual" || mode === "auto" || mode === "remove") &&
+            typeof autoSubmit === "boolean",
+          invalid,
+        );
+        const { digest, jobs, pending, actions, tickets, outputs, unknown } = this.e.s.tx(() =>
+          previewTriggerChange(this.e.s, {
+            sourceId,
+            targetId,
+            edgeId,
+            revision,
+            mode,
+            autoSubmit,
+          }),
+        );
+        return { digest, jobs, pending, actions, tickets, outputs, unknown };
       }
       case "previewCancel": {
         const { jobId } = exact(input, "jobId");

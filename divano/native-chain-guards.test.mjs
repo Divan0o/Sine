@@ -6,6 +6,7 @@ import { decide } from "../apps/sine/src/bot/approvals.ts";
 import { actionsFor, jobFor } from "../apps/sine/src/bot/domain.ts";
 import {
   configureTrigger,
+  previewTriggerChange,
   liveDelivery,
   resolveForm,
   retryForm,
@@ -106,13 +107,18 @@ NodeTest.test(
     NodeAssert.equal(f.job(jobC).status, "needs_approval");
 
     // Delete A -> B after B completed and C was created.
-    configureTrigger(e, {
+    const removeAB = {
       sourceId: jobA,
       targetId: cardB,
       edgeId: edgeAB,
       revision: 1,
       mode: "remove",
       autoSubmit: false,
+    };
+    NodeAssert.throws(() => configureTrigger(e, removeAB));
+    configureTrigger(e, {
+      ...removeAB,
+      expectedImpact: previewTriggerChange(e.s, removeAB).digest,
     });
 
     NodeAssert.equal(f.job(jobB).status, "completed");
@@ -225,13 +231,18 @@ NodeTest.test(
     );
     NodeAssert.equal(liveDelivery(e.s, f.job(jobC)), true);
 
-    configureTrigger(e, {
+    const removeAB = {
       sourceId: jobA,
       targetId: cardB,
       edgeId: edgeAB,
       revision: 1,
       mode: "remove",
       autoSubmit: false,
+    };
+    NodeAssert.throws(() => configureTrigger(e, removeAB));
+    configureTrigger(e, {
+      ...removeAB,
+      expectedImpact: previewTriggerChange(e.s, removeAB).digest,
     });
 
     NodeAssert.equal(f.job(jobB).status, "cancelled");

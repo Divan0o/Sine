@@ -5,6 +5,7 @@ import { fixture, approveLive, plan, settings } from "./bot-fixture.mjs";
 import { createBot, editLink, sendTurn } from "../apps/sine/src/bot/workbench.ts";
 import {
   configureTrigger,
+  previewTriggerChange,
   referenceViews,
   routeViews,
   submitForm,
@@ -128,13 +129,18 @@ NodeTest.test(
     const j = rows().find((r) => r.jobId).jobId;
     NodeAssert.equal(f.job(j).status, "needs_approval");
     const p = f.approval();
-    configureTrigger(e, {
+    const removeKey = {
       sourceId: id,
       targetId: card,
       edgeId: key,
       revision: 1,
       mode: "remove",
       autoSubmit: false,
+    };
+    NodeAssert.throws(() => configureTrigger(e, removeKey));
+    configureTrigger(e, {
+      ...removeKey,
+      expectedImpact: previewTriggerChange(e.s, removeKey).digest,
     });
     NodeAssert.throws(() => e.decide(p));
     await f.restart();

@@ -646,6 +646,7 @@ class Inbox {
           "revision",
           "mode",
           "autoSubmit",
+          "expectedImpact",
           "upgradeReference",
           "sourceJobId",
           "targetJobId",
@@ -712,6 +713,7 @@ class Inbox {
             "allow",
             "revoke",
             "resolve",
+            "previewTriggerChange",
             "previewCancel",
             "previewRemoval",
             "remove",
@@ -988,6 +990,15 @@ class Inbox {
     need(result?.ok === true, knownMessage(messages, result?.issue));
     if (a.method === "workbench.manage") {
       const data = JSON.parse(result.id);
+      if (a.managementOp === "previewTriggerChange") {
+        const counts = ["jobs", "pending", "tickets", "unknown", "actions", "outputs"];
+        need(
+          /^[a-f0-9]{64}$/.test(data.digest) &&
+            counts.every((k) => Number.isSafeInteger(data[k]) && data[k] >= 0),
+          messages[0],
+        );
+        return { management: pick(data, ["digest", ...counts]) };
+      }
       if (a.managementOp === "previewCancel")
         return {
           management: pick(data, [
