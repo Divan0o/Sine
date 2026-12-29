@@ -267,7 +267,8 @@ private struct TrackHead: View, Equatable {
   }
 
   private func configure() {
-    bots.editor = bot
+    guard let current = bots.currentTrack(bot) else { return }
+    bots.editor = current
     model.show("bots")
   }
 
@@ -276,10 +277,56 @@ private struct TrackHead: View, Equatable {
     else { bots.selectTrack(model, bot.id) }
   }
 
-  var body: some View {
-    let canMoveUp = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: -1) != nil
-    let canMoveDown = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: 1) != nil
+  @SineState private var rename = false
+  @SineState private var draftName = ""
 
+  private func move(_ delta: Int) {
+    guard reorder?.accepts(botOrderIds) == true,
+          let next = BotDrop.movedStep(botOrderIds, id: bot.id, delta: delta) else {
+      bots.staleMenu()
+      return
+    }
+    bots.reorderTracks(model, next, expected: botOrderIds)
+  }
+
+  @ViewBuilder private var trackMenu: some View {
+    Button { bots.beginCreateCard(model, botId: bot.id) } label: {
+      Label(CardDraftChoice.creationTitle(bot), systemImage:"plus.square")
+    }
+    .disabled(!CardDraftChoice.isEligibleBot(bot))
+    .help(CardDraftChoice.creationHint(bot))
+    if CardDraftChoice.isDisabledProvider(bot) {
+      Button("历史与清理…") { bots.settingsPage = "历史记录" }
+    } else {
+      Button("重命名…") {
+        guard let live = bots.currentTrack(bot) else { return }
+        draftName = live["name"]
+        rename = true
+      }
+      Button("Bot 设置…", action: configure)
+    }
+    Divider()
+    Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
+      if bots.currentTrack(bot) != nil { solo = solo == bot.id ? "" : bot.id }
+    }
+    Button { move(-1) } label: { Label("上移", systemImage:"arrow.up") }
+      .disabled(!canReorderBots || botOrderIds.first == bot.id)
+    Button { move(1) } label: { Label("下移", systemImage:"arrow.down") }
+      .disabled(!canReorderBots || botOrderIds.last == bot.id)
+    if !CardDraftChoice.isDisabledProvider(bot) {
+      Button(paused ? "恢复" : "暂停") {
+        if let live = bots.currentTrack(bot) { bots.setTrack(model, live, paused ? "active" : "paused") }
+      }
+    }
+    if !bot.isRemoved {
+      Divider()
+      Button("从工作台删除，保留历史和文件…", role: .destructive) {
+        if bots.currentTrack(bot) != nil { confirmingRemoval = true }
+      }
+    }
+  }
+
+  var body: some View {
     return HStack(spacing: 5) {
       TrackReorderHandle(
         botId: bot.id,
@@ -339,6 +386,10 @@ private struct TrackHead: View, Equatable {
         WorkbenchClick(key: bot.id, select: pressTitle)
           .accessibilityHidden(true)
       }
+      .contextMenu { trackMenu }
+      .popover(isPresented: $rename) {
+        TrackRename(model: model, bots: bots, bot: bot, name: $draftName, rename: $rename)
+      }
 
       Button {
         bots.beginCreateCard(model, botId: bot.id)
@@ -350,63 +401,13 @@ private struct TrackHead: View, Equatable {
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .disabled(bot["status"] == "archived")
-      .help(
-        BotChoice.providers.contains(bot["provider"])
-          ? (bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…")
-          : "来源已停用，仅查看历史与清理"
-      )
+      .disabled(!CardDraftChoice.isEligibleBot(bot))
+      .help(CardDraftChoice.creationHint(bot))
       .accessibilityLabel(bot["role"] == "worker" ? "新建收件卡" : "新建任务卡")
       .accessibilityIdentifier("create-card-\(bot.id)")
 
       Menu {
-        Button {
-          bots.beginCreateCard(model, botId: bot.id)
-        } label: {
-          Label(bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…", systemImage: "plus.square")
-        }
-        .disabled(bot["status"] == "archived")
-        Divider()
-        Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
-          solo = solo == bot.id ? "" : bot.id
-        }
-        Divider()
-        Button {
-          if let next = BotDrop.movedStep(botOrderIds, id: bot.id, delta: -1) {
-            bots.reorderTracks(model, next)
-          }
-        } label: {
-          Label("上移", systemImage: "arrow.up")
-        }
-        .disabled(!canMoveUp)
-        Button {
-          if let next = BotDrop.movedStep(botOrderIds, id: bot.id, delta: 1) {
-            bots.reorderTracks(model, next)
-          }
-        } label: {
-          Label("下移", systemImage: "arrow.down")
-        }
-        .disabled(!canMoveDown)
-        if BotChoice.providers.contains(bot["provider"]) {
-          Divider()
-          Button(paused ? "恢复" : "暂停") {
-            bots.setTrack(model, bot, paused ? "active" : "paused")
-          }
-          Button("Bot 设置…") { configure() }
-        } else {
-          Divider()
-          Button {
-            bots.settingsPage = "历史记录"
-          } label: {
-            Label("历史与清理…", systemImage: "clock.arrow.circlepath")
-          }
-        }
-        if !bot.isRemoved {
-          Divider()
-          Button("从工作台删除，保留历史和文件…", role: .destructive) {
-            confirmingRemoval = true
-          }
-        }
+        trackMenu
       } label: {
         Image(systemName: "ellipsis")
           .font(.system(size: 12, weight: .medium))
@@ -448,6 +449,14 @@ struct WorkbenchClick: NSViewRepresentable {
     var select: ((Int) -> Void)?
     private var pressed: String?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func rightMouseDown(with event: NSEvent) {
+      if key == "gear" || key == "close-menu" { pressed = key }
+      else { super.rightMouseDown(with: event) }
+    }
+    override func rightMouseUp(with event: NSEvent) {
+      if key == "gear" || key == "close-menu" { mouseUp(with: event) }
+      else { super.rightMouseUp(with: event) }
+    }
     override func mouseDown(with event: NSEvent) {
       pressed = event.buttonNumber == 0 ? key : nil
     }

@@ -8,7 +8,16 @@ import SwiftUI
 
 // Opening settings must not invalidate every task, composer and inbox observer.
 @MainActor @Observable final class WorkbenchSettingsNavigation {
-  var page: String?
+  private(set) var isOpen = false
+  var section = ""
+  var historySelection = ""
+  var page: String? {
+    didSet {
+      if (oldValue == nil) != (page == nil) { isOpen = page != nil }
+      if page != "历史记录" && !historySelection.isEmpty { historySelection = "" }
+      if page != "安全与审批" && !section.isEmpty { section = "" }
+    }
+  }
 }
 
 // Only small, request-scoped metadata survives a panel switch. No draft text or attachment bytes.
@@ -287,7 +296,8 @@ import SwiftUI
   let layout = WorkbenchLayout()
   let composer = WorkbenchDrafts()
   @Published var browser = TrackBrowser() { didSet { trackVersion &+= 1 } }
-  private let settingsNavigation = WorkbenchSettingsNavigation()
+  let settingsNavigation = WorkbenchSettingsNavigation()
+  let gear = WorkbenchMenuController()
   var settingsPage: String? {
     get { settingsNavigation.page }
     set { settingsNavigation.page = newValue }
@@ -477,6 +487,18 @@ import SwiftUI
     openClip(model, target)
   }
 
+  func staleMenu() { issue = "操作对象已经改变，请重新打开菜单。" }
+
+  func currentTrack(_ bot: SineItem) -> SineItem? {
+    guard let live = visibleBots.first(where: { $0.id == bot.id }),
+          !live.isRemoved, live["status"] == bot["status"], live["provider"] == bot["provider"],
+          live["role"] == bot["role"], live.count("auth_generation") == bot.count("auth_generation") else {
+      staleMenu()
+      return nil
+    }
+    return live
+  }
+
   func newTask(_ id: String) {
     choose(id)
     if layout.collapsed { layout.collapsed = false }
@@ -487,8 +509,11 @@ import SwiftUI
   func beginCreateCard(_ model: SineSession, botId: String) {
     cardCreatorIssue = ""
     cardCreatorRequest = nil
-    if !botId.isEmpty,
-      let bot = visibleBots.first(where: { $0.id == botId && $0["status"] != "archived" }) {
+    if !botId.isEmpty {
+      guard let bot = visibleBots.first(where: { $0.id == botId }), CardDraftChoice.isEligibleBot(bot) else {
+        issue = "这条轨道已不可用，请先恢复或重新选择。"
+        return
+      }
       cardCreatorBotId = bot.id
     } else if !selectedBot.isEmpty,
       let bot = visibleBots.first(where: { $0.id == selectedBot && CardDraftChoice.isEligibleBot($0) }) {

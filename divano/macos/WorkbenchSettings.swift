@@ -39,21 +39,16 @@ private enum SettingsCategory: String, CaseIterable, Identifiable {
 }
 
 struct WorkbenchSettings: View {
-  @ObservedObject var model: SineSession
-  @ObservedObject var bots: BotSlice
+  let model: SineSession
+  let bots: BotSlice
 
   private var activePage: SettingsCategory {
     SettingsCategory(rawValue: bots.settingsPage ?? "") ?? .general
   }
 
-  private var appVersion: String {
-    let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-    return short.isEmpty ? "Sine" : "Sine " + short
-  }
-
   var body: some View {
     HStack(spacing: 0) {
-      sidebar
+      SettingsSidebar(model:model, bots:bots, activePage:activePage)
       Rectangle().fill(Ink.hairline).frame(width: 1)
       detailPane
     }
@@ -68,16 +63,109 @@ struct WorkbenchSettings: View {
     }
   }
 
-  private var sidebar: some View {
+  private var detailPane: some View {
+    let page = activePage
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(alignment: .center, spacing: 12) {
+        Image(systemName: page.symbol)
+          .font(.system(size: 19, weight: .medium))
+          .foregroundStyle(Ink.green)
+          .frame(width: 26)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(page.rawValue)
+            .font(.system(size: 20, weight: .semibold))
+          Text(page.subtitle)
+            .font(.system(size: 13))
+            .foregroundStyle(Ink.sub)
+        }
+        Spacer()
+        SettingsActivity(bots:bots)
+      }
+      .padding(.horizontal, 28)
+      .padding(.vertical, 18)
+
+      Rectangle().fill(Ink.hairline).frame(height: 1)
+
+      SettingsNotices(model:model)
+
+      ScrollViewReader { reader in
+        ScrollView {
+          detailContent(for: page)
+            .id(page)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+            .frame(maxWidth: 780, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear {
+          let target = bots.settingsNavigation.section
+          if page == .security && !target.isEmpty { reader.scrollTo(target, anchor:.top) }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .background(Ink.page)
+  }
+
+  @ViewBuilder
+  private func detailContent(for page: SettingsCategory) -> some View {
+    switch page {
+    case .general:
+      GeneralSettingsSection(model: model, bots: bots)
+    case .connections:
+      ConnectionsSettingsSection(model: model).task { if model.online { model.send("models") } }
+    case .workspace:
+      WorkspaceSettingsSection(model: model, bots: bots)
+    case .skillsAndKnowledge:
+      SkillsKnowledgeSection(model: model, bots: bots)
+    case .security:
+      SecuritySettingsSection(model: model, bots: bots)
+    case .history:
+      HistorySettingsSection(model: model, bots:bots)
+    case .diagnostics:
+      DiagnosticsSettingsSection(model: model, bots: bots)
+    }
+  }
+}
+
+private struct SettingsNotices: View {
+  @ObservedObject var model: SineSession
+  var body: some View {
+    if !model.message.isEmpty || !model.notice.isEmpty {
+      NoticeBar(model: model).padding(.horizontal, 28).padding(.top, 16)
+    }
+  }
+}
+
+private struct SettingsActivity: View {
+  @ObservedObject var bots: BotSlice
+  var body: some View {
+    if bots.busy { ProgressView().controlSize(.small) }
+  }
+}
+
+private struct SettingsSidebar: View {
+  @ObservedObject var model: SineSession
+  @ObservedObject var bots: BotSlice
+  let activePage: SettingsCategory
+
+  private var appVersion: String {
+    let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    return short.isEmpty ? "Sine" : "Sine " + short
+  }
+
+  var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack {
         Button {
-          bots.settingsPage = nil
+          if !bots.settingsNavigation.historySelection.isEmpty {
+            bots.settingsNavigation.historySelection = ""
+          } else { bots.settingsPage = nil }
         } label: {
           HStack(spacing: 6) {
             Image(systemName: "chevron.left")
               .font(.system(size: 13, weight: .semibold))
-            Text("返回工作台")
+            Text(bots.settingsNavigation.historySelection.isEmpty ? "返回工作台" : "返回记录列表")
               .font(.system(size: 14, weight: .medium))
           }
           .foregroundStyle(Ink.text)
@@ -87,7 +175,7 @@ struct WorkbenchSettings: View {
         }
         .buttonStyle(QuietButton(hot: true, pad: 4))
         .accessibilityIdentifier("back")
-        .accessibilityLabel("返回工作台")
+        .accessibilityLabel(bots.settingsNavigation.historySelection.isEmpty ? "返回工作台" : "返回记录列表")
         .keyboardShortcut(.cancelAction)
         Spacer(minLength: 0)
       }
@@ -140,70 +228,6 @@ struct WorkbenchSettings: View {
     case .security: return model.state.items("grants").count
     case .history: return 0
     default: return 0
-    }
-  }
-
-  private var detailPane: some View {
-    let page = activePage
-    return VStack(alignment: .leading, spacing: 0) {
-      HStack(alignment: .center, spacing: 12) {
-        Image(systemName: page.symbol)
-          .font(.system(size: 19, weight: .medium))
-          .foregroundStyle(Ink.green)
-          .frame(width: 26)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(page.rawValue)
-            .font(.system(size: 20, weight: .semibold))
-          Text(page.subtitle)
-            .font(.system(size: 13))
-            .foregroundStyle(Ink.sub)
-        }
-        Spacer()
-        if bots.busy {
-          ProgressView().controlSize(.small)
-        }
-      }
-      .padding(.horizontal, 28)
-      .padding(.vertical, 18)
-
-      Rectangle().fill(Ink.hairline).frame(height: 1)
-
-      if !model.message.isEmpty || !model.notice.isEmpty {
-        NoticeBar(model: model)
-          .padding(.horizontal, 28)
-          .padding(.top, 16)
-      }
-
-      ScrollView {
-        detailContent(for: page)
-          .id(page)
-          .padding(.horizontal, 28)
-          .padding(.vertical, 22)
-          .frame(maxWidth: 780, alignment: .leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(Ink.page)
-  }
-
-  @ViewBuilder
-  private func detailContent(for page: SettingsCategory) -> some View {
-    switch page {
-    case .general:
-      GeneralSettingsSection(model: model, bots: bots)
-    case .connections:
-      ConnectionsSettingsSection(model: model).task { if model.online { model.send("models") } }
-    case .workspace:
-      WorkspaceSettingsSection(model: model, bots: bots)
-    case .skillsAndKnowledge:
-      SkillsKnowledgeSection(model: model, bots: bots)
-    case .security:
-      SecuritySettingsSection(model: model, bots: bots)
-    case .history:
-      HistorySettingsSection(model: model, bots:bots)
-    case .diagnostics:
-      DiagnosticsSettingsSection(model: model, bots: bots)
     }
   }
 }
@@ -303,7 +327,7 @@ private struct GeneralSettingsSection: View {
         SettingsSectionHeader("文字与界面缩放", detail: "实时应用于会话正文与阅读视图，也可使用 ⌘= / ⌘- / ⌘0。")
         HStack(spacing: 12) {
           Text("100%").font(.system(size: 12)).foregroundStyle(Ink.sub).monospacedDigit()
-          Slider(value: scaleBinding, in: 1.0...1.5, step: 0.1)
+          Slider(value: scaleBinding, in: 1.0...1.5, step: 0.1).accessibilityIdentifier("general-scale")
           Text("150%").font(.system(size: 12)).foregroundStyle(Ink.sub).monospacedDigit()
           Text(verbatim: scalePercent)
             .font(.system(size: 14, weight: .medium))
@@ -329,7 +353,10 @@ private struct GeneralSettingsSection: View {
       VStack(alignment: .leading, spacing: 10) {
         SettingsSectionHeader("外观与窗口")
         DensityPreferences(zoom:bots.layout.zoom, layout:bots.layout)
-        ResidentControl(model:model,bots:bots)
+        Button("管理常驻服务…") {
+          bots.settingsNavigation.section = "resident"
+          bots.settingsPage = "安全与审批"
+        }
         HStack {
           Text("色彩主题")
           Spacer()
@@ -711,8 +738,8 @@ private struct SecuritySettingsSection: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
-      RemoteApprovalControl(model: model, remote: bots.remote)
-      AgentControlSection(model: model, bots: bots, management: bots.management)
+      RemoteApprovalControl(model: model, remote: bots.remote).id("remote")
+      AgentControlSection(model: model, bots: bots, management: bots.management).id("agent")
 
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 10) {
@@ -730,7 +757,7 @@ private struct SecuritySettingsSection: View {
             .foregroundStyle(bots.residentRepair ? Ink.warning : Ink.sub)
           }
           Spacer()
-          ResidentControl(model:model, bots:bots)
+          ResidentControl(model:model, bots:bots).id("resident")
             .buttonStyle(QuietButton(hot: true))
             .disabled(!model.online || bots.busy)
         }
@@ -804,7 +831,7 @@ private struct HistorySettingsSection: View {
   @ObservedObject var model: SineSession
   @ObservedObject var bots: BotSlice
   @SineState private var query = ""
-  @SineState private var selected = ""
+  private var selected: String { bots.settingsNavigation.historySelection }
   @SineState private var archiveID = ""
   @SineState private var offset = 0
   private var index: SineItem { model.historyIndex }
@@ -849,7 +876,7 @@ private struct HistorySettingsSection: View {
         }.card()
       }
       if !selected.isEmpty {
-        Button("返回记录列表") { selected = "" }
+        Button("返回记录列表") { bots.settingsNavigation.historySelection = "" }
         if record.id == selected {
           Text(verbatim:record["title"]).font(.headline)
           HStack {
@@ -859,8 +886,9 @@ private struct HistorySettingsSection: View {
             }
             if selected.hasPrefix("draft:") || selected.hasPrefix("oldDraft:") {
               Menu("复制到新草稿") {
-                ForEach(bots.bots.filter { $0["status"] == "active" && ["codex","antigravity"].contains($0["provider"]) }) { bot in
+                ForEach(bots.bots.filter(CardDraftChoice.acceptsDraft)) { bot in
                   Button(bot["name"]) {
+                    guard let live = bots.currentTrack(bot), CardDraftChoice.acceptsDraft(live) else { return }
                     bots.newTask(bot.id)
                     bots.drafts[bots.draftKey(bot.id,"")] = record["text"]
                     bots.settingsPage = nil
@@ -877,7 +905,7 @@ private struct HistorySettingsSection: View {
         if index["query"].caseInsensitiveCompare(query.trimmed) == .orderedSame && index.count("offset") == offset {
           ForEach(index.items("items")) { item in
             Button {
-              selected = item.id
+              bots.settingsNavigation.historySelection = item.id
               model.send("history.open",["id":item.id])
             } label: {
               HStack {

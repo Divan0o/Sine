@@ -113,7 +113,7 @@ struct TaskCollaboration: View {
   }
 
   private var availableActiveBots: [SineItem] {
-    availableBots.filter { $0["status"] != "archived" && BotChoice.providers.contains($0["provider"]) }
+    availableBots.filter(CardDraftChoice.isEligibleBot)
   }
 
   private func isBotRetired(_ botId: String) -> Bool {
@@ -2139,9 +2139,19 @@ struct TaskCollaboration: View {
     let checks = formChecks.trimmed
     let constraints = formConstraints.trimmed
     let allowNewWork = !isSourceWorker && newWork
+    let selected = selectedEdges
+    guard selected.count == selectedEdgeIds.count, !selected.isEmpty else {
+      notice = "目标连线已改变，请核对后重试。"
+      return
+    }
+    let targetItems: [DeskObject] = selected.compactMap { edge in
+      guard let revision = TrackBrowser.strictInt(edge.raw["revision"]), revision > 0 else { return nil }
+      return ["edgeId": edge.id, "revision": revision]
+    }
+    guard targetItems.count == selected.count else { notice = "连线版本无效，请刷新。"; return }
     let slot = submitSlot(
       jobId: jobId,
-      edges: selectedEdges,
+      edges: selected,
       title: title,
       goal: goal,
       checks: checks,
@@ -2151,9 +2161,6 @@ struct TaskCollaboration: View {
     )
     guard let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot) else { notice = "待核对请求已满，请先核对之前的提交。"; return }
 
-    let targetItems: [DeskObject] = selectedEdges.map { edge in
-      ["edgeId": edge.id, "revision": edge.count("revision")]
-    }
     var fields: DeskObject = [
       "jobId": jobId,
       "key": key,
@@ -2176,11 +2183,15 @@ struct TaskCollaboration: View {
           edge["sourceId"] == inspectCardId, edge["mode"] == "manual" else { return }
     guard let revision = TrackBrowser.strictInt(edge.raw["revision"]), revision > 0 else { return }
     let legacy = row["proofJobId"] + "/" + edge.id + "/"
-    let slot = CollabKeyStore.load(bucket: CollabKeyStore.submitBucket, slot: legacy) != nil ? legacy : legacy + String(revision)
+    guard CollabKeyStore.load(bucket: CollabKeyStore.submitBucket, slot: legacy) == nil else {
+      notice = "存在未核对的旧复验请求，无法确认原连线版本。请先查看历史轮次。"
+      return
+    }
+    let slot = legacy + String(revision)
     guard let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot) else { notice = "待核对请求已满，请先核对之前的提交。"; return }
     perform("workbench.submitForm",[
       "key": key, "jobId":row["jobId"], "proofJobId":row["proofJobId"],
-      "targets":[["edgeId":edge.id,"revision":edge.count("revision")] as DeskObject],
+      "targets":[["edgeId":edge.id,"revision":revision] as DeskObject],
       "title":"同版复验","goal":"在独立副本中复验获准补丁。","checks":"","constraints":"",
       "includeResult":false,"newWork":false
     ], slot: slot)
@@ -2231,7 +2242,7 @@ struct TaskCollaboration: View {
   }
 
   private func perform(_ method: String, _ fields: DeskObject, slot: String = "") {
-    guard operation?.state != .sending else { return }
+    guard operation?.state != .sending && operation?.state != .syncing else { return }
     let op = FormOperation(fields, inspect: bots.formInspectSeq, slot: slot)
     notice = ""
     operation = op

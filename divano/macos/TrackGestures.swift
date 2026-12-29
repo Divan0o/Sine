@@ -100,7 +100,8 @@ private final class TrackInsertionOverlayView: NSView {
 
 private final class TrackReorderMenuItemPayload {
   let ids: [String]
-  init(_ ids: [String]) { self.ids = ids }
+  let original: [String]
+  init(_ ids: [String], original: [String]) { self.ids = ids; self.original = original }
 }
 
 private final class DragToken {
@@ -196,13 +197,14 @@ final class TrackReorderController: ObservableObject {
 
   func makeContextMenu(for botId: String, orderIds: [String], canReorder: Bool) -> NSMenu {
     let menu = NSMenu()
+    menu.autoenablesItems = false
     let index = orderIds.firstIndex(of: botId)
 
     let moveUp = NSMenuItem(title: "上移", action: #selector(handleMenuMove(_:)), keyEquivalent: "")
     moveUp.target = self
     moveUp.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
     if canReorder, let next = BotDrop.movedStep(orderIds, id: botId, delta: -1) {
-      moveUp.representedObject = TrackReorderMenuItemPayload(next)
+      moveUp.representedObject = TrackReorderMenuItemPayload(next, original: orderIds)
       moveUp.isEnabled = true
     } else {
       moveUp.isEnabled = false
@@ -213,7 +215,7 @@ final class TrackReorderController: ObservableObject {
     moveDown.target = self
     moveDown.image = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)
     if canReorder, let next = BotDrop.movedStep(orderIds, id: botId, delta: 1) {
-      moveDown.representedObject = TrackReorderMenuItemPayload(next)
+      moveDown.representedObject = TrackReorderMenuItemPayload(next, original: orderIds)
       moveDown.isEnabled = true
     } else {
       moveDown.isEnabled = false
@@ -227,11 +229,15 @@ final class TrackReorderController: ObservableObject {
     return menu
   }
 
+  func accepts(_ original: [String]) -> Bool {
+    canReorder && latestOrderIds == original
+  }
+
   @objc private func handleMenuMove(_ sender: NSMenuItem) {
     guard canReorder, let payload = sender.representedObject as? TrackReorderMenuItemPayload else {
       return
     }
-    guard payload.ids.count == latestOrderIds.count, Set(payload.ids) == Set(latestOrderIds) else {
+    guard accepts(payload.original) else {
       return
     }
     onCommit?(payload.ids)
