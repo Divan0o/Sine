@@ -30,12 +30,17 @@ function makeFixture(t, longPath = false) {
     NodeFS.chmodSync(file, mode);
     return file;
   };
-  // No Node cold start in the 1200 ms peer deadline. The signed integration
-  // test exercises the real getsockopt checks on descriptor 3.
+  // Framing tests need a deterministic positive peer. Avoid launching a
+  // second process for each connection under full suite load. The signed
+  // integration separately verifies the real kernel peer on descriptor 3.
   const validTool = NodePath.join(tools, "peer-ok");
-  NodeFS.writeFileSync(validTool, '#!/bin/sh\n[ "$1" = "--peer" ] && exec /usr/bin/id -u\n', {
-    mode: 0o700,
-  });
+  NodeFS.writeFileSync(
+    validTool,
+    `#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "--peer" ] && printf '%s\\n' ${process.getuid()}\n`,
+    {
+      mode: 0o700,
+    },
+  );
   return { dir, root, tools, validTool, writeChecker };
 }
 
