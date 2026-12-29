@@ -16,6 +16,9 @@
 # or one second per idle state. --only task bot ... limits scenarios.
 # --only settingsPage measures page presentation directly for older revisions
 # that require a visible popover. Always test the candidate with settings and rapid.
+# For each of 500, 5000, and 5000 --links1000 run --recent --strict --gear-matrix.
+# --cycles --soak10000 measures 50 warm-ups and 100 batches of 100 in one process.
+# Add --project-cycles or --draft-cycles to exercise loaded projects and drafts.
 # --recent projects the 32 most recent jobs and serves per-track pages. Default
 # injects all rows at once to stress the view. Missing controls, dropped clicks or
 # wrong content fail the run. With --only, rapid checks quick settings clicks,

@@ -49,7 +49,7 @@ struct SettingsLayer: View {
     let page = bots.settingsPage
     let visible = page != nil
     if visible || keepGeneral {
-      SettingsSurface(model:model,bots:bots,visible:visible)
+      WorkbenchSurface(page: WorkbenchSettings(model:model,bots:bots),visible:visible)
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .accessibilityHidden(!visible)
         .onChange(of: page, initial:true) { _, destination in
@@ -61,14 +61,18 @@ struct SettingsLayer: View {
 
 // A single opaque hit target covers the lanes, including gaps between controls.
 // A hidden cached page must never receive a mouse, key or accessibility event.
-struct SettingsSurface: NSViewRepresentable {
-  let model:SineSession
-  let bots:BotSlice
+struct WorkbenchSurface<Page: View>: NSViewRepresentable {
+  // Page inputs are stable session objects. The hosted page observes its own changes.
+  let page: Page
   let visible:Bool
+  var layout: ProjectEditor.Layout?
+  var coversEditor = true
 
   final class Container: NSView {
-    let page:NSHostingView<WorkbenchSettings>
-    init(page:WorkbenchSettings) {
+    var layout: ProjectEditor.Layout?
+    var coversEditor = true
+    let page:NSHostingView<Page>
+    init(page:Page) {
       self.page = NSHostingView(rootView:page)
       super.init(frame:.zero)
       self.page.sizingOptions = []
@@ -79,7 +83,7 @@ struct SettingsSurface: NSViewRepresentable {
     required init?(coder:NSCoder) { nil }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if !page.isHidden { resignCoveredEditor(showing:true) }
+      if coversEditor && !page.isHidden { resignCoveredEditor(showing:true) }
     }
     func resignCoveredEditor(showing:Bool) {
       guard let window, let responder = window.firstResponder as? NSView,
@@ -93,9 +97,13 @@ struct SettingsSurface: NSViewRepresentable {
   }
 
   func makeNSView(context:Context) -> Container {
-    Container(page: WorkbenchSettings(model:model,bots:bots))
+    let host = Container(page:page)
+    host.layout = layout
+    host.coversEditor = coversEditor
+    return host
   }
   func updateNSView(_ container:Container, context:Context) {
+    if container.layout != layout { container.layout = layout; container.page.rootView = page }
     guard container.page.isHidden == visible else { return }
     container.resignCoveredEditor(showing:visible)
     container.page.isHidden = !visible
@@ -377,11 +385,7 @@ private struct GeneralSettingsSection: View {
   private var scaleBinding: Binding<Double> {
     Binding(
       get: { Double(model.scale) },
-      set: { raw in
-        let clamped = min(1.5, max(1.0, (raw * 10).rounded() / 10))
-        model.scale = CGFloat(clamped)
-        UserDefaults.standard.set(model.scale, forKey: "deskTextScale")
-      }
+      set: { model.setScaleStep(SineSession.scaleStep($0)) }
     )
   }
 
@@ -408,8 +412,7 @@ private struct GeneralSettingsSection: View {
             .foregroundStyle(Ink.sub)
           Spacer()
           Button("还原字号") {
-            model.scale = 1
-            UserDefaults.standard.set(model.scale, forKey: "deskTextScale")
+            model.setScaleStep(10)
           }
           .buttonStyle(QuietButton(hot: true))
           .disabled(model.scale == 1)

@@ -123,9 +123,7 @@ struct HarnessSheet: View {
       Spacer()
       if active {
         if consent { inboxButton(t) }
-        Button("取消") { bots.send(model, "harness.cancelTrial", ["trialId": t.id]) }.controlSize(
-          .small
-        ).disabled(!model.online || bots.busy)
+        StopTrial(model:model,bots:bots,id:t.id).controlSize(.small)
       } else if t.hasTrialReport {
         Button(selectedTrial?.id == t.id ? "查看中" : (status == "completed" ? "查看" : "进度")) {
           selectedVariant = ""

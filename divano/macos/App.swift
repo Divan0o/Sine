@@ -429,6 +429,14 @@ final class Workbench: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if pendingTerminate { return .terminateLater }
     let bots = session.botSlice
+    if bots.projectDraft.hasUnsavedWork {
+      let dialog = NSAlert()
+      dialog.messageText = "项目草稿仅在本次会话保留"
+      dialog.informativeText = "退出将丢失未提交的分工和目标。已提交的申请和待核对记录不会撤销。"
+      dialog.addButton(withTitle: "继续使用")
+      dialog.addButton(withTitle: "放弃草稿并退出")
+      guard dialog.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+    }
     while !bots.composer.flush() {
       let dialog = NSAlert()
       dialog.messageText = "Bot 草稿尚未保存"

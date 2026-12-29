@@ -22,10 +22,10 @@ import AppKit
       let command = PanelCommand.match(
         event.charactersIgnoringModifiers, flags: event.modifierFlags),
       (firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
-      (attachedSheet == nil && !desk.session.botSlice.projectsOpen &&
-        !desk.session.botSlice.cardCreatorOpen && desk.session.botSlice.editingCard == nil) || command == .pause
+      (attachedSheet == nil && desk.session.panel == nil && !desk.session.botSlice.navigationBlocked) || command == .pause
     else { return super.performKeyEquivalent(with: event) }
     if event.isARepeat { return true }
+    desk.session.botSlice.gear.dismiss()
     switch command {
     case .bot: desk.createBot()
     case .form: desk.showPrivateForm()
@@ -142,16 +142,15 @@ extension Workbench {
       """)
   }
 
-  private func scale(_ value: CGFloat) {
-    session.scale = min(1.5, max(1, value))
-    UserDefaults.standard.set(session.scale, forKey: "deskTextScale")
+  private func scale(_ step:Int) {
+    session.botSlice.gear.dismiss()
+    session.setScaleStep(step)
   }
-  @objc func magnify() { scale(session.scale + 0.1) }
-  @objc func reduce() { scale(session.scale - 0.1) }
-  @objc func resetScale() { scale(1) }
+  @objc func magnify() { scale(session.scaleStep + 1) }
+  @objc func reduce() { scale(session.scaleStep - 1) }
+  @objc func resetScale() { scale(10) }
   private var canNavigate: Bool {
-    window?.attachedSheet == nil && session.panel == nil && !session.botSlice.projectsOpen &&
-      !session.botSlice.cardCreatorOpen && session.botSlice.editingCard == nil &&
+    window?.attachedSheet == nil && session.panel == nil && !session.botSlice.navigationBlocked &&
       (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true
   }
   @objc func startTask() {

@@ -2,18 +2,7 @@ import AppKit
 import SwiftUI
 
 enum TrackShared {
-  static func dynamicColor(_ light: Int, _ dark: Int) -> NSColor {
-    NSColor(name: nil) { appearance in
-      let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-      return NSColor(
-        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-        green: CGFloat((hex >> 8) & 0xFF) / 255,
-        blue: CGFloat(hex & 0xFF) / 255,
-        alpha: 1
-      )
-    }
-  }
-
+  static func dynamicColor(_ light:Int,_ dark:Int) -> NSColor { Ink.dynamicColor(light,dark) }
   static let amber = dynamicColor(0x9A4E00, 0xFFB85C)
   static let red = dynamicColor(0xB42318, 0xFF7A70)
   static let green = dynamicColor(0x00795D, 0x58D6AB)
@@ -98,14 +87,16 @@ private final class TrackInsertionOverlayView: NSView {
   }
 }
 
-private final class TrackReorderMenuItemPayload {
-  let ids: [String]
-  let original: [String]
-  let generation: UInt64
-  init(_ ids: [String], original: [String], generation:UInt64) {
-    self.ids = ids
-    self.original = original
-    self.generation = generation
+enum TrackStep: Int, CaseIterable {
+  case up = -1, down = 1
+  var id: String { self == .up ? "track.up" : "track.down" }
+  var title: String { self == .up ? "上移" : "下移" }
+  var symbol: String { self == .up ? "arrow.up" : "arrow.down" }
+  func reason(_ id:String, _ order:[String], allowed:Bool) -> String? {
+    if !allowed || order.isEmpty { return "当前视图无法排序" }
+    if self == .up, order.first == id { return "已在首位" }
+    if self == .down, order.last == id { return "已在末位" }
+    return nil
   }
 }
 
@@ -205,55 +196,25 @@ final class TrackReorderController: ObservableObject {
     return nil
   }
 
-  func makeContextMenu(for botId: String, orderIds: [String], canReorder: Bool) -> NSMenu {
+  func makeContextMenu(for botId:String, orderIds:[String], canReorder:Bool) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    let index = orderIds.firstIndex(of: botId)
-
-    let moveUp = NSMenuItem(title: "上移", action: #selector(handleMenuMove(_:)), keyEquivalent: "")
-    moveUp.target = self
-    moveUp.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
-    if canReorder, let next = BotDrop.movedStep(orderIds, id: botId, delta: -1) {
-      moveUp.representedObject = TrackReorderMenuItemPayload(next, original: orderIds, generation:generation)
-      moveUp.isEnabled = true
-    } else {
-      moveUp.isEnabled = false
-    }
-    moveUp.identifier = .init("track.up")
-    if !moveUp.isEnabled { moveUp.toolTip = canReorder ? "已在首位" : "当前视图无法排序" }
-    menu.addItem(moveUp)
-
-    let moveDown = NSMenuItem(title: "下移", action: #selector(handleMenuMove(_:)), keyEquivalent: "")
-    moveDown.target = self
-    moveDown.image = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)
-    if canReorder, let next = BotDrop.movedStep(orderIds, id: botId, delta: 1) {
-      moveDown.representedObject = TrackReorderMenuItemPayload(next, original: orderIds, generation:generation)
-      moveDown.isEnabled = true
-    } else {
-      moveDown.isEnabled = false
-    }
-    moveDown.identifier = .init("track.down")
-    if !moveDown.isEnabled { moveDown.toolTip = canReorder ? "已在末位" : "当前视图无法排序" }
-    menu.addItem(moveDown)
-
-    if index == nil {
-      moveUp.isEnabled = false
-      moveDown.isEnabled = false
+    let captured = generation
+    let allowed = canReorder && orderIds.contains(botId)
+    for step in TrackStep.allCases {
+      let hint = step.reason(botId,orderIds,allowed:allowed)
+      menu.addItem(WorkbenchMenuItem(id:step.id,title:step.title,symbol:step.symbol,enabled:hint == nil,toolTip:hint) { [weak self] in
+        guard let self, hint == nil, captured == self.generation, self.accepts(orderIds),
+              let next = BotDrop.movedStep(orderIds,id:botId,delta:step.rawValue)
+        else { self?.onStale?(); return }
+        self.onCommit?(next)
+      })
     }
     return menu
   }
 
   func accepts(_ original: [String]) -> Bool {
     canReorder && latestOrderIds == original
-  }
-
-  @objc private func handleMenuMove(_ sender: NSMenuItem) {
-    guard let payload = sender.representedObject as? TrackReorderMenuItemPayload,
-      payload.generation == generation, accepts(payload.original) else {
-      onStale?()
-      return
-    }
-    onCommit?(payload.ids)
   }
 
   func trackPointer(
@@ -725,19 +686,10 @@ struct TrackReorderHandle: NSViewRepresentable {
       toolTip = canReorder ? "拖动调整轨道顺序" : "过滤或仅看单个 Bot 时不可排序"
 
       var actions: [NSAccessibilityCustomAction] = []
-      if canReorder, BotDrop.movedStep(orderIds, id: botId, delta: -1) != nil {
-        actions.append(
-          NSAccessibilityCustomAction(name: "上移") { [weak self] in
-            self?.performStep(-1) ?? false
-          }
-        )
-      }
-      if canReorder, BotDrop.movedStep(orderIds, id: botId, delta: 1) != nil {
-        actions.append(
-          NSAccessibilityCustomAction(name: "下移") { [weak self] in
-            self?.performStep(1) ?? false
-          }
-        )
+      for step in TrackStep.allCases where step.reason(botId,orderIds,allowed:canReorder) == nil {
+        actions.append(NSAccessibilityCustomAction(name:step.title) { [weak self] in
+          self?.performStep(step.rawValue) ?? false
+        })
       }
       setAccessibilityCustomActions(actions)
     }

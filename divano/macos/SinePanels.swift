@@ -44,9 +44,17 @@ struct SinePanels: View {
       } else if ["topics", "search", "running", "recent", "archived"].contains(id) {
         content.id(id).padding(24)
       } else {
-        ScrollView {
-          content.id(id).padding(24).frame(maxWidth: .infinity, alignment: .leading)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        ScrollViewReader { proxy in
+          ScrollView {
+            content.id(id).padding(24).frame(maxWidth: .infinity, alignment: .leading)
+          }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+              if ["botInbox","botJobs"].contains(id), let anchor = model.botSlice.inboxAnchor {
+                model.botSlice.inboxAnchor = nil
+                proxy.scrollTo(anchor,anchor:.center)
+              }
+            }
+        }
       }
     }.font(.system(size: 16)).foregroundStyle(Ink.text).background(Ink.page).tint(Ink.green)
       .frame(

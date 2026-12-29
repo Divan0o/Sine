@@ -937,20 +937,33 @@ export function projectDetail(e: BotEngine, root: string) {
     id: string;
     role: string;
     round: number;
+    attempt: number;
+    botId: string;
     status: string;
     delivery: string | null;
+    edgeId: string | null;
+    cardId: string | null;
     job: string | null;
     retained: number;
   }>(
-    `SELECT coalesce(v.job,v.delivery,v.candidate) id,v.role,v.round,
- CASE WHEN v.state='reused' THEN 'reused' WHEN j.error_code='project_wait' THEN 'waiting_review' ELSE coalesce(j.status,d.state,v.state) END status,
+    `SELECT coalesce(v.job,v.delivery,v.candidate) id,v.role,v.round,v.attempt,v.bot botId,
+ CASE WHEN v.state IN ('reused','superseded') THEN v.state WHEN j.error_code='project_wait' THEN 'waiting_review' ELSE coalesce(j.status,d.state,v.state) END status,
  CASE WHEN d.state='pending' THEN d.id END delivery,coalesce(v.job,v.candidate) job,
+ v.edge edgeId,coalesce(d.target_id,ce.target_id) cardId,
  CASE WHEN j.workspace_mode='git_worktree' AND j.workspace_release='retained' THEN 1 ELSE 0 END retained
- FROM project_steps v LEFT JOIN job_runs j ON j.job_id=v.job LEFT JOIN form_deliveries d ON d.id=v.delivery WHERE v.root=? ORDER BY v.rowid LIMIT 20`,
+ FROM project_steps v LEFT JOIN job_runs j ON j.job_id=v.job LEFT JOIN form_deliveries d ON d.id=v.delivery
+ LEFT JOIN card_edges ce ON ce.edge_id=v.edge WHERE v.root=?
+ ORDER BY v.round DESC, v.state='superseded', v.rowid LIMIT 20`,
     root,
   );
-  const notes = s.all<{ round: number; issue: string; severity: string; finding: string }>(
-    "SELECT round,issue,severity,finding FROM project_findings WHERE root=? ORDER BY round,owner LIMIT 20",
+  const notes = s.all<{
+    round: number;
+    issue: string;
+    owner: string;
+    severity: string;
+    finding: string;
+  }>(
+    "SELECT round,issue,owner,severity,finding FROM project_findings WHERE root=? ORDER BY round,owner LIMIT 20",
     root,
   );
   const current = steps(s, r);
@@ -976,13 +989,18 @@ export function projectDetail(e: BotEngine, root: string) {
             ? "reissue"
             : r.state === "attention" && missing
               ? "retry"
-              : finished(r.state) && rows.some((v) => v.retained)
+              : finished(r.state) &&
+                  s.get(
+                    "SELECT 1 FROM job_runs WHERE root_job_id=? AND workspace_mode='git_worktree' AND workspace_release='retained' LIMIT 1",
+                    root,
+                  )
                 ? "release"
                 : "";
   return {
     id: root,
     revision: r.revision,
     round: r.round,
+    goal: t.goal,
     state: r.state,
     stage: stateNames[r.state] ?? "需要核对",
     paused: !!r.paused,

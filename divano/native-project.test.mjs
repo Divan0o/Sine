@@ -439,7 +439,12 @@ NodeTest.test(
         }),
       );
     NodeAssert.equal(h.e.snapshot().projects[0].waiting, 2);
-    NodeAssert.equal(projectDetail(h.e, h.root).rows.filter((x) => x.delivery).length, 2);
+    const waiting = projectDetail(h.e, h.root).rows.filter((x) => x.delivery);
+    NodeAssert.equal(waiting.length, 2);
+    const step = waiting.find((row) => row.edgeId === h.step("A").edge);
+    NodeAssert.equal(step.cardId, dest);
+    NodeAssert.equal(step.role, "A");
+    NodeAssert.equal(step.job, null);
     NodeAssert.deepEqual(mobile().jobs, []);
   },
 );
@@ -469,6 +474,19 @@ NodeTest.test(
     await h.decide("retry", "resolve");
     NodeAssert.notEqual(h.id("A"), old);
     NodeAssert.equal(h.f.job(old).status, "expired");
+    const detail = projectDetail(h.e, h.root);
+    const attempts = detail.rows
+      .filter((v) => v.role === "A")
+      .sort((a, b) => a.attempt - b.attempt);
+    NodeAssert.deepEqual(
+      attempts.map((v) => [v.attempt, v.status, v.job]),
+      [
+        [1, "superseded", old],
+        [2, "needs_approval", h.id("A")],
+      ],
+    );
+    NodeAssert.equal(detail.goal, h.input.goal);
+    NodeAssert.ok(attempts.every((v) => v.botId === h.input.workers[0].botId));
     NodeAssert.equal(h.e.snapshot().tickets.length, 1);
     await h.approve("A", "结果A");
     await h.approve("V", review());
@@ -1282,3 +1300,36 @@ NodeTest.test("a change to another authorized file cannot close a cited defect",
   NodeAssert.equal(h.e.snapshot().tickets.length, 0);
   NodeAssert.equal(h.repo.read(), "old\n");
 });
+
+NodeTest.test(
+  "retained workspaces outside the bounded project view remain releasable",
+  async (t) => {
+    const h = await setup(t);
+    await h.approve("R", plan);
+    await h.decide("cancel");
+    const { s } = h.e;
+    // Deliberately exceed the reachable retry budget in this disposable database.
+    for (let i = 2; i <= 24; ++i) {
+      s.run(
+        "INSERT INTO project_steps(root,round,role,bot,attempt,state,candidate) VALUES(?,1,'R',?,?,'superseded',?)",
+        h.root,
+        h.f.botId,
+        i,
+        NodeCrypto.randomUUID(),
+      );
+    }
+    s.run("UPDATE project_steps SET round=2 WHERE root=? AND attempt=24", h.root);
+    const last = s.get("SELECT rowid FROM project_steps WHERE root=? AND job=?", h.root, h.root);
+    NodeAssert.ok(last);
+    s.run("UPDATE project_steps SET state='superseded',rowid=rowid+1000 WHERE rowid=?", last.rowid);
+    s.run(
+      "UPDATE job_runs SET workspace_mode='git_worktree',workspace_release='retained' WHERE job_id=?",
+      h.root,
+    );
+    const result = projectDetail(h.e, h.root);
+    NodeAssert.equal(result.rows.length, 20);
+    NodeAssert.equal(result.rows[0].round, 2);
+    NodeAssert.ok(result.rows.every((row) => !row.retained && row.job !== h.root));
+    NodeAssert.equal(result.action, "release");
+  },
+);

@@ -22,6 +22,21 @@ import SwiftUI
   }
 }
 
+// The same fine-grained observation as settings. A detail receipt should
+// invalidate the project view, never rebuild every track and conversation.
+@MainActor @Observable private final class ProjectNavigation {
+  var visit: UInt64 = 0
+  var reading: String?
+  var projectsOpen = false
+  var projectRoot = ""
+  var projectDetail = SineItem()
+  var submittedProject = ""
+  var projectFocus: ProjectLocation?
+  var projectReadError = ""
+  var projectSync = [String:FormOperation]()
+  var projectPreview = SineItem()
+}
+
 // Only small, request-scoped metadata survives a panel switch. No draft text or attachment bytes.
 @MainActor @Observable final class FormOperation {
   enum State { case sending, rejected, unknown, syncing, saved, changed, preview }
@@ -50,7 +65,7 @@ import SwiftUI
     let item = SineItem(fields)
     self.inspect = inspect
     self.reservation = reservation
-    decisionID = item["id"]
+    decisionID = item["id"].or(item["root"])
     accepted = item.flag("accept")
     edge = item["edgeId"]
     revision = item.count("revision")
@@ -74,12 +89,16 @@ import SwiftUI
       return
     }
     guard decisionID.isEmpty || decisionID == result else { state = .changed; return }
-    if reservation?.bucket != CollabKeyStore.receiverBucket { reservation?.finish(committed:true) }
+    if let reservation, ![CollabKeyStore.receiverBucket,CollabKeyStore.decisionBucket,CollabKeyStore.projectBucket].contains(reservation.bucket) {
+      reservation.finish(committed:true)
+    }
     stream = data["projectionId"]
     floor = data.count("projectionSeq")
     guard !stream.isEmpty && floor > 0 else { state = .unknown; return }
     state = .syncing
   }
+
+  func matches(stream: String) -> Bool { self.stream == stream }
 
   func reconcile(stream: String, sequence: Int, routes: [SineItem]) {
     guard state == .syncing, !stream.isEmpty, sequence > 0,
@@ -236,44 +255,208 @@ import SwiftUI
   var projectNeeds: [SineItem] {
     projects.filter { !$0.flag("paused") && ($0.count("waiting") > 0 || ["confirming","attention","changes","reissue"].contains($0["state"])) }
   }
-  @Published var projectsOpen = false
-  @Published private(set) var projectRoot = ""
-  @Published private(set) var projectDetail = SineItem()
-  private var projectRequest: (digest: SHA256.Digest, key: String)?
+  private let projectPage = ProjectNavigation()
+  var projectsOpen: Bool {
+    get { projectPage.projectsOpen }
+    set { projectPage.projectsOpen = newValue }
+  }
+  private(set) var projectRoot: String {
+    get { projectPage.projectRoot }
+    set { projectPage.projectRoot = newValue }
+  }
+  private(set) var projectDetail: SineItem {
+    get { projectPage.projectDetail }
+    set { projectPage.projectDetail = newValue }
+  }
+  private var projectRequest: (digest: String, key: String)?
   private var detailRetry = 0
+  private var draftEpoch: UInt64 = 0
+  private var visit: UInt64 {
+    get { projectPage.visit }
+    set { projectPage.visit = newValue }
+  }
+  private var detailStream = ""
+  private var lastProject = ""
+  private(set) var submittedProject: String {
+    get { projectPage.submittedProject }
+    set { projectPage.submittedProject = newValue }
+  }
+  private var projectLaunch: (source:String, root:String, anchor:String, step:ProjectLocation?, token:UInt64)?
+  private var projectReturn: (source:String, anchor:String)?
+  @Published var inboxAnchor: String?
+  var wireAnchor: String?
+  private(set) var projectFocus: ProjectLocation? {
+    get { projectPage.projectFocus }
+    set { projectPage.projectFocus = newValue }
+  }
+  var projectVisit: UInt64 { visit }
+  private(set) var projectReadError: String {
+    get { projectPage.projectReadError }
+    set { projectPage.projectReadError = newValue }
+  }
+  private(set) var projectSync: [String:FormOperation] {
+    get { projectPage.projectSync }
+    set { projectPage.projectSync = newValue }
+  }
+  lazy var projectDraft = ProjectDraft(self)
+
+  var creatingProject: Bool { pending("workbench.startProject") }
+  #if SINE_CHECKS
+    var projectReadCount: Int { reads.values.filter { $0.method == "workbench.getProject" }.count }
+  #endif
+  var projectIsReading: Bool {
+    !projectRoot.isEmpty && projectPage.reading == projectRoot
+  }
+  var pendingProjectEntries: [CollabKeyStore.Entry] {
+    CollabKeyStore.entries.filter { $0.bucket == CollabKeyStore.projectBucket || $0.bucket == CollabKeyStore.decisionBucket }
+  }
+  private func decisionPrefix(_ root:String) -> String {
+    CollabKeyStore.fingerprint(Data(root.utf8)) + "."
+  }
+  func hasUnresolvedDecision(_ root:String) -> Bool {
+    let prefix = decisionPrefix(root)
+    return pendingProjectEntries.contains { $0.bucket == CollabKeyStore.decisionBucket && $0.slot.hasPrefix(prefix) }
+  }
+  func canActOnProject(_ detail:SineItem) -> Bool {
+    guard loaded, projectsOpen, !detail.id.isEmpty, detail.id == projectRoot,
+      detail.id == projectDetail.id, detail.count("revision") == projectDetail.count("revision"),
+      detailStream == projectionStream, projectReadError.isEmpty, !projectIsReading,
+      !pending("project:" + detail.id), projectSync[detail.id] == nil,
+      !hasUnresolvedDecision(detail.id) else { return false }
+    return detail.count("revision") >= (projects.first { $0.id == detail.id }?.count("revision") ?? 0)
+  }
+  func decideProject(_ model:SineSession, detail:SineItem, choice:String) {
+    guard canActOnProject(detail) else { return }
+    let done = ["completed","cancelled","failed"].contains(detail["state"])
+    let method: String
+    if ["resume","pause","cancel"].contains(choice) {
+      guard !done, choice == "cancel" || choice == (detail.flag("paused") ? "resume" : "pause") else { return }
+      method = "workbench.setProjectState"
+    } else {
+      guard !choice.isEmpty, choice == detail["action"], !detail.flag("paused") else { return }
+      method = choice == "confirm" ? "workbench.confirmPlan" : "workbench.resolveProject"
+    }
+    let revision = detail.count("revision")
+    let slot = decisionPrefix(detail.id) + String(revision) + "." + choice
+    guard let entry = CollabKeyStore.reserve(bucket:CollabKeyStore.decisionBucket, slot:slot), entry.fresh else {
+      issue = "请先核对已有项目决定。"
+      return
+    }
+    let fields:DeskObject = ["root":detail.id, "choice":choice, "revision":revision, "key":entry.key]
+    send(model, method, fields, form:FormOperation(fields, inspect:visit, reservation:entry))
+  }
+  func resolveProjectDelivery(_ model:SineSession, detail:SineItem, delivery:String, accept:Bool) {
+    guard canActOnProject(detail), !detail.flag("paused"), !delivery.isEmpty,
+      projectDetail.items("rows").contains(where: { $0["delivery"] == delivery }) else { return }
+    // A delivery is already idempotent server-side. Reserve its decision locally
+    // until a matching receipt and projection, or explicit manual reconciliation.
+    let slot = decisionPrefix(detail.id) + "delivery." + String(detail.id.prefix(8)) + "."
+      + CollabKeyStore.fingerprint(Data(delivery.utf8)) + (accept ? ".accept" : ".decline")
+    guard let entry = CollabKeyStore.reserve(bucket: CollabKeyStore.decisionBucket, slot: String(slot)), entry.fresh else {
+      issue = "请先核对已有项目决定。"
+      return
+    }
+    let fields:DeskObject = ["id":delivery, "accept":accept]
+    send(model, "workbench.resolveForm", fields, form:FormOperation(fields,inspect:visit,reservation:entry), project:detail.id)
+  }
   func invalidateProjectPreview() {
+    draftEpoch &+= 1
+    projectRequest = nil
     if !projectPreview["pin"].isEmpty { projectPreview = SineItem() }
   }
-  private func projectSlot(_ digest: SHA256.Digest) -> String {
-    Data(digest).base64EncodedString()
+  private(set) var projectPreview: SineItem {
+    get { projectPage.projectPreview }
+    set { projectPage.projectPreview = newValue }
   }
-  @Published private(set) var projectPreview = SineItem()
   func preflight(for fields: DeskObject) -> SineItem? {
     guard !projectPreview["pin"].isEmpty,
-      let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
-      projectRequest?.digest == SHA256.hash(data: bytes)
+      let digest = CollabKeyStore.fingerprint(fields), projectRequest?.digest == digest
     else { return nil }
     return projectPreview
   }
-  func openProject(_ model: SineSession, root: String = "") {
-    projectsOpen = true
-    showProject(model, root: root)
+  func openRecentProject(_ model:SineSession) {
+    let id = projects.first(where: { $0.id == lastProject })?.id ?? projects.first?.id ?? ""
+    openProject(model,root:id)
+  }
+
+  func openProject(_ model: SineSession, root: String = "", anchor: String = "", step: ProjectLocation? = nil) {
+    guard !model.isAuthorizingOrConfirming, !model.app.pendingTerminate,
+          !editingWorkbench, projectLaunch == nil else { return }
+    let source = model.panel?.id ?? (collaborationOpen ? "wires" : "")
+    guard source.isEmpty || ["botInbox","botJobs","wires"].contains(source) else { return }
+    leaveSettings()
+    visit &+= 1
+    let focus = step ?? (anchor.isEmpty || anchor == root ? nil : ProjectLocation.job(anchor))
+    if projectsOpen && root == projectRoot { reads = reads.filter { $0.value.method != "workbench.getProject" } }
+    if !source.isEmpty {
+      projectLaunch = (source,root,anchor,focus,visit)
+      if source == "wires" { collaborationOpen = false }
+      else {
+        model.closePanel()
+        if model.panel != nil { projectLaunch = nil }
+      }
+      return
+    }
+    projectReturn = nil
+    enterProject(model,root:root,step:focus)
+  }
+
+  func panelDismissed(_ model:SineSession, wires:Bool = false) {
+    guard let pending = projectLaunch, (pending.source == "wires") == wires else { return }
+    projectLaunch = nil
+    guard pending.token == visit, model.panel == nil, !collaborationOpen, !editingWorkbench,
+          !settingsNavigation.isOpen,
+          !model.isAuthorizingOrConfirming, !model.app.pendingTerminate else { return }
+    projectReturn = (pending.source,pending.anchor)
+    enterProject(model,root:pending.root,step:pending.step)
+  }
+  private func enterProject(_ model:SineSession,root:String,step:ProjectLocation?) {
+    if !projectsOpen { projectsOpen = true }
+    showProject(model,root:root)
+    projectFocus = step
+  }
+  func closeProject(_ model:SineSession) {
+    let origin = projectReturn
+    projectReturn = nil
+    projectLaunch = nil
+    visit &+= 1
+    projectsOpen = false
+    clearProject(projectRoot)
+    guard let origin, model.panel == nil else { return }
+    if origin.source == "wires" {
+      wireAnchor = origin.anchor
+      collaborationOpen = true
+    } else {
+      inboxAnchor = origin.anchor
+      model.showBotReader(origin.source)
+    }
   }
   func showProject(_ model: SineSession, root: String, retry: Bool = false) {
     if !retry { detailRetry = 0 }
+    if root.isEmpty { projectDraft.begin(selectedBot) }
+    else if submittedProject == root { submittedProject = "" }
+    projectReadError = !root.isEmpty && projectSync[root] != nil ? "已提交，页面同步中。" : ""
     if root != projectRoot {
+      visit &+= 1
+      projectFocus = nil
       reads = reads.filter { $0.value.method != "workbench.getProject" }
       projectRoot = root
       projectDetail = SineItem()
+      if !root.isEmpty { lastProject = root }
     }
-    if !root.isEmpty && !reads.values.contains(where: { $0.method == "workbench.getProject" }) {
+    if !root.isEmpty && !projectIsReading && (loaded || projectSync[root] == nil) {
       send(model, "workbench.getProject", ["root": root])
+      if !projectIsReading && projectDetail.id != root {
+        projectReadError = projectSync[root] != nil ? "已提交，页面同步中。" : "项目暂不可用，请检查连接。"
+      }
     }
   }
   func clearProject(_ root: String) {
-    guard !root.isEmpty, projectRoot == root && !projectsOpen else { return }
+    guard projectRoot == root && !projectsOpen else { return }
     reads = reads.filter { $0.value.method != "workbench.getProject" }
     projectRoot = ""
+    projectFocus = nil
+    projectReadError = ""
     detailRetry = 0
     projectDetail = SineItem()
   }
@@ -331,6 +514,14 @@ import SwiftUI
   let layout = WorkbenchLayout()
   let composer = WorkbenchDrafts()
   @Published var browser = TrackBrowser() { didSet { trackVersion &+= 1 } }
+  // Panel commands and the gear must agree on who owns the window.
+  var editingWorkbench: Bool { creating || cardCreatorOpen || editingCard != nil }
+  var presentingEditor: Bool { collaborationOpen || editingWorkbench || projectLaunch != nil }
+  var navigationBlocked: Bool { projectsOpen || presentingEditor }
+  func leaveSettings() {
+    gear.dismiss()
+    if settingsNavigation.isOpen { settingsPage = nil }
+  }
   let settingsNavigation = WorkbenchSettingsNavigation()
   let gear = WorkbenchMenuController()
   var settingsPage: String? {
@@ -429,16 +620,25 @@ import SwiftUI
   private var projectionSequence = 0
   private var syncingForms = [FormOperation]()
   @Published private(set) var formsWaiting = false
-  private func reconcileForms() {
-    for op in syncingForms {
+  // Only an incoming projection can supersede another stream. A receipt
+  // must not advance unrelated writes using the previously displayed snapshot.
+  private func reconcileForms(only receipt: FormOperation? = nil) {
+    let wasSyncing = projectSync[projectRoot] != nil
+    for op in syncingForms where receipt == nil || op === receipt {
       op.reconcile(stream: projectionStream, sequence: projectionSequence, routes: routes)
     }
     syncingForms.removeAll { $0.state != .syncing }
+    for (id, op) in projectSync where op.state != .syncing { projectSync[id] = nil }
+    if wasSyncing && projectSync[projectRoot] == nil && projectReadError == "已提交，页面同步中。" { projectReadError = "" }
+    if projectSync.isEmpty && issue == "已提交，页面同步中。" { issue = "" }
     if formsWaiting != !syncingForms.isEmpty { formsWaiting = !syncingForms.isEmpty }
   }
   private struct Write {
     let form: FormOperation?
     let project: CollabKeyStore.Entry?
+    let projectRoot: String
+    let draftEpoch, visit: UInt64
+    let submittedSequence: UInt64?
     let method: String, owner: String, resource: String
     let draft: SentDraft?
     let uploadKey: String
@@ -461,6 +661,7 @@ import SwiftUI
   func draftBusy(_ key: String) -> Bool { pending("draft:" + key) }
   private func resource(_ operation: String, _ fields: DeskObject, _ draft: SentDraft?) -> String {
     if operation == "workbench.startProject" { return operation }
+    if let root = fields["root"] as? String { return "project:" + root }
     if operation == "workbench.stageAttachment" { return operation + (fields["key"] as? String ?? "") }
     if operation == "workbench.createCard" {
       return "cardCreate:" + (fields["botId"] as? String ?? "")
@@ -481,8 +682,16 @@ import SwiftUI
     let method: String, owner: String, fields: DeskObject, selection: Int
     let generation: UInt64
     var routeSeq: UInt64 = 0
+    var projectStream = ""
+    var projectVisit: UInt64 = 0
   }
-  private var reads = [String: Read]()
+  private var reads = [String: Read]() {
+    didSet {
+      guard projectPage.reading != nil || !projectRoot.isEmpty else { return }
+      let root = reads.values.first { $0.method == "workbench.getProject" }?.fields["root"] as? String
+      if projectPage.reading != root { projectPage.reading = root }
+    }
+  }
   private var selection = 0
   private var notified = [String:String]()
   private var lastUnfinished = 0
@@ -530,7 +739,8 @@ import SwiftUI
   func currentTrack(_ bot: SineItem) -> SineItem? {
     guard let live = visibleBots.first(where: { $0.id == bot.id }),
           !live.isRemoved, live["status"] == bot["status"], live["provider"] == bot["provider"],
-          live["role"] == bot["role"], live.count("auth_generation") == bot.count("auth_generation") else {
+          live["role"] == bot["role"], live["name"] == bot["name"],
+          live.count("generation") == bot.count("generation"), live.count("auth_generation") == bot.count("auth_generation") else {
       staleMenu()
       return nil
     }
@@ -845,6 +1055,7 @@ import SwiftUI
     send(model, "workbench.listRounds", ["cardId": cardId, "offset": normalizedOffset])
   }
   func disconnected() {
+    gear.dismiss()
     composer.handleOnlineChanged(false)
     if collaborationOpen { collaborationOpen = false }
     inspectedRoute = nil
@@ -852,8 +1063,11 @@ import SwiftUI
     formEdgeRevision = 0
     formRouteAction = .inspect
     routeInspectSeq &+= 1
+    visit &+= 1
+    projectLaunch = nil
+    projectReturn = nil
     projectsOpen = false
-    projectPreview = SineItem()
+    invalidateProjectPreview()
     clearProject(projectRoot)
     clearRounds(cardId: "")
     reads.removeAll()
@@ -867,6 +1081,7 @@ import SwiftUI
     clearTrials()
     for write in writes.values { write.form?.state = .unknown }
     projectionStream = ""
+    projectionSequence = 0
     writes.removeAll()
     if !preferenceIssue.isEmpty { preferenceIssue = "" }
     if !cardCreatorIssue.isEmpty { cardCreatorIssue = "" }
@@ -892,6 +1107,22 @@ import SwiftUI
       guard let method = read?.method ?? write?.method else { return }
       let requestOwner = read?.owner ?? write?.owner ?? ""
       if let read {
+        if method == "workbench.getProject" {
+          guard projectsOpen, read.fields["root"] as? String == projectRoot,
+            read.projectStream == projectionStream, read.projectVisit == visit else { return }
+          if !data["issue"].isEmpty {
+            if projectSync[projectRoot] != nil {
+              projectReadError = "已提交，页面同步中。"
+            } else {
+              projectReadError = data["issue"]
+              // Drop potentially unauthorized data when no live listing attests this root.
+              if detailStream != projectionStream || !projects.contains(where: { $0.id == projectRoot }) {
+                projectDetail = SineItem()
+              }
+            }
+            return
+          }
+        }
         if ["jobs.get","jobs.list","workbench.history"].contains(method), read.selection != selection { return }
         if read.routeSeq != 0 && read.routeSeq != routeInspectSeq { return }
         if !data["issue"].isEmpty {
@@ -941,18 +1172,36 @@ import SwiftUI
         if let form = write?.form {
           form.finish(data, method: method)
           if form.state == .syncing {
+            if let root = write?.projectRoot, !root.isEmpty { projectSync[root] = form }
             syncingForms.append(form)
-            reconcileForms()
+            // A different stream already on screen may predate this receipt.
+            if form.matches(stream: projectionStream) { reconcileForms(only: form) }
+            else if !formsWaiting { formsWaiting = true }
           }
+        }
+        if let write, method == "workbench.startProject" {
+          finishProjectRequest(model, write, data)
+          return
+        }
+        if let write, !write.projectRoot.isEmpty, let op = write.form {
+          switch op.state {
+          case .saved, .syncing:
+            if projectsOpen && write.projectRoot == projectRoot && visit == write.visit {
+              if loaded { showProject(model,root:projectRoot) }
+              else { projectReadError = "已提交，页面同步中。" }
+            }
+          case .rejected:
+            issue = data["issue"].or("未提交，请刷新后核对。")
+            if projectsOpen && write.projectRoot == projectRoot && visit == write.visit { showProject(model,root:projectRoot) }
+          default:
+            issue = "结果待核对，请先刷新并检查原请求。"
+          }
+          return
         }
         let failure = data["issue"]
         if method == "workbench.preferences" { preferenceIssue = failure }
         if method == "workbench.move" { loadTrack(model, requestOwner) }
         if !failure.isEmpty {
-          if method == "workbench.startProject" {
-            if data["writeState"] == "rejected" { write?.project?.finish(committed:false) }
-            projectPreview = SineItem()
-          }
           if method == "workbench.createCard" { cardCreatorIssue = failure }
           if method == "workbench.updateCard" { cardUpdateIssue = failure }
           if method == "workbench.stageAttachment" {
@@ -965,7 +1214,10 @@ import SwiftUI
       }
       if method == "workbench.getProject" {
         let row = data.child("project")
-        guard row.id == projectRoot, !row.id.isEmpty else { return }
+        guard row.id == projectRoot, !row.id.isEmpty else {
+          projectReadError = "项目已变化，请重新读取。"
+          return
+        }
         let expected = projects.first(where: { $0.id == projectRoot })?.count("revision") ?? 0
         guard row.count("revision") >= max(projectDetail.count("revision"), expected) else {
           // Coalesce cursor jumps while the detail read is in flight. Bound retries
@@ -973,22 +1225,16 @@ import SwiftUI
           if detailRetry < 2 {
             detailRetry += 1
             showProject(model, root: projectRoot, retry: true)
-          }
+          } else { projectReadError = "项目正在更新，请重新读取。" }
           return
         }
         detailRetry = 0
+        detailStream = projectionStream
+        projectReadError = ""
         projectDetail = row
         return
       }
-      if method == "workbench.startProject" {
-        projectPreview = data.child("preflight")
-        if !projectPreview["pin"].isEmpty { return }
-        if !data.id.isEmpty { write?.project?.finish(committed:true) }
-        projectRequest = nil
-        if projectsOpen { showProject(model, root: data.id) }
-        return
-      }
-      if ["workbench.resolveProject","workbench.confirmPlan","workbench.setProjectState","workbench.resolveForm"].contains(method), !projectRoot.isEmpty {
+      if method == "workbench.resolveForm", projectsOpen, !projectRoot.isEmpty {
         showProject(model, root: projectRoot)
       }
       if ["workbench.configureTrigger","workbench.submitForm","workbench.resolveForm","workbench.retryForm"].contains(method) {
@@ -1153,7 +1399,14 @@ import SwiftUI
     if !data["issue"].isEmpty {
       // A failed post-commit snapshot may precede a definitive write receipt.
       projectionStream = ""
-      writes = writes.filter { $0.value.form != nil }
+      projectionSequence = 0
+      writes = writes.filter { $0.value.form != nil || $0.value.method == "workbench.startProject" }
+      if !projectRoot.isEmpty {
+        projectReadError = projectSync[projectRoot] != nil ? "已提交，页面同步中。" : "连接中断，请刷新项目。"
+      }
+      projectDetail = SineItem()
+      projectPreview = SineItem()
+      projectRequest = nil
       browser.reset()
       clearProjection()
       issue = data["issue"]
@@ -1165,19 +1418,39 @@ import SwiftUI
       detailRetry = 0
       invalidateProjectPreview()
     }
+    let previousStream = projectionStream
+    let incomingStream = data["projectionId"]
+    let incomingSequence = data.count("projectionSeq")
+    if !data.flag("reset"), !previousStream.isEmpty, projectionSequence > 0,
+       incomingStream == previousStream, incomingSequence > 0,
+       incomingSequence < projectionSequence {
+      return
+    }
     let previous = notified
     let oldExec = executionId(for: target)
     let oldStatus = (oldExec.flatMap { cachedJob($0)?["status"] }) ?? cachedJob(target)?["status"]
+    let newBots = data.items("bots")
+    if projectRequest != nil && projectDraft.authorization(bots) != projectDraft.authorization(newBots) {
+      invalidateProjectPreview()
+    }
     projection = Projection(routes: data.items("routes"), tickets: data.items("tickets"), ticketNotice: data["ticketNotice"], jobs: data.items("jobs"),
-      bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
+      bots: newBots, routines: data.items("routines"), skills: data.items("skills"),
       handoffs: data.items("handoffs"), trials: data.items("trials"), projects: data.items("projects"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
-    projectionStream = data["projectionId"]
-    projectionSequence = data.count("projectionSeq")
+    projectionStream = incomingStream
+    projectionSequence = incomingSequence
+    if previousStream != projectionStream {
+      if !previousStream.isEmpty { projectDetail = SineItem(); invalidateProjectPreview() }
+      reads = reads.filter { $0.value.method != "workbench.getProject" || $0.value.projectStream == projectionStream }
+    }
+    let syncedCurrent = !projectRoot.isEmpty && projectSync[projectRoot] != nil
     if !syncingForms.isEmpty { reconcileForms() }
-    if !projectRoot.isEmpty, let current = projects.first(where: { $0.id == projectRoot }),
-       current.count("revision") > projectDetail.count("revision"),
-       !reads.values.contains(where: { $0.method == "workbench.getProject" }) {
+    let becameSynced = syncedCurrent && projectSync[projectRoot] == nil
+    if projectsOpen, !projectRoot.isEmpty,
+       (becameSynced || projectDetail.id.isEmpty || detailStream != projectionStream ||
+        (projects.first(where: { $0.id == projectRoot })?.count("revision") ?? 0) > projectDetail.count("revision")) ,
+       (becameSynced || projectReadError.isEmpty || !loaded || data.flag("reset")) ,
+       !projectIsReading {
       showProject(model, root: projectRoot)
     }
     if !loaded { loaded = true; retainedBots = []; if !issue.isEmpty { issue = "" } }
@@ -1267,12 +1540,11 @@ import SwiftUI
 
     switch resolvedKind {
     case .project:
-      collaborationOpen = false
       formEdgeId = ""
       formEdgeRevision = 0
       formRouteAction = .inspect
       formInspectSeq &+= 1
-      openProject(model, root: projectId)
+      openProject(model, root: projectId, anchor:edgeId, step:.edge(edgeId))
     case .reference:
       projectsOpen = false
       if action == .remove {
@@ -1338,15 +1610,56 @@ import SwiftUI
       || jobs.first(where: { $0.id == jobId })?["status"] == "needs_verification"
     model.showBotReader(needsInbox ? "botInbox" : "botJobs")
   }
-  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil, form: FormOperation? = nil) {
+  private func finishProjectRequest(_ model:SineSession, _ write:Write, _ data:SineItem) {
+    let sameDraft = draftEpoch == write.draftEpoch
+    let preview = data.child("preflight")
+    if !preview["pin"].isEmpty && data["issue"].isEmpty && ["","preview"].contains(data["writeState"]) {
+      guard sameDraft, projectRequest != nil else { return }
+      // A new preview does not prove that an older, unanswered write will not commit.
+      guard write.project == nil else {
+        issue = "原申请仍待核对。请先检查最近项目和待核对请求。"
+        invalidateProjectPreview()
+        return
+      }
+      projectPreview = preview
+      return
+    }
+    guard data["writeState"] == "committed", !data.id.isEmpty else {
+      if data["writeState"] == "rejected" { write.project?.finish(committed:false) }
+      if sameDraft { invalidateProjectPreview() }
+      if write.project?.fresh == false { issue = "原申请仍待核对，请勿重新提交。"; return }
+      issue = data["writeState"] == "rejected" || write.project == nil
+        ? data["issue"].or("预检未完成，请检查当前项目。")
+        : "项目申请结果待核对。请用原草稿核对，不要重新提交。"
+      return
+    }
+    if let op = write.form, op.state == .syncing {
+      projectSync[data.id] = op
+    } else if write.form?.state == .saved { write.project?.finish(committed:true) }
+    // A reset or an authorization change expires the pin, not the submitted
+    // content. A truly newer draft must survive even if its text is identical.
+    let submitted = write.submittedSequence == projectDraft.sequence
+      && write.project?.slot == CollabKeyStore.fingerprint(projectDraft.fields.payload)
+    if submitted { projectDraft.reset() }
+    else if sameDraft && projectRequest?.key == write.project?.key { invalidateProjectPreview() }
+    if write.visit == visit && projectsOpen && projectRoot.isEmpty && submitted {
+      showProject(model,root:data.id)
+    } else if projectRoot != data.id {
+      submittedProject = data.id
+    }
+    if projectRoot == data.id && (!loaded || write.form?.state == .syncing) {
+      issue = "已提交，页面同步中。"
+    }
+  }
+  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil, form: FormOperation? = nil, project: String = "") {
     let read = ["workbench.getProject","workbench.previewImage","workbench.listRounds","jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
       "harness.getTrial","harness.listTrials","skills.extractFromJob"].contains(operation)
-    let resource = resource(operation, fields, draft)
+    let resource = project.isEmpty ? resource(operation, fields, draft) : "project:" + project
     let upload = operation == "workbench.stageAttachment" ? (fields["key"] as? String ?? "") : ""
     func rejectUpload() {
       if !upload.isEmpty { composer.failActiveStaging(key: upload, message: "连接暂不可用，请恢复后重试。") }
     }
-    guard (read || !pending(resource)), (form == nil || syncingForms.count < 32), model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
+    guard (read || !pending(resource)), ((form == nil && operation != "workbench.startProject") || syncingForms.count < 32), model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
       !model.isAuthorizingOrConfirming else {
       if operation == "workbench.listRounds" && formRoundsLoading { formRoundsLoading = false }
       rejectUpload()
@@ -1369,14 +1682,19 @@ import SwiftUI
       roundGeneration = roundsGeneration
     }
     if operation == "workbench.startProject" {
-      guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
-      let digest = SHA256.hash(data: bytes)
+      guard let digest = CollabKeyStore.fingerprint(fields) else { return }
       let bucket = CollabKeyStore.projectBucket
-      let slot = projectSlot(digest)
+      let slot = digest
       let pendingKey = CollabKeyStore.load(bucket: bucket, slot: slot)
-      if let ready = preflight(for: fields), let request = projectRequest {
+      if let request = projectRequest, request.digest == digest, !projectPreview["pin"].isEmpty {
+        let ready = projectPreview
+        guard pendingKey == nil else {
+          invalidateProjectPreview()
+          issue = "上次申请结果待核对，不能重复提交。"
+          return
+        }
         guard let entry = CollabKeyStore.reserve(bucket:bucket,slot:slot,proposed:request.key) else {
-          issue = "待核对的项目请求已满，请先重新预检未确认的项目。"
+          issue = "待核对的项目请求已满，请先处理待核对请求。"
           return
         }
         projectEntry = entry
@@ -1412,14 +1730,16 @@ import SwiftUI
       reading = "page"
       blockedOnly = fields["blocked"] as? Bool == true
     }
-    let id = form?.id ?? UUID().uuidString.lowercased()
+    let receipt = form ?? (operation == "workbench.startProject" && projectEntry != nil
+      ? FormOperation([:], inspect:visit, reservation:projectEntry) : nil)
+    let id = receipt?.id ?? UUID().uuidString.lowercased()
     let owner = fields["botId"] as? String ?? fields["jobId"] as? String ?? fields["cardId"] as? String ?? ""
     if read {
       reads = reads.filter { $0.value.method != operation || (operation == "workbench.track" && $0.value.owner != owner) }
-      reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection, generation: roundGeneration)
+      reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection, generation: roundGeneration, projectStream: projectionStream, projectVisit:visit)
     } else {
       if operation == "workbench.preferences" && !preferenceIssue.isEmpty { preferenceIssue = "" }
-      writes[id] = Write(form: form, project:projectEntry, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
+      writes[id] = Write(form: receipt, project:projectEntry, projectRoot:fields["root"] as? String ?? project, draftEpoch:draftEpoch, visit:visit, submittedSequence:projectEntry == nil ? nil : projectDraft.sequence, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
       if !issue.isEmpty { issue = "" }
     }
     body["method"] = operation
@@ -1506,17 +1826,6 @@ struct BotPanel: View {
   @ObservedObject var bots: BotSlice
   let mode: String
   var body: some View {
-    Group {
-      if bots.projectsOpen {
-        ProjectPanel(model: model, bots: bots)
-      } else {
-        reader
-      }
-    }.onDisappear {
-      if bots.projectsOpen { bots.projectsOpen = false; bots.clearProject(bots.projectRoot) }
-    }
-  }
-  private var reader: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         if bots.busy { ProgressView().controlSize(.small) }
@@ -1533,7 +1842,7 @@ struct BotPanel: View {
         if !bots.projectNeeds.isEmpty {
           Text("项目决策").font(.headline)
           ForEach(bots.projectNeeds) { item in
-            Button { bots.openProject(model, root: item.id) } label: {
+            Button { bots.openProject(model, root: item.id, anchor:item.id) } label: {
               Label(item["stage"] + (item.count("waiting") > 0 ? " · 待接收" : "") + " · " + item["goal"], systemImage: "list.bullet.rectangle")
             }.buttonStyle(QuietButton())
           }
@@ -1599,7 +1908,7 @@ struct BotPanel: View {
             }
             if !isSelected && !exactJob["reply"].isEmpty { Text(verbatim: exactJob["reply"]).textSelection(.enabled) }
             if !exactJob["projectId"].isEmpty {
-              Button("查看项目与交付") { bots.openProject(model, root: exactJob["projectId"]) }
+              Button("查看项目与交付") { bots.openProject(model, root: exactJob["projectId"], anchor:exactJob.id) }
             }
             if exactJob["projectId"].isEmpty && exactJob["trialId"].isEmpty && exactJob["status"] == "completed" && !exactJob["reply"].isEmpty,
                let actionJobId {
@@ -1622,13 +1931,16 @@ struct BotPanel: View {
               if exactJob["trialId"].isEmpty && exactJob["projectId"].isEmpty {
                 StopBranch(model: model, bots: bots, management: bots.management, jobId: actionJobId, finished: false)
                   .disabled(bots.jobBusy(actionJobId))
+              } else if !exactJob["projectId"].isEmpty {
+                // Open the authoritative scope first, even when invoked on a child task.
+                Button("查看并取消整个项目…") {
+                  bots.openProject(model, root:exactJob["projectId"], anchor:exactJob.id)
+                }
               } else {
-              Button(exactJob["trialId"].isEmpty ? "取消整个项目" : "取消本组对照") {
-                bots.send(model, "jobs.cancel", ["jobId":actionJobId])
-              }.disabled(bots.jobBusy(actionJobId))
+                StopTrial(model:model,bots:bots,id:exactJob["trialId"])
               }
             }
-          }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
+          }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip).id(exactJob.id)
         }
       }
     }.disabled(!model.online)

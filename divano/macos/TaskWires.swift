@@ -420,7 +420,7 @@ private struct ResolvedWire {
   let pendingCount: Int
   let color: NSColor
   let isRunning: Bool
-  let isEmphasized: Bool
+  var isEmphasized: Bool
   let badge: WirePill?
   let offscreenPill: WirePill?
   let tooltip: String
@@ -511,6 +511,7 @@ final class TaskWireController: ObservableObject {
   #if SINE_CHECKS
   static var frames = 0
   static var resolutions = 0
+  static var selectionRepaints = 0
   #endif
   private var lanes: [String: WeakLaneBox] = [:]
   private weak var overlay: TaskWireOverlayView?
@@ -591,11 +592,11 @@ final class TaskWireController: ObservableObject {
     let versionChanged = self.bots !== bots || routeVersion != bots.trackVersion
     routeVersion = bots.trackVersion
     let routesChanged = versionChanged && (self.bots !== bots || !Self.sameRoutes(self.routes, routes))
+    let selectionChanged = self.selectedJobId != selectedJobId
     let stateChanged =
       self.model !== model
       || self.bots !== bots
       || routesChanged
-      || self.selectedJobId != selectedJobId
       || self.botOrderIds != botOrderIds
       || self.hostVisible != windowActive
       || self.reduceMotion != reduceMotion
@@ -627,7 +628,31 @@ final class TaskWireController: ObservableObject {
     }
     if stateChanged || coverageChanged {
       scheduleRefresh()
+    } else if selectionChanged && !covered && !refreshQueued && !resolvedWires.isEmpty {
+      // Selection alone only changes emphasis. Changes to geometry, clipping,
+      // routes or coverage still invalidate the full layout through the lane.
+      var changed = false
+      for index in resolvedWires.indices {
+        let marked = emphasized(resolvedWires[index].route)
+        if resolvedWires[index].isEmphasized != marked {
+          resolvedWires[index].isEmphasized = marked
+          changed = true
+        }
+      }
+      if changed {
+        #if SINE_CHECKS
+          Self.selectionRepaints += 1
+        #endif
+        overlay?.updateContent(wires: resolvedWires, dragPreview: currentDragPreview, phase: animationPhase)
+      }
     }
+  }
+
+  private func emphasized(_ route: SineItem) -> Bool {
+    let source = route["sourceId"], target = route["targetId"]
+    return hoveredRouteId == route.id
+      || (!selectedJobId.isEmpty && (source == selectedJobId || target == selectedJobId))
+      || (hoveredJobId != nil && (source == hoveredJobId || target == hoveredJobId))
   }
 
   private static func sameRoutes(_ a: [SineItem], _ b: [SineItem]) -> Bool {
@@ -683,6 +708,7 @@ final class TaskWireController: ObservableObject {
   }
 
   func attachOverlay(_ view: TaskWireOverlayView) {
+    guard overlay !== view else { return }
     overlay = view
     attachWindowObservers(view.window)
     scheduleRefresh()
@@ -862,14 +888,16 @@ final class TaskWireController: ObservableObject {
     }
     let epoch = interactionEpoch
     func addItem(_ id:String, _ title: String, _ symbol: String, enabled: Bool = true, action: @escaping () -> Void) {
-      let item = WorkbenchMenuItem(title: title) { [weak self] in
-        if self?.accepts(route,epoch:epoch) == true { action() }
-      }
-      item.identifier = NSUserInterfaceItemIdentifier("wire." + id)
-      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      item.isEnabled = enabled
-      if !enabled { item.toolTip = online ? "当前连线不可修改，请核对端点和版本。" : "连接恢复后可操作。" }
-      menu.addItem(item)
+      let tip = enabled ? nil : (online ? "当前连线不可修改，请核对端点和版本。" : "连接恢复后可操作。")
+      menu.addItem(WorkbenchMenuItem(
+        id: "wire." + id,
+        title: title,
+        symbol: symbol,
+        enabled: enabled,
+        toolTip: tip
+      ) { [weak self] in
+        if self?.accepts(route, epoch: epoch) == true { action() }
+      })
     }
 
     switch kind {
@@ -1617,10 +1645,7 @@ final class TaskWireController: ObservableObject {
       let pendingCount = kind == .trigger ? route.count("pending") : 0
       let isAuto = kind == .trigger && mode == "auto"
       let isRunning = (kind == .trigger || kind == .project) && status == "running"
-      let isEmphasized =
-        hoveredRouteId == route.id
-        || (!selectedJobId.isEmpty && (sourceId == selectedJobId || targetId == selectedJobId))
-        || (hoveredJobId != nil && (sourceId == hoveredJobId || targetId == hoveredJobId))
+      let isEmphasized = emphasized(route)
       let color = kind == .project
         ? NSColor.systemBlue.withAlphaComponent(0.85)
         : (kind == .revoked
@@ -1929,6 +1954,20 @@ final class WorkbenchMenuItem: NSMenuItem {
     self.handler = handler
     super.init(title: title, action: #selector(trigger), keyEquivalent: "")
     target = self
+  }
+  convenience init(
+    id: String,
+    title: String,
+    symbol: String,
+    enabled: Bool = true,
+    toolTip: String? = nil,
+    handler: @escaping () -> Void
+  ) {
+    self.init(title: title, handler: handler)
+    identifier = .init(id)
+    image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    isEnabled = enabled
+    if let toolTip { self.toolTip = toolTip }
   }
   required init(coder: NSCoder) {
     self.handler = {}
@@ -2421,7 +2460,6 @@ struct TaskWireOverlayHost: NSViewRepresentable {
   func updateNSView(_ view: TaskWireOverlayView, context: Context) {
     view.controller = controller
     controller.attachOverlay(view)
-    controller.scheduleRefresh()
   }
 
   static func dismantleNSView(_ view: TaskWireOverlayView, coordinator: ()) {

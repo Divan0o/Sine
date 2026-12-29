@@ -95,7 +95,7 @@ extension BotSlice {
       choose(job["botId"])
       if job.isProjectCard && job["status"] == "waiting" {
         target = id
-        openProject(model, root: job["projectId"])
+        openProject(model, root: job["projectId"], step: .card(id))
         return
       }
       if job.isBlankManualCard {
@@ -113,7 +113,7 @@ extension BotSlice {
       choose(match["botId"])
       if match.isProjectCard && match["status"] == "waiting" {
         target = id
-        openProject(model, root: match["projectId"])
+        openProject(model, root: match["projectId"], step: .card(id))
         return
       }
       if match.isBlankManualCard {

@@ -31,7 +31,11 @@ struct TaskConversation: View {
   private var isWorker: Bool { bot["role"] == "worker" }
   private var isExplicitNew: Bool { bots.target.isEmpty }
 
-  private var rawTargetJob: SineItem? {
+  // Resolve once per render. A lane outside the recent projection can require
+  // a search across multiple pages and a copy of the live transcript.
+  private var rawTargetJob: SineItem?
+  private var actualJobId: String?
+  private func resolveTarget() -> SineItem? {
     guard !bots.target.isEmpty else { return nil }
     if let live = bots.cachedJob(bots.target) {
       let hasProgress = live["status"] == "running" && !progress.text.isEmpty
@@ -58,8 +62,6 @@ struct TaskConversation: View {
     guard let item = rawTargetJob, item["botId"] == bot.id else { return nil }
     return item
   }
-
-  private var actualJobId: String? { bots.executionId(for: bots.target) }
 
   private func executionItem(for job: SineItem, id: String) -> SineItem {
     guard job.id != id else { return job }
@@ -156,18 +158,36 @@ struct TaskConversation: View {
   }
 
   var body: some View {
+    var page = self
+    page.actualJobId = bots.executionId(for: bots.target)
+    page.rawTargetJob = page.resolveTarget()
+    return page.conversation
+  }
+
+  private var conversation: some View {
     VStack(spacing: 0) {
       header
       Divider()
       if let job, isProjectWaitingCard {
         projectWaitingPanel(job)
       } else if let job, !job["projectId"].isEmpty, job.id == job["projectId"] {
-        ProjectReader(model: model, bots: bots, root: job.id).id(job.id)
+        let row = bots.projects.first { $0.id == job.id }
+        VStack(alignment:.leading,spacing:12) {
+          Label(row?["stage"] ?? "项目协作",systemImage:"square.stack.3d.up").font(.headline)
+          Text(verbatim:row?["goal"] ?? job["message"]).lineLimit(5)
+          if let row { Text("第 \(row.count("round")) 轮 · 待接收 \(row.count("waiting"))").foregroundStyle(Ink.sub) }
+        }.padding(16).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
       } else {
         contentArea
       }
       if let job, !job["projectId"].isEmpty {
-        Button("查看项目与交付") { bots.openProject(model, root: job["projectId"]) }
+        Button("查看项目与交付") {
+          let root = job["projectId"]
+          let step: ProjectLocation?
+          if let actualJobId { step = actualJobId == root ? nil : .job(actualJobId) }
+          else { step = .card(job.id) }
+          bots.openProject(model, root: root, step: step)
+        }
           .buttonStyle(QuietButton()).padding(8)
       } else if readOnly {
         let disabledProvider = !BotChoice.providers.contains(bot["provider"])
@@ -310,8 +330,6 @@ struct TaskConversation: View {
           .foregroundStyle(Ink.sub)
           .multilineTextAlignment(.center)
       }
-      Button("跳至项目") { bots.openProject(model, root: job["projectId"]) }
-        .buttonStyle(QuietButton(prominent: true, pad: 10))
     }
     .padding(16)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -600,7 +618,8 @@ struct TaskConversation: View {
           if !isExplicitNew && !targetMismatch {
           if bots.canLoadOlder {
             Button {
-              guard let execId = actualJobId, let first = bots.history.first else { return }
+              guard let execId = actualJobId, execId == bots.executionId(for: bots.target),
+                let first = bots.history.first else { return }
               pendingAnchor = turns.first?.id ?? ""
               pendingCount = turns.count
               bots.send(model, "workbench.history", ["jobId": execId, "beforeId": first.id])
@@ -745,7 +764,7 @@ struct TaskConversation: View {
 
   private var reloadTargetButton: some View {
     Button("重新读取") {
-      guard let execId = actualJobId else { return }
+      guard let execId = actualJobId, execId == bots.executionId(for: bots.target) else { return }
       bots.send(model, "jobs.get", ["jobId": execId])
     }
     .buttonStyle(QuietButton(pad: 6))

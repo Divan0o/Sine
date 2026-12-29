@@ -195,6 +195,15 @@ struct CardDraft: Equatable {
       if !updating && oldValue != computerBeat { streamSlice.updateComputerBeat(computerBeat) }
     }
   }
+  static func scaleStep(_ raw: Double) -> Int {
+    Int((min(1.5, max(1, raw.isFinite ? raw : 1)) * 10).rounded())
+  }
+  var scaleStep: Int { Self.scaleStep(Double(scale)) }
+  func setScaleStep(_ step:Int) {
+    let value = CGFloat(min(15,max(10,step))) / 10
+    if scale != value { scale = value }
+    UserDefaults.standard.set(value,forKey:"deskTextScale")
+  }
   @Published var scale: CGFloat = 1 {
     didSet { if !updating && oldValue != scale { syncScaleSlices() } }
   }
@@ -1071,7 +1080,7 @@ struct CardDraft: Equatable {
     self.skillStore = skillStore
     skillPreferences = .read(skillStore)
     let v = UserDefaults.standard.double(forKey: "deskTextScale")
-    scale = min(1.5, max(1, v))
+    scale = CGFloat(Self.scaleStep(v)) / 10
     _cachedPeople = [primaryPerson]
     syncScaleSlices()
     syncCardSlice()
@@ -1393,9 +1402,12 @@ struct CardDraft: Equatable {
       goalCommandDraft = ""
       goalCommandRevision = ""
     }
-    if ["botInbox", "botJobs", "bots"].contains(id), botSlice.projectsOpen {
-      botSlice.projectsOpen = false
-      botSlice.clearProject(botSlice.projectRoot)
+    if ["botInbox", "botJobs", "bots"].contains(id) {
+      botSlice.leaveSettings()
+      if botSlice.projectsOpen {
+        botSlice.projectsOpen = false
+        botSlice.clearProject(botSlice.projectRoot)
+      }
     }
     panel = SinePanel(id: id)
   }

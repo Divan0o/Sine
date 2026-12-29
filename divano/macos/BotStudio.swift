@@ -76,7 +76,7 @@ struct BotStudio: View {
       .font(.system(size: 13))
       .background(StudioInk.desk)
       .tint(StudioInk.accent)
-      .sheet(isPresented: $bots.collaborationOpen) {
+      .sheet(isPresented: $bots.collaborationOpen, onDismiss: { bots.panelDismissed(model, wires:true) }) {
         TaskCollaboration(model:model,bots:bots)
       }
       .sheet(isPresented: $bots.creating) {
@@ -162,13 +162,6 @@ private struct StudioWorkspace: View {
     }
   }
 
-  private var selection: SineItem? {
-    if !bots.selectedBot.isEmpty {
-      return bots.visibleBots.first(where: { $0.id == bots.selectedBot })
-    }
-    return allTracks.first
-  }
-
   private func laneJobs(for bot: SineItem) -> [SineItem] {
     guard isSearching else { return bots.lane(bot.id) }
     let remote = bots.matches.filter { $0["botId"] == bot.id }
@@ -217,7 +210,7 @@ private struct StudioWorkspace: View {
     GeometryReader { box in
       let convWidth = layout.width(box.size.width)
       let botOrderIds = allTracks.map(\.id)
-      let chosenId = selection?.id
+      let chosenId = bots.workspaceSelection?.id
       let visibleTracks = tracks
       let activeVisible = visible && !bots.settingsNavigation.isOpen && !bots.projectsOpen
       let _ = reorder.configure(
@@ -316,7 +309,7 @@ private struct StudioWorkspace: View {
             .onChange(of: bots.settingsNavigation.isOpen) { _, open in
               if open {
                 gear.dismiss()
-                gear.anchorBotId = bots.selectedBot.isEmpty ? selection?.id : bots.selectedBot
+                gear.anchorBotId = bots.selectedBot.isEmpty ? bots.workspaceSelection?.id : bots.selectedBot
               } else {
                 let id = bots.selectedBot
                 guard id != gear.anchorBotId, !id.isEmpty, allTracks.contains(where: { $0.id == id }) else { return }
@@ -352,17 +345,10 @@ private struct StudioWorkspace: View {
     }
   }
 
+  // Changes to transcript controls and their keyboard loop are local to the
+  // split pane. Keep the parent track layout independent of the transcript.
   private var conversationPane: some View {
-    VStack(spacing: 0) {
-      if let current = selection {
-        TaskConversation(model: model, bots: bots, bot: current)
-      } else {
-        Button("收起对话") { layout.collapsed = true }.buttonStyle(QuietButton(pad:6))
-        ContentUnavailableView("选择一个 Bot", systemImage: "bubble.left.and.bubble.right")
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Ink.page)
-      }
-    }
+    WorkbenchSurface(page: ConversationPane(model: model, bots: bots), visible: true, coversEditor: false)
   }
 
   private var header: some View {
@@ -402,12 +388,12 @@ private struct StudioWorkspace: View {
       .frame(height: 28)
       .background(Ink.chip, in: RoundedRectangle(cornerRadius: 7))
 
-      Button { bots.openProject(model, root: bots.projects.first?.id ?? "") } label: {
-        Image(systemName: "square.stack.3d.up")
+      Button { bots.openRecentProject(model) } label: {
+        Label("项目", systemImage:"square.stack.3d.up")
       }.buttonStyle(QuietButton(pad: 6)).help("项目协作").accessibilityLabel("项目协作")
       Button {
         bots.connect(model,sourceId:bots.target,targetId:"",targetBot:"")
-      } label: { Label("协作",systemImage:"point.3.connected.trianglepath.dotted") }
+      } label: { Label("任务连线",systemImage:"point.3.connected.trianglepath.dotted") }
       .buttonStyle(QuietButton(pad:6)).help("任务连线、递交表单与轮次")
       .accessibilityIdentifier("collaboration")
       DensityButtons(layout: layout, zoom: layout.zoom)
@@ -436,7 +422,7 @@ private struct StudioWorkspace: View {
       .buttonStyle(QuietButton(prominent: true, pad: 8))
 
       Button {
-        gear.toggle(in: model.app.window, bots: bots)
+        gear.toggle(in: model.app.window, bots: bots, session:model)
       } label: {
         Image(systemName: "gearshape")
           .font(.system(size: 15, weight: .medium))
@@ -448,12 +434,39 @@ private struct StudioWorkspace: View {
       .accessibilityIdentifier("gear")
       .anchorPreference(key: GearAnchor.self, value: .bounds) { $0 }
       .overlay {
-        WorkbenchClick(key: "gear") { _ in gear.toggle(in: model.app.window, bots: bots) }.accessibilityHidden(true)
+        WorkbenchClick(key:"gear", menu:gear, session:model) { _ in }.accessibilityHidden(true)
       }
     }
     .padding(.horizontal, 14)
     .frame(height: 46)
     .background(Ink.page)
+  }
+}
+
+private extension BotSlice {
+  var workspaceSelection: SineItem? {
+    selectedBot.isEmpty ? tracks(solo: "").first : visibleBots.first { $0.id == selectedBot }
+  }
+}
+
+private struct ConversationPane: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  private var layout: WorkbenchLayout { bots.layout }
+  var body: some View {
+    VStack(spacing: 0) {
+      if let current = bots.workspaceSelection {
+        TaskConversation(model: model, bots: bots, bot: current)
+      } else {
+        Button("收起对话") { layout.collapsed = true }.buttonStyle(QuietButton(pad:6))
+        ContentUnavailableView("选择一个 Bot", systemImage: "bubble.left.and.bubble.right")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Ink.page)
+      }
+    }
+    .foregroundStyle(Ink.text)
+    .font(.system(size: 13))
+    .tint(StudioInk.accent)
   }
 }
 
@@ -464,198 +477,29 @@ private struct WorkbenchCover: ViewModifier {
   let bots: BotSlice
   let project: Bool
   let scale: CGFloat
+  @SineState private var prepared = false
 
   func body(content: Content) -> some View {
     let settings = bots.settingsNavigation.isOpen
     let hidden = project || settings
     content
-      // SettingsSurface intercepts the entire window. Toggling hit testing on
-      // every native lane per visit accumulates AppKit dependency observers.
-      .allowsHitTesting(!project)
+      // Each page intercepts the whole window, including gaps between controls.
+      // Do not rebuild hit-testing dependencies for every native lane on each visit.
       .accessibilityHidden(hidden)
       .overlayPreferenceValue(GearAnchor.self) { anchor in
-        if project {
-          ProjectPanel(model: model, bots: bots)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Ink.page)
-        } else {
-          SettingsLayer(model: model, bots: bots)
-          if let anchor {
-            WorkbenchMenuOverlay(controller: bots.gear, anchor: anchor, scale: scale)
-          }
+        SettingsLayer(model: model, bots: bots)
+        if let anchor {
+          WorkbenchMenuOverlay(controller: bots.gear, anchor: anchor, scale: scale)
+        }
+        if project || prepared {
+          WorkbenchSurface(page:ProjectPanel(model:model,bots:bots),visible:project)
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            .accessibilityHidden(!project)
+            .onAppear { prepared = true }
         }
       }
       .onChange(of: hidden) { _, active in if active { bots.gear.dismiss() } }
       .onDisappear { bots.gear.dismiss() }
-  }
-}
-
-// Only the overlay observes the open state. No transient AppKit window or
-// ordering transition stands between the first layout and a quick second click.
-private struct GearAnchor: PreferenceKey {
-  static let defaultValue: Anchor<CGRect>? = nil
-  static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-    value = nextValue() ?? value
-  }
-}
-
-@MainActor final class WorkbenchMenuController: ObservableObject {
-  struct Destination: Identifiable {
-    let title, symbol, page, section: String
-    var id: String { section.isEmpty ? page : section }
-    init(_ title: String, _ symbol: String, page: String? = nil, section: String = "") {
-      self.title = title
-      self.symbol = symbol
-      self.page = page ?? title
-      self.section = section
-    }
-  }
-  static let items = [
-    Destination("设置","gearshape",page:"通用"),
-    Destination("模型连接","point.3.connected.trianglepath.dotted"),
-    Destination("工作目录","folder"),
-    Destination("Agent 控制","switch.2",page:"安全与审批",section:"agent"),
-    Destination("远程审批","iphone",page:"安全与审批",section:"remote"),
-    Destination("历史记录","clock.arrow.circlepath"),
-    Destination("帮助与诊断","questionmark.circle")
-  ]
-  var anchorBotId: String?
-  @Published private(set) var isOpen = false
-  @Published var highlight = 0
-  private(set) weak var window: NSWindow?
-  private weak var owner: BotSlice?
-  private var monitor: Any?
-  #if SINE_CHECKS
-    static var monitors = 0
-    private(set) var choices = 0
-  #endif
-
-  func toggle(in window: NSWindow?, bots: BotSlice) {
-    if isOpen { dismiss(); return }
-    guard let window, window.attachedSheet == nil, !bots.settingsNavigation.isOpen else { return }
-    self.window = window
-    owner = bots
-    highlight = 0
-    // Leave the first responder intact. IME composition has priority over menu shortcuts.
-    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      guard let self, let source = event.window, source === self.window,
-            !event.modifierFlags.contains(.command), source.attachedSheet == nil,
-            (source.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return event }
-      switch event.keyCode {
-      case 53: self.dismiss()
-      case 125: self.highlight = (self.highlight + 1) % Self.items.count
-      case 126: self.highlight = (self.highlight + Self.items.count - 1) % Self.items.count
-      case 36, 76, 49: if !event.isARepeat { self.choose(self.highlight) }
-      default: return event
-      }
-      return nil
-    }
-    #if SINE_CHECKS
-      if monitor != nil { Self.monitors += 1 }
-    #endif
-    isOpen = true
-  }
-
-  func choose(_ index: Int) {
-    guard isOpen, let owner, Self.items.indices.contains(index) else { return }
-    #if SINE_CHECKS
-      choices += 1
-    #endif
-    let destination = Self.items[index]
-    dismiss()
-    owner.settingsNavigation.section = destination.section
-    owner.settingsPage = destination.page
-  }
-
-  func dismiss() {
-    guard isOpen else { return }
-    if let monitor {
-      NSEvent.removeMonitor(monitor)
-      #if SINE_CHECKS
-        Self.monitors -= 1
-      #endif
-    }
-    monitor = nil
-    window = nil
-    owner = nil
-    isOpen = false
-  }
-}
-
-private struct WorkbenchMenuOverlay: View {
-  @ObservedObject var controller: WorkbenchMenuController
-  let anchor: Anchor<CGRect>
-  let scale: CGFloat
-
-  var body: some View {
-    let open = controller.isOpen
-    GeometryReader { proxy in
-        let button = proxy[anchor]
-        let width = min(228 * scale, max(1,proxy.size.width - 16))
-        let row = 30 * scale
-        let height = row * CGFloat(WorkbenchMenuController.items.count) + 32
-        let below = proxy.size.height - button.maxY - 12
-        let up = below < height && button.minY - 12 > below
-        let h = min(height, max(1, up ? button.minY - 12 : below))
-        WorkbenchClick(key: "close-menu") { _ in controller.dismiss() }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .accessibilityHidden(true)
-        Group {
-          if h < height {
-            ScrollViewReader { reader in
-              ScrollView { entries(row) }
-                .onChange(of: controller.highlight) { _, i in reader.scrollTo(i) }
-            }
-          } else { entries(row) }
-        }
-        .frame(width: width, height: h, alignment: .top)
-        .background(Ink.page, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.border))
-        .shadow(color: .black.opacity(0.16), radius: 9, y: 3)
-        .offset(x: max(8,min(proxy.size.width - width - 8,button.maxX - width)),
-                y: up ? button.minY - h - 4 : button.maxY + 4)
-      }
-      .opacity(open ? 1 : 0)
-      .allowsHitTesting(open)
-      .accessibilityHidden(!open)
-      .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)) { note in
-        if let window = note.object as? NSWindow, window === controller.window { controller.dismiss() }
-      }
-      .onReceive(NotificationCenter.default.publisher(for:NSWindow.willCloseNotification)) { note in
-        if let window = note.object as? NSWindow, window === controller.window { controller.dismiss() }
-      }
-      .onDisappear { controller.dismiss() }
-      .transaction { $0.animation = nil }
-  }
-
-  private func entries(_ row: CGFloat) -> some View {
-    VStack(spacing: 0) {
-      ForEach(WorkbenchMenuController.items.indices, id: \.self) { index in
-        let item = WorkbenchMenuController.items[index]
-        if index == 3 || index == 6 { Divider().frame(height: 10) }
-        Button { controller.choose(index) } label: {
-          HStack(spacing: 10) {
-            Image(systemName:item.symbol).font(.system(size:14*scale)).frame(width:17*scale)
-            Text(item.title)
-            Spacer()
-            if index == 0 { Text("⌘,").foregroundStyle(Ink.sub) }
-          }
-          .font(.system(size:13*scale))
-          .padding(.horizontal,10)
-          .frame(height:row)
-          .background(controller.highlight == index ? Ink.text.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius:5))
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(index == 0 ? "settings" : "gear-" + item.id)
-        .accessibilityLabel(item.title)
-        .overlay {
-          WorkbenchClick(key:item.id) { _ in controller.choose(index) }.accessibilityHidden(true)
-        }
-        .onHover { inside in if inside && controller.highlight != index { controller.highlight = index } }
-      }
-    }
-    .padding(6)
   }
 }
 

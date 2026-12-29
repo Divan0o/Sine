@@ -58,7 +58,8 @@ import UserNotifications
 
   func openIfReady() {
     guard let job = destination, let model = owner?.session, model.online, !model.isAwaitingReconnectState,
-      model.panel == nil || model.panel?.id == "botInbox", !model.isAuthorizingOrConfirming else { return }
+      model.panel == nil || model.panel?.id == "botInbox", !model.isAuthorizingOrConfirming,
+      !model.botSlice.presentingEditor else { return }
     model.showBotReader("botInbox")
     guard model.panel?.id == "botInbox" else { return }
     destination = nil

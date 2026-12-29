@@ -252,6 +252,7 @@ const projectFields = {
 };
 const projectDetail = Schema.Struct({
   ...projectFields,
+  goal: Schema.String,
   action: Schema.String,
   issue: Schema.String,
   plan: Schema.String,
@@ -262,8 +263,12 @@ const projectDetail = Schema.Struct({
       id: Schema.String,
       role: Schema.String,
       round: Schema.Int,
+      attempt: Schema.Int,
+      botId: Schema.String,
       status: Schema.String,
       delivery: Schema.NullOr(Schema.String),
+      edgeId: Schema.optional(Schema.NullOr(Schema.String)),
+      cardId: Schema.optional(Schema.NullOr(Schema.String)),
       job: Schema.NullOr(Schema.String),
       retained: Schema.Int,
     }),
@@ -272,6 +277,7 @@ const projectDetail = Schema.Struct({
     Schema.Struct({
       round: Schema.Int,
       issue: Schema.String,
+      owner: Schema.optional(Schema.String),
       severity: Schema.String,
       finding: Schema.String,
     }),
