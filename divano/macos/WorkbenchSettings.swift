@@ -38,6 +38,28 @@ private enum SettingsCategory: String, CaseIterable, Identifiable {
   }
 }
 
+// Retain just the lightweight General controls after the first actual visit.
+// Leaving any other category tears down its tasks, previews and sensitive state.
+struct SettingsLayer: View {
+  let model: SineSession
+  let bots: BotSlice
+  @SineState private var keepGeneral = false
+
+  var body: some View {
+    let page = bots.settingsPage
+    let visible = page != nil
+    if visible || keepGeneral {
+      WorkbenchSettings(model: model, bots: bots)
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .accessibilityHidden(!visible)
+        .onChange(of: page, initial:true) { _, destination in
+          if let destination { keepGeneral = destination == SettingsCategory.general.rawValue }
+        }
+    }
+  }
+}
+
 struct WorkbenchSettings: View {
   let model: SineSession
   let bots: BotSlice
@@ -57,7 +79,7 @@ struct WorkbenchSettings: View {
     .background(Ink.page)
     .tint(Ink.green)
     .onAppear {
-      if SettingsCategory(rawValue: bots.settingsPage ?? "") == nil {
+      if let name = bots.settingsPage, SettingsCategory(rawValue: name) == nil {
         bots.settingsPage = SettingsCategory.general.rawValue
       }
     }
@@ -131,7 +153,7 @@ struct WorkbenchSettings: View {
 private struct SettingsNotices: View {
   @ObservedObject var model: SineSession
   var body: some View {
-    if !model.message.isEmpty || !model.notice.isEmpty {
+    if model.botSlice.settingsNavigation.isOpen && (!model.message.isEmpty || !model.notice.isEmpty) {
       NoticeBar(model: model).padding(.horizontal, 28).padding(.top, 16)
     }
   }
@@ -140,7 +162,7 @@ private struct SettingsNotices: View {
 private struct SettingsActivity: View {
   @ObservedObject var bots: BotSlice
   var body: some View {
-    if bots.busy { ProgressView().controlSize(.small) }
+    if bots.settingsNavigation.isOpen && bots.busy { ProgressView().controlSize(.small) }
   }
 }
 
@@ -176,7 +198,7 @@ private struct SettingsSidebar: View {
         .buttonStyle(QuietButton(hot: true, pad: 4))
         .accessibilityIdentifier("back")
         .accessibilityLabel(bots.settingsNavigation.historySelection.isEmpty ? "返回工作台" : "返回记录列表")
-        .keyboardShortcut(.cancelAction)
+        .keyboardShortcut(bots.settingsNavigation.isOpen ? .cancelAction : nil)
         Spacer(minLength: 0)
       }
       .padding(.horizontal, 12)

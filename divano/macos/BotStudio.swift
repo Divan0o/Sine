@@ -475,10 +475,11 @@ private struct WorkbenchCover: ViewModifier {
           ProjectPanel(model: model, bots: bots)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Ink.page)
-        } else if settings {
-          WorkbenchSettings(model: model, bots: bots)
-        } else if let anchor {
-          WorkbenchMenuOverlay(controller: bots.gear, anchor: anchor, scale: scale)
+        } else {
+          SettingsLayer(model: model, bots: bots)
+          if !settings, let anchor {
+            WorkbenchMenuOverlay(controller: bots.gear, anchor: anchor, scale: scale)
+          }
         }
       }
       .onChange(of: hidden) { _, active in if active { bots.gear.dismiss() } }
