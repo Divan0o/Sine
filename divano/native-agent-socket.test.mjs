@@ -1,4 +1,5 @@
 import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -9,6 +10,47 @@ import { AgentSocket } from "../apps/sine/src/bot/agentSocket.ts";
 function shellQuote(value) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
+
+// Build one kernel UID verifier per test process. The CLI reads stdin, while
+// the agent passes descriptor 3. The signed relay and its code identity are
+// exercised separately in native-agent-peer. Keep the production deadline.
+let verifierDir, validTool;
+NodeTest.before(() => {
+  verifierDir = NodeFS.mkdtempSync(
+    NodePath.join(NodeFS.realpathSync.native(NodeOS.tmpdir()), "sine-peer-"),
+  );
+  const helper = NodePath.join(verifierDir, "sine");
+  NodeChildProcess.execFileSync("/usr/bin/clang", [
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "divano/macos/Packaging/sine.c",
+    "-o",
+    helper,
+  ]);
+  validTool = NodePath.join(verifierDir, "peer");
+  NodeFS.writeFileSync(
+    validTool,
+    `#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "--peer" ] || exit 2\nexec ${shellQuote(helper)} --peer <&3\n`,
+    { mode: 0o700 },
+  );
+  // A file on the expected descriptor must never be accepted as a socket.
+  const regular = NodeFS.openSync(validTool, "r");
+  try {
+    const denied = NodeChildProcess.spawnSync(validTool, ["--peer"], {
+      stdio: ["ignore", "pipe", "ignore", regular],
+      env: {},
+    });
+    NodeAssert.equal(denied.status, 1);
+    NodeAssert.equal(denied.stdout.length, 0);
+  } finally {
+    NodeFS.closeSync(regular);
+  }
+});
+NodeTest.after(() => {
+  if (verifierDir) NodeFS.rmSync(verifierDir, { recursive: true, force: true });
+});
 
 function makeFixture(t, longPath = false) {
   const base = longPath ? "/private/tmp" : NodeFS.realpathSync.native(NodeOS.tmpdir());
@@ -30,17 +72,6 @@ function makeFixture(t, longPath = false) {
     NodeFS.chmodSync(file, mode);
     return file;
   };
-  // Framing tests need a deterministic positive peer. Avoid launching a
-  // second process for each connection under full suite load. The signed
-  // integration separately verifies the real kernel peer on descriptor 3.
-  const validTool = NodePath.join(tools, "peer-ok");
-  NodeFS.writeFileSync(
-    validTool,
-    `#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "--peer" ] && printf '%s\\n' ${process.getuid()}\n`,
-    {
-      mode: 0o700,
-    },
-  );
   return { dir, root, tools, validTool, writeChecker };
 }
 
