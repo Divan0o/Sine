@@ -93,9 +93,15 @@ export const botFor = (s: BotStore, id: string) => {
   need(b, invalid);
   return b;
 };
+export function isRemoved(s: BotStore, id: string) {
+  return !!s.get("SELECT 1 FROM removed_bots WHERE bot_id=?", id);
+}
+export function supportedBot(s: BotStore, b: Pick<Bot, "bot_id" | "provider_id">) {
+  return ["codex", "antigravity"].includes(b.provider_id) && !isRemoved(s, b.bot_id);
+}
 export const editableBot = (s: BotStore, id: string) => {
   const b = botFor(s, id);
-  need(["codex", "antigravity"].includes(b.provider_id), invalid);
+  need(supportedBot(s, b), invalid);
   return b;
 };
 export const jobFor = (s: BotStore, id: string) => {
@@ -190,16 +196,191 @@ export type TaskRef = Binding & {
   auth_generation: number;
   summary_sha256: string;
 };
-function authorizedRef(
+export type HistoryRef = TaskRef & {
+  message_sha256: string;
+};
+const MAX_AUTH_NODES = 1024;
+const SHA256_RE = /^[a-f0-9]{64}$/u;
+type AuthContext = {
+  onRevoked?: (() => void) | undefined;
+  visited: Set<string>;
+  verified: Set<string>;
+  budget: { left: number };
+};
+type SubmissionRow = {
+  id: string;
+  origin: string;
+  parent_id: string;
+  body: string;
+};
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function hasReceiptEvidence(s: BotStore, src: Job): boolean {
+  return (
+    typeof src.summary_md === "string" &&
+    !!s.get(
+      `SELECT 1 FROM action_executions a
+       WHERE a.job_id=? AND a.bot_id=? AND a.auth_generation=?
+         AND a.action_kind='provider.send' AND a.status='confirmed_success'
+         AND coalesce(json_extract(a.receipt_json,'$.artifact'),'valid')='valid'
+         AND json_extract(a.receipt_json,'$.reply')=?`,
+      src.job_id,
+      src.bot_id,
+      src.auth_generation,
+      src.summary_md,
+    )
+  );
+}
+function recentHistoryIds(s: BotStore, j: Job): string[] | null {
+  const self = s.get<{ previous_id: string | null; body_only: number }>(
+    "SELECT previous_id, coalesce(body_only,0) body_only FROM task_numbers WHERE job_id=?",
+    j.job_id,
+  );
+  if (!self || self.body_only !== 0 || typeof self.previous_id !== "string" || !self.previous_id)
+    return null;
+  const ids: string[] = [];
+  const seen = new Set<string>([j.job_id]);
+  let cursor: string | null = self.previous_id;
+  while (cursor && ids.length < 4) {
+    if (seen.has(cursor)) return null;
+    seen.add(cursor);
+    const row: { job_id: string; bot_id: string; previous_id: string | null } | undefined = s.get<{
+      job_id: string;
+      bot_id: string;
+      previous_id: string | null;
+    }>(
+      `SELECT j.job_id, j.bot_id, n.previous_id
+       FROM job_runs j JOIN task_numbers n ON n.job_id=j.job_id
+       WHERE j.job_id=?`,
+      cursor,
+    );
+    if (!row || row.bot_id !== j.bot_id) return null;
+    ids.push(row.job_id);
+    cursor = row.previous_id;
+  }
+  return ids.length > 0 ? ids : null;
+}
+function validHistorySource(s: BotStore, src: Job, provider: Provider, ctx: AuthContext): boolean {
+  if (
+    src.status !== "completed" ||
+    isTrialJob(src) ||
+    !hasReceiptEvidence(s, src) ||
+    !liveDelivery(s, src)
+  )
+    return false;
+  const srcScope: unknown = JSON.parse(src.scope_json);
+  if (!isPlainRecord(srcScope) || (Object.hasOwn(srcScope, "project") && srcScope.project !== null))
+    return false;
+  return authorizedJob(s, src, provider, ctx);
+}
+function authorizedHistoryRef(
   s: BotStore,
+  j: Job,
   ref: unknown,
+  allowedIds: ReadonlySet<string>,
   provider: Provider,
-  visited: Set<string>,
-  verified: Set<string>,
+  ctx: AuthContext,
+): string | null {
+  if (!isPlainRecord(ref)) return null;
+  const r = ref as HistoryRef;
+  if (
+    typeof r.job_id !== "string" ||
+    !r.job_id ||
+    !allowedIds.has(r.job_id) ||
+    typeof r.bot_id !== "string" ||
+    r.bot_id !== j.bot_id ||
+    !Number.isSafeInteger(r.auth_generation) ||
+    r.auth_generation < 1 ||
+    typeof r.summary_sha256 !== "string" ||
+    !SHA256_RE.test(r.summary_sha256) ||
+    typeof r.message_sha256 !== "string" ||
+    !SHA256_RE.test(r.message_sha256)
+  )
+    return null;
+  const src = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", r.job_id);
+  if (
+    !src ||
+    src.bot_id !== r.bot_id ||
+    src.auth_generation !== r.auth_generation ||
+    !sameBinding(r, src) ||
+    typeof src.summary_md !== "string" ||
+    hash(src.summary_md) !== r.summary_sha256
+  )
+    return null;
+  const msgRow = s.get<{ message: string }>(
+    "SELECT coalesce(n.message, j.input_prompt) message FROM job_runs j JOIN task_numbers n ON n.job_id=j.job_id WHERE j.job_id=?",
+    src.job_id,
+  );
+  if (!msgRow || typeof msgRow.message !== "string" || hash(msgRow.message) !== r.message_sha256)
+    return null;
+  return validHistorySource(s, src, provider, ctx) ? src.job_id : null;
+}
+function authorizedFormSource(
+  s: BotStore,
+  j: Job,
+  scope: Record<string, unknown>,
+  provider: Provider,
+  ctx: AuthContext,
 ): boolean {
-  if (typeof ref !== "object" || ref === null || Array.isArray(ref)) return false;
+  const hasFormSource = Object.hasOwn(scope, "formSource");
+  const hasSubmission = Object.hasOwn(scope, "submission");
+  const syntheticSubs = s.all<SubmissionRow>(
+    "SELECT id, origin, parent_id, body FROM form_submissions WHERE parent_id=? AND origin!=parent_id",
+    j.job_id,
+  );
+  if (!hasFormSource && !hasSubmission && syntheticSubs.length === 0) return true;
+  if (!hasFormSource || !hasSubmission) return false;
+  const formSource = scope.formSource;
+  const submission = scope.submission;
+  if (
+    typeof formSource !== "string" ||
+    !formSource ||
+    typeof submission !== "string" ||
+    !submission ||
+    formSource === j.job_id
+  )
+    return false;
+  if (j.parent_job_id !== null || j.depth !== 0 || j.root_job_id !== j.job_id) return false;
+  if (syntheticSubs.length !== 1) return false;
+  const allSubs = s.all<SubmissionRow>(
+    "SELECT id, origin, parent_id, body FROM form_submissions WHERE parent_id=?",
+    j.job_id,
+  );
+  if (allSubs.length !== 1) return false;
+  const sub = allSubs[0]!;
+  if (
+    sub.id !== submission ||
+    sub.origin !== formSource ||
+    sub.parent_id !== j.job_id ||
+    sub.origin === j.job_id ||
+    j.input_prompt !== sub.body
+  )
+    return false;
+  const origin = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", sub.origin);
+  if (
+    !origin ||
+    origin.status !== "completed" ||
+    origin.bot_id !== j.bot_id ||
+    isTrialJob(origin) ||
+    !hasReceiptEvidence(s, origin) ||
+    !liveDelivery(s, origin)
+  )
+    return false;
+  const originScope: unknown = JSON.parse(origin.scope_json);
+  if (
+    !isPlainRecord(originScope) ||
+    (Object.hasOwn(originScope, "project") && originScope.project !== null) ||
+    Object.hasOwn(originScope, "formSource") ||
+    Object.hasOwn(originScope, "submission")
+  )
+    return false;
+  return authorizedJob(s, origin, provider, ctx);
+}
+function authorizedRef(s: BotStore, ref: unknown, provider: Provider, ctx: AuthContext): boolean {
+  if (!isPlainRecord(ref)) return false;
   const r = ref as TaskRef;
-  if (typeof r.job_id !== "string") return false;
+  if (typeof r.job_id !== "string" || !r.job_id) return false;
   const src = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", r.job_id);
   if (
     !src ||
@@ -210,21 +391,18 @@ function authorizedRef(
     typeof src.summary_md !== "string" ||
     hash(src.summary_md) !== r.summary_sha256 ||
     isTrialJob(src) ||
+    !hasReceiptEvidence(s, src) ||
     !liveDelivery(s, src)
   )
     return false;
-  return authorizedJob(s, src, provider, visited, verified);
+  return authorizedJob(s, src, provider, ctx);
 }
-function authorizedJob(
-  s: BotStore,
-  j: Job,
-  provider: Provider,
-  visited: Set<string>,
-  verified: Set<string>,
-): boolean {
-  if (verified.has(j.job_id)) return true;
-  if (visited.has(j.job_id)) return false;
-  visited.add(j.job_id);
+function authorizedJob(s: BotStore, j: Job, provider: Provider, ctx: AuthContext): boolean {
+  if (ctx.verified.has(j.job_id)) return true;
+  if (ctx.visited.has(j.job_id)) return false;
+  if (ctx.budget.left <= 0) return false;
+  ctx.budget.left--;
+  ctx.visited.add(j.job_id);
   try {
     if (j.parent_job_id) {
       const parent = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", j.parent_job_id);
@@ -233,7 +411,7 @@ function authorizedJob(
         parent.depth + 1 !== j.depth ||
         parent.root_job_id !== j.root_job_id ||
         ["cancelled", "expired", "failed", "blocked"].includes(parent.status) ||
-        !authorizedJob(s, parent, provider, visited, verified)
+        !authorizedJob(s, parent, provider, ctx)
       )
         return false;
     }
@@ -245,25 +423,83 @@ function authorizedJob(
       !provider.efforts(j.provider_id, j.model_id).includes(j.thinking_level)
     )
       return false;
-    if (!pinnedOwner(s, j) || !sameBinding(j, provider.binding(j.provider_id, j.model_id)))
+    if (!pinnedOwner(s, j)) {
+      ctx.onRevoked?.();
       return false;
+    }
+    if (!sameBinding(j, provider.binding(j.provider_id, j.model_id))) return false;
     const scope: unknown = JSON.parse(j.scope_json);
-    if (typeof scope !== "object" || scope === null || Array.isArray(scope)) return false;
-    if (Object.hasOwn(scope, "taskRefs")) {
-      const refs = (scope as Record<string, unknown>).taskRefs;
-      if (!Array.isArray(refs) || refs.length === 0 || refs.length > 4) return false;
-      for (const ref of refs) {
-        if (!authorizedRef(s, ref, provider, visited, verified)) return false;
+    if (!isPlainRecord(scope)) return false;
+    if (Object.hasOwn(scope, "delivery")) {
+      if (typeof scope.delivery !== "string" || !scope.delivery || !j.parent_job_id) return false;
+      const sub = s.get<SubmissionRow>(
+        `SELECT x.id, x.origin, x.parent_id, x.body
+         FROM form_deliveries d JOIN form_submissions x ON x.id=d.submission_id
+         WHERE d.id=?`,
+        scope.delivery,
+      );
+      if (!sub || sub.parent_id !== j.parent_job_id) return false;
+      if (sub.origin !== sub.parent_id) {
+        const parent = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", sub.parent_id);
+        if (!parent) return false;
+        const parentScope: unknown = JSON.parse(parent.scope_json);
+        if (
+          !isPlainRecord(parentScope) ||
+          parentScope.formSource !== sub.origin ||
+          parentScope.submission !== sub.id
+        )
+          return false;
       }
     }
-    verified.add(j.job_id);
+    if (!authorizedFormSource(s, j, scope, provider, ctx)) return false;
+    if (Object.hasOwn(scope, "taskRefs")) {
+      const refs = scope.taskRefs;
+      if (!Array.isArray(refs) || refs.length === 0 || refs.length > 4) return false;
+      for (const ref of refs) {
+        if (!authorizedRef(s, ref, provider, ctx)) return false;
+      }
+    }
+    if (Object.hasOwn(scope, "historyRefs")) {
+      const refs = scope.historyRefs;
+      if (!Array.isArray(refs) || refs.length === 0 || refs.length > 4) return false;
+      const chain = recentHistoryIds(s, j);
+      if (!chain) return false;
+      const allowedIds = new Set(chain);
+      const seenRefs = new Set<string>();
+      for (const ref of refs) {
+        const id = authorizedHistoryRef(s, j, ref, allowedIds, provider, ctx);
+        if (!id || seenRefs.has(id)) return false;
+        seenRefs.add(id);
+      }
+    } else if (Object.hasOwn(scope, "conversation")) {
+      const self = s.get<{ previous_id: string | null; body_only: number }>(
+        "SELECT previous_id, coalesce(body_only,0) body_only FROM task_numbers WHERE job_id=?",
+        j.job_id,
+      );
+      if (!self) return false;
+      if (self.body_only !== 1) {
+        if (self.body_only !== 0) return false;
+        const chain = recentHistoryIds(s, j);
+        if (!chain) return false;
+        for (const prevId of chain) {
+          const prev = s.get<Job>("SELECT * FROM job_runs WHERE job_id=?", prevId);
+          if (!prev || !validHistorySource(s, prev, provider, ctx)) return false;
+        }
+      }
+    }
+    ctx.verified.add(j.job_id);
     return true;
   } catch {
     return false;
   } finally {
-    visited.delete(j.job_id);
+    ctx.visited.delete(j.job_id);
   }
 }
-export function authorized(s: BotStore, j: Job, provider: Provider) {
-  return authorizedJob(s, j, provider, new Set(), new Set());
+export function authorized(s: BotStore, j: Job, provider: Provider, onRevoked?: () => void) {
+  return authorizedJob(s, j, provider, {
+    onRevoked,
+    visited: new Set(),
+    verified: new Set(),
+    budget: { left: MAX_AUTH_NODES },
+  });
 }

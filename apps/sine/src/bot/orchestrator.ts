@@ -1,3 +1,5 @@
+import { isRemoved } from "./domain.ts";
+import { cancellation } from "./cancelPreview.ts";
 import { Coordinator, projectSummaries } from "./coordinator.ts";
 import {
   revokeBotDeliveries,
@@ -48,11 +50,13 @@ import {
 import { Executions } from "./executions.ts";
 import { appendRunlog, readIsolated, writeIsolated } from "./files.ts";
 import {
+  SHA256,
   badCheckpoint,
   hash,
   protocolUUID,
   invalid,
   need,
+  sameDigest,
   stale,
   text,
   unavailable,
@@ -149,9 +153,52 @@ export class BotEngine extends Executions {
   updateUiSynth(input: unknown) {
     return updateUiSynth(this.s, input, this.clock);
   }
+  private hasUnrevoked(botId: string) {
+    const b = botFor(this.s, botId);
+    return (
+      b.auto_trigger_enabled !== 0 ||
+      b.evo_enabled !== 0 ||
+      !!this.s.get("SELECT 1 FROM bot_routines WHERE bot_id=? AND enabled=1 LIMIT 1", botId) ||
+      !!this.s.get(
+        `SELECT 1 FROM card_edges r JOIN task_cards c ON c.card_id IN (r.source_id,r.target_id)
+         WHERE c.bot_id=? AND r.enabled=1 LIMIT 1`,
+        botId,
+      ) ||
+      !!this.s.get(
+        `SELECT 1 FROM form_deliveries d JOIN card_edges r ON r.edge_id=d.edge_id
+         JOIN task_cards c ON c.card_id IN (r.source_id,r.target_id)
+         WHERE c.bot_id=? AND d.state='pending' LIMIT 1`,
+        botId,
+      ) ||
+      !!this.s.get(
+        "SELECT 1 FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval') LIMIT 1",
+        botId,
+      ) ||
+      !!this.s.get(
+        "SELECT 1 FROM approval_tickets WHERE bot_id=? AND status='pending' LIMIT 1",
+        botId,
+      ) ||
+      !!this.s.get(
+        "SELECT 1 FROM project_runs WHERE state NOT IN ('completed','failed','cancelled') AND EXISTS (SELECT 1 FROM json_each(config,'$.pins') p WHERE p.key=?) LIMIT 1",
+        botId,
+      )
+    );
+  }
   private stopBot(id: string, now: number) {
     this.coordinator.revoke(id);
     revokeBotDeliveries(this, id);
+    this.s.run(
+      `UPDATE form_deliveries SET state='revoked'
+       WHERE state='pending' AND edge_id IN (
+         SELECT r.edge_id FROM card_edges r JOIN task_cards c
+         ON c.card_id IN (r.source_id,r.target_id) WHERE c.bot_id=?
+       )`,
+      id,
+    );
+    this.s.run(
+      "UPDATE form_outbox SET state='blocked' WHERE state='ready' AND job_id IN (SELECT job_id FROM job_runs WHERE bot_id=?)",
+      id,
+    );
     for (const { job_id } of this.s.all<Job>(
       "SELECT job_id FROM job_runs WHERE bot_id=? AND status IN ('queued','running','blocked','needs_approval')",
       id,
@@ -162,18 +209,247 @@ export class BotEngine extends Executions {
         this.stop(job_id, now);
     }
   }
+  private revokeBot(id: string, now: number, bumpGeneration: boolean, disableEdges = false) {
+    this.stopBot(id, now);
+    if (disableEdges) {
+      this.s.run(
+        `UPDATE card_edges SET enabled=0
+         WHERE enabled=1 AND (source_id IN (SELECT card_id FROM task_cards WHERE bot_id=?)
+           OR target_id IN (SELECT card_id FROM task_cards WHERE bot_id=?))`,
+        id,
+        id,
+      );
+    }
+    this.s.run(
+      `UPDATE bots SET auto_trigger_enabled=0,evo_enabled=0,auto_trigger_meta=?,
+       auth_generation=auth_generation+? WHERE bot_id=?`,
+      JSON.stringify({
+        operator: "system_revoke",
+        scope: id,
+        effective_at: now,
+        queued_job_policy: "cancel_queued",
+      }),
+      Number(bumpGeneration),
+      id,
+    );
+    this.s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
+    this.routines.clearWaiting(id);
+    this.s.afterCommit(() => this.reconcileOrigins());
+  }
+
+  // The authorization checks at acceptance, approval and claim are synchronous.
+  // Sweep stale UI state separately, outside the revocation write lock. Coalesce
+  // bursts and never cancel unrelated jobs for transient provider unavailability.
+  private reconciliation?: NodeJS.Immediate | undefined;
+  private reconcileOrigins(jobAfter = 0, deliveryAfter = 0) {
+    if (this.reconciliation) clearImmediate(this.reconciliation);
+    this.reconciliation = setImmediate(() => {
+      this.reconciliation = undefined;
+      if (this.closing || !this.s.db.isOpen) return;
+      const { s } = this;
+      const batch = 12;
+      const revoked = (id: string) => {
+        let stalePin = false;
+        authorized(s, jobFor(s, id), this.provider, () => {
+          stalePin = true;
+        });
+        return stalePin;
+      };
+      try {
+        const jobs = s.all<{ cursor: number; job_id: string }>(
+          `SELECT rowid cursor,job_id FROM job_runs WHERE rowid>?
+           AND status IN ('needs_approval','running','queued') ORDER BY rowid LIMIT ?`,
+          jobAfter,
+          batch,
+        );
+        const deliveries = s.all<{ cursor: number; id: string; origin: string }>(
+          `SELECT d.rowid cursor,d.id,f.origin FROM form_deliveries d
+           JOIN form_submissions f ON f.id=d.submission_id
+           WHERE d.state='pending' AND d.rowid>? ORDER BY d.rowid LIMIT ?`,
+          deliveryAfter,
+          batch,
+        );
+        for (const j of jobs) {
+          if (!revoked(j.job_id)) continue;
+          s.tx(() => {
+            if (["queued", "running", "needs_approval"].includes(jobFor(s, j.job_id).status))
+              this.stop(j.job_id, this.clock());
+          });
+        }
+        for (const d of deliveries) {
+          if (!revoked(d.origin)) continue;
+          s.tx(() => {
+            if (
+              s.run(
+                "UPDATE form_deliveries SET state='revoked',reason='授权已变化' WHERE id=? AND state='pending'",
+                d.id,
+              )
+            )
+              s.event("workbench", d.id, "revoked", this.clock());
+          });
+        }
+        if (jobs.length === batch || deliveries.length === batch)
+          this.reconcileOrigins(
+            jobs.at(-1)?.cursor ?? jobAfter,
+            deliveries.at(-1)?.cursor ?? deliveryAfter,
+          );
+      } catch {
+        // Authorization never relies on sweep completion. Recovery rechecks durable pins.
+      }
+    }).unref();
+  }
+  private removalImpact(botId: string) {
+    const b = botFor(this.s, botId);
+    need(!isRemoved(this.s, botId), stale);
+    const jobRows = this.s.all<{
+      job_id: string;
+      status: string;
+      auth_generation: number;
+      updated_at: number;
+    }>(
+      "SELECT job_id,status,auth_generation,updated_at FROM job_runs WHERE bot_id=? ORDER BY job_id",
+      botId,
+    );
+    const edgeRows = this.s.all<{
+      edge_id: string;
+      source_id: string;
+      target_id: string;
+      enabled: number;
+      revision: number;
+      mode: string;
+      auto_submit: number;
+      source_gen: number;
+      target_gen: number;
+    }>(
+      `SELECT DISTINCT r.edge_id,r.source_id,r.target_id,r.enabled,r.revision,r.mode,r.auto_submit,r.source_gen,r.target_gen
+       FROM card_edges r JOIN task_cards c ON c.card_id IN (r.source_id,r.target_id)
+       WHERE c.bot_id=? ORDER BY r.edge_id`,
+      botId,
+    );
+    const routineRows = this.s.all<{
+      routine_id: string;
+      enabled: number;
+      auth_generation: number;
+      paused_reason: string | null;
+      updated_at: number;
+    }>(
+      "SELECT routine_id,enabled,auth_generation,paused_reason,updated_at FROM bot_routines WHERE bot_id=? ORDER BY routine_id",
+      botId,
+    );
+    const projectRows = this.s.all<{
+      root: string;
+      state: string;
+      revision: number;
+      paused: number;
+    }>(
+      "SELECT root,state,revision,paused FROM project_runs WHERE state NOT IN ('completed','failed','cancelled') AND EXISTS (SELECT 1 FROM json_each(config,'$.pins') p WHERE p.key=?) ORDER BY root",
+      botId,
+    );
+    const pendingTickets = this.s.all<{
+      ticket_id: string;
+      job_id: string;
+      status: string;
+      auth_generation: number;
+      expires_at: number;
+    }>(
+      "SELECT ticket_id,job_id,status,auth_generation,expires_at FROM approval_tickets WHERE bot_id=? AND status='pending' ORDER BY ticket_id",
+      botId,
+    );
+    const pendingDeliveries = this.s.all<{
+      id: string;
+      edge_id: string;
+      edge_rev: number;
+      target_id: string;
+      card_rev: number;
+      state: string;
+    }>(
+      `SELECT DISTINCT d.id,d.edge_id,d.edge_rev,d.target_id,d.card_rev,d.state
+       FROM form_deliveries d JOIN card_edges r ON r.edge_id=d.edge_id
+       JOIN task_cards c ON c.card_id IN (r.source_id,r.target_id)
+       WHERE c.bot_id=? AND d.state='pending' ORDER BY d.id`,
+      botId,
+    );
+    const actionRows = this.s.all<{
+      action_id: string;
+      job_id: string;
+      status: string;
+      attempt_count: number;
+      updated_at: number;
+    }>(
+      "SELECT action_id,job_id,status,attempt_count,updated_at FROM action_executions WHERE bot_id=? AND status IN ('pending_exec','executing','outcome_unknown') ORDER BY action_id",
+      botId,
+    );
+    const linkRows = this.s.all<{ upstream: string; downstream: string }>(
+      "SELECT DISTINCT l.upstream,l.downstream FROM task_links l JOIN job_runs j ON j.job_id IN (l.upstream,l.downstream) WHERE j.bot_id=? ORDER BY l.upstream,l.downstream",
+      botId,
+    );
+    const digest = hash(
+      JSON.stringify([
+        b.bot_id,
+        b.status,
+        b.auth_generation,
+        b.provider_id,
+        b.model_id,
+        b.connection_stamp,
+        b.account_stamp,
+        b.autonomy_tier,
+        b.auto_trigger_enabled,
+        b.evo_enabled,
+        b.role,
+        b.budget_json,
+        jobRows,
+        edgeRows,
+        routineRows,
+        projectRows,
+        pendingTickets,
+        pendingDeliveries,
+        actionRows,
+        linkRows,
+      ]),
+    );
+    return {
+      digest,
+      jobs: jobRows.length,
+      edges: edgeRows.filter((r) => r.enabled === 1).length,
+      routines: routineRows.filter((r) => r.enabled === 1).length,
+      projects: projectRows.length,
+      pending: pendingTickets.length + pendingDeliveries.length,
+      unknown: actionRows.filter((a) => a.status === "executing" || a.status === "outcome_unknown")
+        .length,
+    };
+  }
+  previewRemoval(botId: string) {
+    return this.s.tx(() => this.removalImpact(botId));
+  }
+  removeBot(botId: string, generation: number, expected: string) {
+    need(typeof expected === "string" && SHA256.test(expected), invalid);
+    this.s.tx(() => {
+      const impact = this.removalImpact(botId);
+      need(
+        botFor(this.s, botId).auth_generation === generation && sameDigest(impact.digest, expected),
+        stale,
+      );
+      const now = this.clock();
+      this.revokeBot(botId, now, true, true);
+      this.s.run("UPDATE bots SET status='archived',updated_at=? WHERE bot_id=?", now, botId);
+      this.s.run("INSERT INTO removed_bots(bot_id,removed_at) VALUES(?,?)", botId, now);
+      this.s.event("bot", botId, "removed", now);
+    });
+    this.routines.sync();
+    return botId;
+  }
   setStatus(input: { botId: string; generation: number; status: string }) {
     const { botId, generation, status } = input;
     need(["active", "paused", "archived"].includes(status), invalid);
     this.s.tx(() => {
+      need(!isRemoved(this.s, botId), stale);
       const previous = editableBot(this.s, botId);
       need(previous.auth_generation === generation, stale);
-      if (previous.status === status) return;
+      if (previous.status === "archived" && status === "active") need(false, invalid);
+      const unrevoked = previous.status === "archived" && this.hasUnrevoked(botId);
+      if (previous.status === status && !unrevoked) return;
       const now = this.clock();
-      if (status === "archived") {
-        this.stopBot(botId, now);
-        this.s.run("UPDATE bots SET evo_enabled=0 WHERE bot_id=?", botId);
-      }
+      if (status === "archived" || unrevoked) this.revokeBot(botId, now, true, true);
       if (status === "active") this.routines.resetSlots(botId, now);
       else this.routines.clearWaiting(botId);
       this.s.run("UPDATE bots SET status=?,updated_at=? WHERE bot_id=?", status, now, botId);
@@ -190,6 +466,7 @@ export class BotEngine extends Executions {
     return botId;
   }
   reconnectBot(id: string, generation: number) {
+    need(!isRemoved(this.s, id), stale);
     const b = editableBot(this.s, id);
     const binding = this.provider.binding(b.provider_id, b.model_id);
     need(
@@ -200,25 +477,17 @@ export class BotEngine extends Executions {
       unavailable,
     );
     this.s.tx(() => {
-      need(botFor(this.s, id).auth_generation === generation, stale);
+      need(!isRemoved(this.s, id) && botFor(this.s, id).auth_generation === generation, stale);
       if (sameBinding(b, binding)) return;
       const now = this.clock();
-      this.stopBot(id, now);
+      this.revokeBot(id, now, true);
       this.s.run(
-        "UPDATE bots SET connection_stamp=?, account_stamp=?,auth_generation=auth_generation+1, auto_trigger_enabled=0,evo_enabled=0,auto_trigger_meta=?,updated_at=? WHERE bot_id=?",
+        "UPDATE bots SET connection_stamp=?, account_stamp=?,updated_at=? WHERE bot_id=?",
         binding.connection_stamp,
         binding.account_stamp,
-        JSON.stringify({
-          operator: "system_revoke",
-          scope: id,
-          effective_at: now,
-          queued_job_policy: "cancel_queued",
-        }),
         now,
         id,
       );
-      this.s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
-      this.routines.clearWaiting(id);
       this.s.event("bot", id, "reconnected", now);
     });
     this.routines.sync();
@@ -247,6 +516,7 @@ export class BotEngine extends Executions {
       invalid,
     );
     const current = id ? botFor(s, id) : undefined;
+    if (current) need(!isRemoved(this.s, current.bot_id), stale);
     need(["codex", "antigravity"].includes(input.provider), invalid);
     if (current) {
       need(
@@ -285,6 +555,7 @@ export class BotEngine extends Executions {
       const thinking = input.thinking_level ?? (id ? botFor(s, id).thinking_level : "medium");
       need(["low", "medium", "high", "xhigh"].includes(thinking), invalid);
       if (id) {
+        need(!isRemoved(this.s, id), stale);
         const b = botFor(s, id);
         need(generation === b.auth_generation, stale);
         const revoke =
@@ -292,21 +563,7 @@ export class BotEngine extends Executions {
           b.autonomy_tier !== tier ||
           (JSON.parse(b.budget_json).fanout ?? 4) !== limit ||
           !sameBinding(b, binding);
-        if (revoke) {
-          s.run(
-            "UPDATE bots SET auto_trigger_enabled=0,evo_enabled=0,auto_trigger_meta=? WHERE bot_id=?",
-            JSON.stringify({
-              operator: "system_revoke",
-              scope: id,
-              effective_at: now,
-              queued_job_policy: "cancel_queued",
-            }),
-            id,
-          );
-          s.run("UPDATE bot_routines SET enabled=0,paused_reason='revoked' WHERE bot_id=?", id);
-          this.routines.clearWaiting(id);
-          this.stopBot(id, now);
-        }
+        if (revoke) this.revokeBot(id, now, false);
         s.run(
           "UPDATE bots SET display_name=?,slug=?,provider_id=?,model_id=?,connection_stamp=?,account_stamp=?,autonomy_tier=?,capability_json=?,auth_generation=auth_generation+?,updated_at=? WHERE bot_id=?",
           name,
@@ -416,7 +673,12 @@ export class BotEngine extends Executions {
       return old.job_id;
     }
     const b = owner;
-    need(b.status === "active" && ["codex", "antigravity"].includes(b.provider_id), invalid);
+    need(
+      b.status === "active" &&
+        !isRemoved(this.s, b.bot_id) &&
+        ["codex", "antigravity"].includes(b.provider_id),
+      invalid,
+    );
     const choices = this.provider.efforts?.(b.provider_id, b.model_id);
     const effort =
       input.thinking_level ??
@@ -554,11 +816,66 @@ export class BotEngine extends Executions {
       else this.stopDescendants(child.job_id, now);
     }
   }
-  cancel(id: string) {
+  private stopWithIndependent(
+    id: string,
+    now: number,
+    seen: Set<string>,
+    stopSelf: boolean,
+  ): boolean {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    let matched = false;
+    const j = jobFor(this.s, id);
+    if (JSON.parse(j.scope_json).project) {
+      this.coordinator.stop(j.root_job_id, "cancelled");
+      return true;
+    }
+    if (stopSelf && ["queued", "running", "blocked", "needs_approval"].includes(j.status)) {
+      this.stop(id, now);
+      matched = true;
+    }
+    const subs = this.s.all<{ id: string; parent_id: string }>(
+      "SELECT DISTINCT id,parent_id FROM form_submissions WHERE origin=? OR parent_id=?",
+      id,
+      id,
+    );
+    for (const sub of subs) {
+      matched = true;
+      this.s.run(
+        "UPDATE form_deliveries SET state='revoked' WHERE state='pending' AND submission_id=?",
+        sub.id,
+      );
+      if (sub.parent_id !== id) this.stopWithIndependent(sub.parent_id, now, seen, false);
+    }
+    this.s.run("UPDATE form_outbox SET state='blocked' WHERE job_id=? AND state='ready'", id);
+    for (const child of this.s.all<Job>(
+      "SELECT job_id,status FROM job_runs WHERE parent_job_id=? AND depth=(SELECT depth+1 FROM job_runs WHERE job_id=?)",
+      id,
+      id,
+    )) {
+      matched = true;
+      this.stopWithIndependent(child.job_id, now, seen, true);
+    }
+    return matched;
+  }
+  cancel(id: string, includeIndependent = false, expected?: string) {
+    need(typeof includeIndependent === "boolean", invalid);
     this.s.tx(() => {
+      if (expected !== undefined) need(cancellation(this.s, id).digest === expected, stale);
       const job = jobFor(this.s, id);
       if (JSON.parse(job.scope_json).project) {
         this.coordinator.stop(job.root_job_id, "cancelled");
+        return;
+      }
+      const now = this.clock();
+      if (includeIndependent) {
+        const targetId = isTrialJob(job) ? job.root_job_id : id;
+        const stopSelf = !(job.status === "completed" && !isTrialJob(job));
+        const matched = this.stopWithIndependent(targetId, now, new Set(), stopSelf);
+        if (!stopSelf) {
+          need(matched, stale);
+          this.s.event("job", id, "descendants_stopped", now);
+        }
         return;
       }
       if (job.status === "completed" && !isTrialJob(job)) {
@@ -570,11 +887,11 @@ export class BotEngine extends Executions {
           ),
           stale,
         );
-        this.stopDescendants(id, this.clock());
-        this.s.event("job", id, "descendants_stopped", this.clock());
+        this.stopDescendants(id, now);
+        this.s.event("job", id, "descendants_stopped", now);
         return;
       }
-      this.stop(isTrialJob(job) ? job.root_job_id : id, this.clock());
+      this.stop(isTrialJob(job) ? job.root_job_id : id, now);
     });
   }
   block(id: string) {
@@ -838,6 +1155,7 @@ export class BotEngine extends Executions {
   recover() {
     this.s.run("DELETE FROM card_leases");
     recoverTrials(this);
+    this.reconcileOrigins();
     this.coordinator.recover();
     this.tick();
     for (const j of this.s.all<Job>(
@@ -894,7 +1212,8 @@ export class BotEngine extends Executions {
     const resolve = () => {
       const b = botFor(s, id);
       need(
-        b.auth_generation === generation &&
+        !isRemoved(this.s, id) &&
+          b.auth_generation === generation &&
           b.status === "active" &&
           b.autonomy_tier !== "L0_READONLY",
         stale,
@@ -924,6 +1243,7 @@ export class BotEngine extends Executions {
   close() {
     if (!this.s.db.isOpen) return;
     this.closing = true;
+    if (this.reconciliation) clearImmediate(this.reconciliation);
     for (const id of this.workers.keys()) this.release(id);
     this.routines.close();
     for (const controller of this.gitTasks.values()) controller.abort();

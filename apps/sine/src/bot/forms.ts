@@ -1,3 +1,4 @@
+import { supportedBot } from "./domain.ts";
 import { project, projectReady, type Run, type Step } from "./projectReview.ts";
 import { isTrialRef, liveDelivery } from "./deliveryAccess.ts";
 export { liveDelivery } from "./deliveryAccess.ts";
@@ -9,7 +10,7 @@ import {
   verifiedTree,
   type SourceSelection,
 } from "./deliveryEvidence.ts";
-import { NodeCrypto } from "./platform.ts";
+import { NodeCrypto, type NodeSqlite } from "./platform.ts";
 import {
   authorized,
   actionsFor,
@@ -22,6 +23,7 @@ import {
   type Job,
 } from "./domain.ts";
 import { createReceiver, bindAttempt } from "./cards.ts";
+import { isUnusedManualDraft } from "./draftCards.ts";
 import { digestLabel, OID, hash, invalid, need, protocolUUID, stale, text } from "./guards.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 import { canTrigger } from "./taskLinks.ts";
@@ -162,6 +164,11 @@ export function configureTrigger(e: BotEngine, p: Setup) {
       return old.edge_id;
     }
     need(p.mode === "auto" || p.mode === "manual", invalid);
+    if (p.targetId === undefined) {
+      const dstBot = botFor(s, p.botId ?? "");
+      need(supportedBot(s, dstBot), invalid);
+      need(dstBot.status === "active", stale);
+    }
     const id =
       p.targetId ??
       createReceiver(
@@ -187,6 +194,7 @@ export function configureTrigger(e: BotEngine, p: Setup) {
         stale,
       );
     need(!isTrialRef(s, src.card_id) && !isTrialRef(s, dst.card_id), invalid);
+    need(supportedBot(s, from) && supportedBot(s, to), invalid);
     need(from.bot_id !== to.bot_id && from.status === "active" && to.status === "active", stale);
     if (p.upgradeReference && !old) {
       // Upgrade only the selected direction. A failed cycle check rolls this
@@ -243,7 +251,7 @@ export function configureTrigger(e: BotEngine, p: Setup) {
 export function revokeBotDeliveries(e: BotEngine, botId: string) {
   const { s } = e;
   for (const r of s.all<Edge>(
-    `SELECT r.* FROM card_edges r JOIN task_cards c
+    `SELECT DISTINCT r.* FROM card_edges r JOIN task_cards c
       ON c.card_id IN (r.source_id,r.target_id) WHERE c.bot_id=? AND r.enabled=1`,
     botId,
   )) {
@@ -265,6 +273,7 @@ function edgeCheck(e: BotEngine, parent: Job, r: Edge): "ok" | "paused" | "inval
     srcCard = card(s, r.source_id),
     dstCard = card(s, r.target_id),
     to = botFor(s, dstCard.bot_id);
+  if (!supportedBot(s, from) || !supportedBot(s, to)) return "invalid";
   if (
     !r.enabled ||
     from.status !== "active" ||
@@ -359,17 +368,28 @@ function accept(
       stale,
     );
   const prompt = text([dst.instruction, d.body].filter(Boolean).join("\n\n"), 4096, true);
-  const round = retry
-    ? d.round_no
-    : s.get<{ n: number }>(
-        "UPDATE task_cards SET next_round=max(next_round,1)+1 WHERE card_id=? RETURNING next_round-1 n",
-        dst.card_id,
-      )!.n;
+  let round: number | null;
+  if (retry) {
+    round = d.round_no;
+  } else {
+    const currentRound = s.get<{ next_round: number }>(
+      "SELECT next_round FROM task_cards WHERE card_id=?",
+      dst.card_id,
+    );
+    need(currentRound, invalid);
+    const claimed = s.get<{ n: number }>(
+      "UPDATE task_cards SET next_round=max(next_round,1)+1 WHERE card_id=? AND next_round=? RETURNING next_round-1 n",
+      dst.card_id,
+      currentRound.next_round,
+    );
+    need(claimed, stale);
+    round = claimed.n;
+  }
   need(round, invalid);
   if (!retry)
     need(
       s.run(
-        "UPDATE form_deliveries SET state='accepted',round_no=? WHERE id=? AND state='pending'",
+        "UPDATE form_deliveries SET state='accepted',round_no=? WHERE id=? AND state='pending' AND round_no IS NULL",
         round,
         d.id,
       ) === 1,
@@ -508,7 +528,8 @@ function commitForm(
       return old.id;
     }
     need(
-      bot.status === "active" &&
+      supportedBot(s, bot) &&
+        bot.status === "active" &&
         authorized(s, src, e.provider) &&
         !isTrialJob(src) &&
         !isTrialRef(s, origin) &&
@@ -613,8 +634,14 @@ function commitForm(
         );
         continue;
       }
-      const auto = r.mode === "auto" && !!to.auto_trigger_enabled;
+      const draftHold = isUnusedManualDraft(s, dst.card_id);
+      const auto = !draftHold && r.mode === "auto" && !!to.auto_trigger_enabled;
       const did = uuid();
+      const reason = draftHold
+        ? "手动草稿待启动"
+        : r.mode === "auto" && !auto
+          ? "自动接收已关闭"
+          : "";
       s.run(
         "INSERT INTO form_deliveries(id,submission_id,edge_id,edge_rev,target_id,card_rev,state,automatic,reason) VALUES(?,?,?,?,?,?,'pending',?,?)",
         did,
@@ -624,7 +651,7 @@ function commitForm(
         dst.card_id,
         dst.revision,
         +auto,
-        r.mode === "auto" && !auto ? "自动接收已关闭" : "",
+        reason,
       );
       if (auto) accept(e, s.get<Delivery>(byDelivery + " WHERE d.id=?", did)!, prepared);
     }
@@ -733,6 +760,289 @@ type Route = {
   status: string;
   pending: number;
 };
+type CachedRoute = { rowid: number; row: Route };
+type RouteBaseRow = Omit<Route, "status"> & { _rowid: number };
+type RouteCache = {
+  db: NodeSqlite.DatabaseSync;
+  installedInTx: boolean;
+  valid: boolean;
+  appliedToken: number;
+  dataVersion: number;
+  byId: Map<string, CachedRoute>;
+  ordered: Route[];
+  metaCheckStmt: NodeSqlite.StatementSync;
+  metaReadStmt: NodeSqlite.StatementSync;
+  metaWriteStmt: NodeSqlite.StatementSync;
+  dirtyDrainStmt: NodeSqlite.StatementSync;
+  dataVersionStmt: NodeSqlite.StatementSync;
+  activeProbeStmt: NodeSqlite.StatementSync;
+  activeAllStmt: NodeSqlite.StatementSync;
+  activeEdgeStmt: NodeSqlite.StatementSync;
+  latestTargetStmt: NodeSqlite.StatementSync;
+  latestEdgeStmt: NodeSqlite.StatementSync;
+  baseAllStmt: NodeSqlite.StatementSync;
+  baseBatchStmt: NodeSqlite.StatementSync;
+};
+
+const routeCaches = new WeakMap<BotStore, RouteCache>();
+let routeTokenSeq = 1;
+const ROUTE_ACTIVE_PRIORITY: Record<string, number> = {
+  running: 0,
+  needs_verification: 1,
+  needs_approval: 2,
+  queued: 3,
+};
+const ROUTE_TEMP_SCHEMA = `
+CREATE TEMP TABLE IF NOT EXISTS __sine_route_dirty (
+  edge_id TEXT PRIMARY KEY
+);
+CREATE TEMP TABLE IF NOT EXISTS __sine_route_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  applied_token INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO __sine_route_meta(id, applied_token) VALUES (1, 0);
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ce_ins AFTER INSERT ON card_edges
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (NEW.edge_id);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ce_del AFTER DELETE ON card_edges
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (OLD.edge_id);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ce_upd AFTER UPDATE ON card_edges
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (OLD.edge_id);
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (NEW.edge_id);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_tc_pk AFTER UPDATE OF card_id ON task_cards
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES ('*');
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_tc_upd AFTER UPDATE OF bot_id, short_id ON task_cards
+WHEN NEW.bot_id IS NOT OLD.bot_id OR NEW.short_id IS NOT OLD.short_id
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT edge_id FROM card_edges WHERE source_id = NEW.card_id OR target_id = NEW.card_id;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_tc_del BEFORE DELETE ON task_cards
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT edge_id FROM card_edges WHERE source_id = OLD.card_id OR target_id = OLD.card_id;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_bt_del BEFORE DELETE ON bots
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES ('*');
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_bt_pk AFTER UPDATE OF bot_id ON bots
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES ('*');
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_fd_ins AFTER INSERT ON form_deliveries
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (NEW.edge_id);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_fd_del AFTER DELETE ON form_deliveries
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (OLD.edge_id);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_fd_upd AFTER UPDATE OF edge_id, target_id, round_no, state ON form_deliveries
+WHEN NEW.edge_id IS NOT OLD.edge_id OR NEW.target_id IS NOT OLD.target_id
+  OR NEW.round_no IS NOT OLD.round_no OR NEW.state IS NOT OLD.state
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (OLD.edge_id);
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (NEW.edge_id);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ca_ins AFTER INSERT ON card_attempts
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT edge_id FROM form_deliveries WHERE target_id = NEW.card_id AND round_no = NEW.round_no;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ca_del AFTER DELETE ON card_attempts
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT edge_id FROM form_deliveries WHERE target_id = OLD.card_id AND round_no = OLD.round_no;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ca_upd AFTER UPDATE OF job_id, card_id, round_no, attempt_no ON card_attempts
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT edge_id FROM form_deliveries WHERE target_id = OLD.card_id AND round_no = OLD.round_no;
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT edge_id FROM form_deliveries WHERE target_id = NEW.card_id AND round_no = NEW.round_no;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_jr_status AFTER UPDATE OF status ON job_runs
+WHEN NEW.status IS NOT OLD.status
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT d.edge_id FROM card_attempts a
+  JOIN form_deliveries d ON d.target_id = a.card_id AND d.round_no = a.round_no
+  WHERE a.job_id = NEW.job_id;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_jr_pk AFTER UPDATE OF job_id ON job_runs
+WHEN NEW.job_id IS NOT OLD.job_id
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT d.edge_id FROM card_attempts a
+  JOIN form_deliveries d ON d.target_id = a.card_id AND d.round_no = a.round_no
+  WHERE a.job_id = OLD.job_id OR a.job_id = NEW.job_id;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_jr_del BEFORE DELETE ON job_runs
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT d.edge_id FROM card_attempts a
+  JOIN form_deliveries d ON d.target_id = a.card_id AND d.round_no = a.round_no
+  WHERE a.job_id = OLD.job_id;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ps_ins AFTER INSERT ON project_steps
+WHEN NEW.edge IS NOT NULL
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (NEW.edge);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ps_del AFTER DELETE ON project_steps
+WHEN OLD.edge IS NOT NULL
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) VALUES (OLD.edge);
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_ps_upd AFTER UPDATE OF root, edge ON project_steps
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) SELECT OLD.edge WHERE OLD.edge IS NOT NULL;
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id) SELECT NEW.edge WHERE NEW.edge IS NOT NULL;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_pr_ins AFTER INSERT ON project_runs
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT ps.edge FROM project_steps ps WHERE ps.root = NEW.root AND ps.edge IS NOT NULL;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_pr_del AFTER DELETE ON project_runs
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT ps.edge FROM project_steps ps WHERE ps.root = OLD.root AND ps.edge IS NOT NULL;
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS __sine_rt_pr_upd AFTER UPDATE OF root, state ON project_runs
+WHEN NEW.state IS NOT OLD.state OR NEW.root IS NOT OLD.root
+BEGIN
+  INSERT OR IGNORE INTO __sine_route_dirty(edge_id)
+  SELECT ps.edge FROM project_steps ps
+  WHERE (ps.root = OLD.root OR ps.root = NEW.root) AND ps.edge IS NOT NULL;
+END;
+`;
+
+const routeBaseFrom = `SELECT r.rowid AS _rowid,r.edge_id id,source_id sourceId,target_id targetId,src.bot_id sourceBot,dst.bot_id targetBot,
+ src.short_id sourceShort,dst.short_id targetShort,r.mode,r.auto_submit autoSubmit,r.revision,
+ coalesce((SELECT root FROM project_steps ps WHERE ps.edge=r.edge_id LIMIT 1),'') projectId,
+ (SELECT count(*) FROM form_deliveries WHERE edge_id=r.edge_id AND state='pending') pending
+ FROM card_edges r JOIN task_cards src ON src.card_id=r.source_id JOIN task_cards dst ON dst.card_id=r.target_id
+ WHERE r.enabled=1 AND NOT EXISTS (
+ SELECT 1 FROM project_steps ps JOIN project_runs pr ON pr.root=ps.root
+ WHERE ps.edge=r.edge_id AND pr.state IN ('failed','completed','cancelled'))`;
+
+function installRouteCache(s: BotStore): RouteCache {
+  const db = s.db;
+  const installedInTx = db.isTransaction;
+  db.exec(ROUTE_TEMP_SCHEMA);
+  const cache: RouteCache = {
+    db,
+    installedInTx,
+    valid: false,
+    appliedToken: -1,
+    dataVersion: -1,
+    byId: new Map(),
+    ordered: [],
+    metaCheckStmt: db.prepare(
+      "SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name='__sine_route_meta'",
+    ),
+    metaReadStmt: db.prepare("SELECT applied_token FROM temp.__sine_route_meta WHERE id=1"),
+    metaWriteStmt: db.prepare("UPDATE temp.__sine_route_meta SET applied_token=? WHERE id=1"),
+    dirtyDrainStmt: db.prepare("DELETE FROM temp.__sine_route_dirty RETURNING edge_id"),
+    dataVersionStmt: db.prepare("PRAGMA data_version"),
+    activeProbeStmt: db.prepare(
+      "SELECT count(*) n FROM (SELECT 1 FROM job_runs WHERE status IN ('running','needs_verification','needs_approval','queued') LIMIT 65)",
+    ),
+    activeAllStmt: db.prepare(
+      `SELECT d.edge_id edgeId,j.status status
+       FROM job_runs j
+       CROSS JOIN card_attempts a ON a.job_id=j.job_id
+       CROSS JOIN form_deliveries d ON d.target_id=a.card_id AND d.round_no=a.round_no
+       WHERE j.status IN ('running','needs_verification','needs_approval','queued')`,
+    ),
+    activeEdgeStmt: db.prepare(
+      `SELECT CASE j.status WHEN 'running' THEN 0 WHEN 'needs_verification' THEN 1 WHEN 'needs_approval' THEN 2 WHEN 'queued' THEN 3 END prio,j.status status
+       FROM form_deliveries d
+       JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
+       JOIN job_runs j ON j.job_id=a.job_id
+       WHERE d.edge_id=? AND j.status IN ('running','needs_verification','needs_approval','queued')
+       ORDER BY prio LIMIT 1`,
+    ),
+    latestTargetStmt: db.prepare(
+      `SELECT d.edge_id edgeId,j.status status
+       FROM card_attempts a
+       JOIN form_deliveries d ON d.target_id=a.card_id AND d.round_no=a.round_no
+       JOIN job_runs j ON j.job_id=a.job_id
+       WHERE a.card_id=?
+       ORDER BY a.round_no DESC,a.attempt_no DESC LIMIT 1`,
+    ),
+    latestEdgeStmt: db.prepare(
+      `SELECT j.status status
+       FROM form_deliveries d
+       JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
+       JOIN job_runs j ON j.job_id=a.job_id
+       WHERE d.edge_id=?
+       ORDER BY d.round_no DESC,a.attempt_no DESC LIMIT 1`,
+    ),
+    baseAllStmt: db.prepare(routeBaseFrom + " ORDER BY r.rowid"),
+    baseBatchStmt: db.prepare(
+      routeBaseFrom + " AND r.edge_id IN (SELECT value FROM json_each(?)) ORDER BY r.rowid",
+    ),
+  };
+  routeCaches.set(s, cache);
+  return cache;
+}
+
+function ensureRouteCache(s: BotStore): RouteCache {
+  const cache = routeCaches.get(s);
+  if (!cache || cache.db !== s.db) return installRouteCache(s);
+  if (cache.installedInTx) {
+    if (!cache.metaCheckStmt.get()) return installRouteCache(s);
+    if (!s.db.isTransaction) cache.installedInTx = false;
+  }
+  return cache;
+}
+
+function buildActiveMap(cache: RouteCache): Map<string, { prio: number; status: string }> {
+  const active = new Map<string, { prio: number; status: string }>();
+  for (const row of cache.activeAllStmt.all() as { edgeId: string; status: string }[]) {
+    const prio = ROUTE_ACTIVE_PRIORITY[row.status];
+    if (prio === undefined) continue;
+    const prev = active.get(row.edgeId);
+    if (!prev || prio < prev.prio) active.set(row.edgeId, { prio, status: row.status });
+  }
+  return active;
+}
+
+function resolveRouteStatus(
+  cache: RouteCache,
+  base: RouteBaseRow,
+  activeMap: Map<string, { prio: number; status: string }> | null,
+  latestByTarget: Map<string, { edgeId: string; status: string } | null>,
+): string {
+  const active = activeMap
+    ? activeMap.get(base.id)
+    : (cache.activeEdgeStmt.get(base.id) as { prio: number; status: string } | undefined);
+  if (active && active.prio <= 2) return active.status;
+  if (base.pending) return "pending";
+  if (active && active.prio === 3) return active.status;
+  let latest = latestByTarget.get(base.targetId);
+  if (latest === undefined) {
+    latest =
+      (cache.latestTargetStmt.get(base.targetId) as
+        | { edgeId: string; status: string }
+        | undefined) ?? null;
+    latestByTarget.set(base.targetId, latest);
+  }
+  if (latest && latest.edgeId === base.id) return latest.status;
+  const fallback = cache.latestEdgeStmt.get(base.id) as { status: string } | undefined;
+  return fallback?.status ?? "idle";
+}
+
 export function referenceViews(s: BotStore) {
   return s.all<Route>(`SELECT DISTINCT 'ref-'||src.card_id||'-'||dst.card_id id,
     src.card_id sourceId,dst.card_id targetId,src.bot_id sourceBot,dst.bot_id targetBot,
@@ -743,27 +1053,78 @@ export function referenceViews(s: BotStore) {
     WHERE src.card_id!=dst.card_id`);
 }
 export function routeViews(s: BotStore) {
-  return s
-    .all<Route>(
-      `SELECT r.edge_id id,source_id sourceId,target_id targetId,src.bot_id sourceBot,dst.bot_id targetBot,
- src.short_id sourceShort,dst.short_id targetShort,r.mode,r.auto_submit autoSubmit,r.revision,
- coalesce((SELECT root FROM project_steps ps WHERE ps.edge=r.edge_id LIMIT 1),'') projectId,
- (SELECT count(*) FROM form_deliveries WHERE edge_id=r.edge_id AND state='pending') pending,
- coalesce((SELECT j.status FROM form_deliveries d
- JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
- JOIN job_runs j ON j.job_id=a.job_id WHERE d.edge_id=r.edge_id
- ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'needs_verification' THEN 1 WHEN 'needs_approval' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END,
- d.round_no DESC,a.attempt_no DESC LIMIT 1),'idle') status
- FROM card_edges r JOIN task_cards src ON src.card_id=r.source_id JOIN task_cards dst ON dst.card_id=r.target_id
- WHERE r.enabled=1 AND NOT EXISTS (
- SELECT 1 FROM project_steps ps JOIN project_runs pr ON pr.root=ps.root
- WHERE ps.edge=r.edge_id AND pr.state IN ('failed','completed','cancelled')) ORDER BY r.rowid`,
-    )
-    .map((r) => {
-      if (r.pending && !["running", "needs_verification", "needs_approval"].includes(r.status))
-        r.status = "pending";
-      return r;
-    });
+  if (!s.db.isOpen) return [];
+  const cache = ensureRouteCache(s);
+  const dv = Number(
+    (cache.dataVersionStmt.get() as { data_version?: number } | undefined)?.data_version ?? -1,
+  );
+  const metaToken = Number(
+    (cache.metaReadStmt.get() as { applied_token?: number } | undefined)?.applied_token ?? -1,
+  );
+  const dirtyRows = cache.dirtyDrainStmt.all() as { edge_id: string }[];
+  const needsFull =
+    !cache.valid ||
+    dv !== cache.dataVersion ||
+    metaToken !== cache.appliedToken ||
+    dirtyRows.some((r) => r.edge_id === "*") ||
+    dirtyRows.length > 64 ||
+    (cache.byId.size > 0 && dirtyRows.length * 2 >= cache.byId.size);
+
+  if (needsFull) {
+    const activeMap = buildActiveMap(cache);
+    const latestByTarget = new Map<string, { edgeId: string; status: string } | null>();
+    const byId = new Map<string, CachedRoute>();
+    const ordered: Route[] = [];
+    for (const base of cache.baseAllStmt.all() as RouteBaseRow[]) {
+      const { _rowid, ...fields } = base;
+      const row: Route = {
+        ...fields,
+        status: resolveRouteStatus(cache, base, activeMap, latestByTarget),
+      };
+      byId.set(row.id, { rowid: _rowid, row });
+      ordered.push(row);
+    }
+    const token = routeTokenSeq++;
+    cache.metaWriteStmt.run(token);
+    cache.appliedToken = token;
+    cache.dataVersion = dv;
+    cache.byId = byId;
+    cache.ordered = ordered;
+    cache.valid = true;
+  } else if (dirtyRows.length > 0) {
+    const dirtyIds = dirtyRows.map((r) => r.edge_id);
+    const probe = cache.activeProbeStmt.get() as { n: number } | undefined;
+    const activeMap = probe && probe.n <= 64 ? buildActiveMap(cache) : null;
+    const latestByTarget = new Map<string, { edgeId: string; status: string } | null>();
+    let orderChanged = false;
+    const seen = new Set<string>();
+    for (const base of cache.baseBatchStmt.all(JSON.stringify(dirtyIds)) as RouteBaseRow[]) {
+      const { _rowid, ...fields } = base;
+      const row: Route = {
+        ...fields,
+        status: resolveRouteStatus(cache, base, activeMap, latestByTarget),
+      };
+      const prev = cache.byId.get(row.id);
+      if (!prev || prev.rowid !== _rowid) orderChanged = true;
+      cache.byId.set(row.id, { rowid: _rowid, row });
+      seen.add(row.id);
+    }
+    for (const id of dirtyIds) {
+      if (!seen.has(id) && cache.byId.delete(id)) orderChanged = true;
+    }
+    if (orderChanged) {
+      cache.ordered = [...cache.byId.values()]
+        .sort((a, b) => a.rowid - b.rowid)
+        .map((entry) => entry.row);
+    } else {
+      cache.ordered = cache.ordered.map((row) => cache.byId.get(row.id)!.row);
+    }
+    const token = routeTokenSeq++;
+    cache.metaWriteStmt.run(token);
+    cache.appliedToken = token;
+  }
+
+  return cache.ordered.map((row) => ({ ...row }));
 }
 export type RoundRow = {
   id: string;
@@ -814,7 +1175,10 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       " · 剩余 " +
       Math.max(0, limit - used) +
       (job.depth >= 2 ? " · 已达层级上限，不能再派单或生成补丁" : "");
+    const owner = botFor(s, job.bot_id);
+    const activeOwner = supportedBot(s, owner) && owner.status === "active";
     row.canProposePatch =
+      activeOwner &&
       !JSON.parse(job.scope_json).project &&
       job.status === "completed" &&
       job.depth < 2 &&
@@ -823,6 +1187,7 @@ export function listRounds(s: BotStore, id: string, offset: number) {
       tier(s, job) !== "L0_READONLY" &&
       liveDelivery(s, job);
     row.retryable =
+      activeOwner &&
       !JSON.parse(job.scope_json).project &&
       ["failed", "expired", "cancelled"].includes(job.status) &&
       !s.get("SELECT 1 FROM form_retries WHERE previous_id=?", job.job_id) &&
@@ -897,7 +1262,10 @@ export function recordOutput(e: BotEngine, id: string, status: string) {
     return;
   }
   const j = jobFor(s, id);
+  const owner = botFor(s, j.bot_id);
   if (
+    !supportedBot(s, owner) ||
+    owner.status !== "active" ||
     isTrialJob(j) ||
     isTrialRef(s, sourceCard(s, id)) ||
     !liveDelivery(s, j) ||

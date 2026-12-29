@@ -24,14 +24,18 @@ type List = {
 export function botViews(s: BotStore, id?: string) {
   if (id !== undefined) botFor(s, id);
   return s
-    .all<Omit<BotView, "ui_synth_json"> & { ui_synth_json: string }>(
-      `SELECT bot_id id,role,(SELECT revision FROM task_order_revisions r WHERE r.bot_id=bots.bot_id) orderRevision,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
+    .all<Omit<BotView, "ui_synth_json"> & { ui_synth_json: string; hidden: number }>(
+      `SELECT bot_id id,role,EXISTS(SELECT 1 FROM removed_bots h WHERE h.bot_id=bots.bot_id) hidden,(SELECT revision FROM task_order_revisions r WHERE r.bot_id=bots.bot_id) orderRevision,display_name name,slug,status,thinking_level,ui_synth_json,model_id model,provider_id provider,
       auth_generation generation,autonomy_tier tier,auto_trigger_enabled armed,evo_enabled,coalesce(json_extract(budget_json,'$.fanout'),4) fanout
      FROM bots WHERE (? IS NULL OR bot_id=?) ORDER BY created_at,rowid`,
       id ?? null,
       id ?? null,
     )
-    .map((b) => ({ ...b, ui_synth_json: appearance(b.ui_synth_json) }))
+    .map(({ hidden, ...b }) => ({
+      ...b,
+      ...(hidden ? { removed: true } : {}),
+      ui_synth_json: appearance(b.ui_synth_json),
+    }))
     .sort((a, b) => a.ui_synth_json.track_order - b.ui_synth_json.track_order);
 }
 
