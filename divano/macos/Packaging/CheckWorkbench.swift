@@ -456,6 +456,7 @@ private final class CheckWorkbench: NSObject {
     }
     if ["scroll", "zoom", "drag", "height", "order"].contains(scenario) {
       check(frameMetric("displayInterval", "offscreenFlush"), 16.7)
+      if scenario == "scroll" { check("offscreenScrollApplied", 16.7) }
       if over100 > 0 { exceeded.append("mainOver100") }
     }
     if !backgroundIsolated() {
@@ -1304,7 +1305,10 @@ private final class CheckWorkbench: NSObject {
         }
         let x = view.contentView.bounds.minX
         action = { view.scrollWheel(with: event) }
-        changed = { abs(view.contentView.bounds.minX - x) > 1 }
+        changed = {
+          let dx = view.contentView.bounds.minX - x
+          return even ? dx > 1 : dx < -1
+        }
       } else if name == "zoom" {
         guard let zoom = root.find({ $0.id == (even ? "zoom-in" : "zoom-out") }),
           let width = task(0)?.rect.width
@@ -1339,7 +1343,17 @@ private final class CheckWorkbench: NSObject {
         break
       }
       if foreground { add("displayInterval", tickSpacing) }
-      if !changed() { misses += 1 }
+      if name == "scroll" && !foreground {
+        // AppKit may coalesce opposite wheel events within a display interval.
+        // Keep the original flush cost, measure delivered movement as well,
+        // and pace the next reversal without a display link or visible window.
+        let applied = wait(0.1, for: changed)
+        let elapsed = now() - start
+        add("offscreenScrollApplied", elapsed)
+        if !applied { misses += 1 }
+        let remaining = 1.0 / 60.0 - elapsed / 1000
+        if remaining > 0 { pump(until: Date().addingTimeInterval(remaining)) }
+      } else if !changed() { misses += 1 }
     }
     report(name)
   }
