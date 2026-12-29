@@ -64,7 +64,21 @@ enum CardDraftChoice {
   }
 
   static func isEligibleBot(_ bot: SineItem) -> Bool {
-    bot["status"] == "active" && BotChoice.providers.contains(bot["provider"])
+    !bot.isRemoved && bot["status"] == "active" && !isDisabledProvider(bot)
+  }
+
+  static func creationTitle(_ bot: SineItem) -> String {
+    bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…"
+  }
+
+  static func creationHint(_ bot: SineItem) -> String {
+    if isDisabledProvider(bot) { return "来源已停用，仅查看历史与清理" }
+    if bot["status"] == "paused" { return "请先恢复 Bot 再新建任务卡" }
+    return creationTitle(bot)
+  }
+
+  static func acceptsDraft(_ bot: SineItem) -> Bool {
+    isEligibleBot(bot) && bot["role"] != "worker"
   }
 
   static func isDisabledProvider(_ bot: SineItem) -> Bool {

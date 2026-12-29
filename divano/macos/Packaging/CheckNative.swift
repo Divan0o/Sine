@@ -59,6 +59,22 @@ import SwiftUI
     precondition(manager.allowConfirmed.isEmpty)
     precondition(manager.receive(SineItem(["requestId":success,"management":response])))
     precondition(manager.allowConfirmed == success)
+    precondition(!CardDraftChoice.acceptsDraft(bot))
+    for stop in [false,true] {
+      manager.refreshStatus(model)
+      let live: DeskObject = ["enabled":true, "sessions":[["id":id]],"requests":[["id":id]]]
+      precondition(manager.receive(SineItem(["requestId":commands.last!["requestId"],"management":live])))
+      manager.resolveRequest(model,id:id,approve:true)
+      let late = commands.last!["requestId"]
+      precondition(manager.agentBusy)
+      if stop { manager.setEnabled(model,false) } else { manager.revokeSession(model,id:id) }
+      let urgent = commands.last!
+      precondition(urgent["managementOp"] == (stop ? "enable" : "revoke"))
+      let closed: DeskObject = ["enabled":!stop,"sessions":[],"requests":[]]
+      precondition(manager.receive(SineItem(["requestId":urgent["requestId"],"management":closed])))
+      precondition(!manager.receive(SineItem(["requestId":late,"management":live])))
+      precondition(!manager.agentBusy && manager.urgentControl.isEmpty && manager.enabled == !stop && manager.sessions.isEmpty)
+    }
     manager.clear()
     precondition(!manager.loaded && !manager.enabled)
     print("PASS local management reply ownership, retired tracks and versioned card kinds")
@@ -4914,7 +4930,31 @@ import SwiftUI
     precondition(moved[0] == "b1" && moved[1] == "b0" && BotDrop.ordered(order,from:"b0",to:"b0") == nil)
     precondition(BotDrop.orderedByIndex(order,from:"b0",insertionIndex:2) == moved)
     precondition(BotDrop.orderedByIndex(order,from:"b0",insertionIndex:1) == nil)
-    bots.reorderTracks(model,moved)
+    bots.beginCreateCard(model,botId:"gone")
+    precondition(!bots.cardCreatorOpen)
+    bots.reorderTracks(model,moved,expected:Array(order.reversed()))
+    precondition(posted.isEmpty)
+    let handle = TrackReorderController()
+    var emitted = [[String]]()
+    func configure(_ ids:[String], _ allowed:Bool = true) {
+      handle.configure(canReorder:allowed,orderIds:ids,tint:.labelColor,
+                       onCommit:{emitted.append($0)},onDraggingChange:{_ in})
+    }
+    configure(order)
+    let stale = handle.makeContextMenu(for:order[0],orderIds:order,canReorder:true)
+    configure(moved)
+    stale.performActionForItem(at:1)
+    configure(order,false)
+    stale.performActionForItem(at:1)
+    precondition(emitted.isEmpty)
+    configure(order)
+    stale.performActionForItem(at:1)
+    precondition(emitted.isEmpty)
+    let current = handle.makeContextMenu(for:order[0],orderIds:order,canReorder:true)
+    precondition(current.items.map { $0.identifier?.rawValue } == ["track.up","track.down"])
+    current.performActionForItem(at:1)
+    precondition(emitted == [moved])
+    bots.reorderTracks(model,moved,expected:order)
     precondition(posted.first?.strings("expected_order") == order)
     precondition(posted.count == 1 && posted[0].strings("ids") == moved)
     model.receive("botResult",["requestId":posted.last!["requestId"]])
@@ -6141,11 +6181,12 @@ import SwiftUI
     precondition(bots.creating && bots.selectedBot == "b0" && bots.layout.collapsed)
     // Form write receipts must not close creation panel.
     for op in ["workbench.configureTrigger", "workbench.submitForm", "workbench.resolveForm", "workbench.retryForm"] {
-      bots.send(model, op, ["botId": "b0"])
+      let operation = FormOperation([:], inspect:0)
+      bots.send(model, op, ["botId": "b0"],form:operation)
       let receipt = "rcpt-" + op
-      model.receive("botResult", ["requestId": posted.last!["requestId"], "id": receipt])
+      model.receive("botResult", ["requestId": posted.last!["requestId"], "id": receipt,"writeState":"committed"])
       precondition(
-        bots.creating && bots.formReceipt == receipt
+        bots.creating && operation.result == receipt
           && bots.selectedBot == "b0" && bots.layout.collapsed)
     }
     // Unrelated bots.update and bots.create receipts must not close creation panel.
@@ -6365,6 +6406,21 @@ import SwiftUI
     }
     observer.cancel()
     precondition(invalidations == 0 && bots.target == "j0-0")
+    let menuWindow = NSWindow(contentRect:.init(x:0,y:0,width:800,height:600), styleMask:.borderless, backing:.buffered,defer:false)
+    let menu = bots.gear
+    let destinations = WorkbenchMenuController.items
+    precondition(destinations.map(\.id) == ["通用","模型连接","工作目录","agent","remote","历史记录","帮助与诊断"])
+    for i in destinations.indices {
+      menu.toggle(in:menuWindow,bots:bots)
+      precondition(menu.isOpen && WorkbenchMenuController.monitors == 1)
+      menu.choose(i)
+      menu.choose(0)
+      precondition(!menu.isOpen && WorkbenchMenuController.monitors == 0)
+      precondition(bots.settingsPage == destinations[i].page && bots.settingsNavigation.section == destinations[i].section)
+      bots.settingsPage = nil
+      precondition(!bots.settingsNavigation.isOpen && bots.settingsNavigation.section.isEmpty)
+    }
+    precondition(posted.isEmpty && !menuWindow.isVisible)
     jobs[0]["status"] = "completed"
     jobs[0]["reply"] = "最终回执"
     data["jobs"] = jobs
@@ -6579,11 +6635,24 @@ import SwiftUI
       return clips[0].menu(for:event)!
     }
     let filtered = menu(true,width:130)
-    precondition(filtered.items.prefix(3).allSatisfy { !$0.isEnabled } && posted.isEmpty)
-    precondition(filtered.items[3].isSeparatorItem && filtered.items[4].title == "新建任务卡…" && filtered.items[4].isEnabled)
+    let identifiers = ["open","routes","copy","left","right","end","create"].map { "card." + $0 }
+    func menuIndex(_ menu: NSMenu, _ key: String) -> Int {
+      let index = menu.items.firstIndex { $0.identifier?.rawValue == "card." + key }
+      precondition(index != nil)
+      return index!
+    }
+    func moveItems(_ menu: NSMenu) -> [NSMenuItem] {
+      precondition(menu.items.compactMap { $0.identifier?.rawValue } == identifiers)
+      let first = menuIndex(menu,"left")
+      precondition(menu.items[first-1].isSeparatorItem && menu.items[first+3].isSeparatorItem)
+      let create = menu.items[menuIndex(menu,"create")]
+      precondition(create.title == "新建任务卡…" && create.isEnabled)
+      return Array(menu.items[first...first+2])
+    }
+    precondition(moveItems(filtered).allSatisfy { !$0.isEnabled } && posted.isEmpty)
     let regular = menu(false,width:195)
-    precondition(regular.items.prefix(3).map(\.isEnabled) == [false,true,true] && regular.items.count == 5 && regular.items[4].isEnabled)
-    regular.performActionForItem(at:1)
+    precondition(moveItems(regular).map(\.isEnabled) == [false,true,true] && regular.items.count == 9)
+    regular.performActionForItem(at:menuIndex(regular,"right"))
     precondition(posted.count == 1 && posted[0]["method"] == "workbench.move" && posted[0].count("revision") == 9)
     precondition(posted[0]["jobId"] == groups[0].id && posted[0]["beforeId"] == groups[2].id)
     model.receive("botResult",["requestId":posted[0]["requestId"]])
@@ -6616,7 +6685,7 @@ import SwiftUI
       windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
     let menuForGroup = group.menu(for:right)!
     precondition(menuForGroup.items.filter { !$0.isSeparatorItem }.allSatisfy(\.isEnabled))
-    menuForGroup.performActionForItem(at:0)
+    menuForGroup.performActionForItem(at:menuIndex(menuForGroup,"left"))
     precondition(posted.last?["jobId"] == groups[1].id && posted.last?["beforeId"] == groups[0].id)
     let key = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,
       windowNumber:window.windowNumber,context:nil,characters:"",charactersIgnoringModifiers:"",
@@ -6745,7 +6814,80 @@ import SwiftUI
     window.contentView = nil
     print("PASS Bot filter, pause, trigger policy, gate comparison, locked L3, shared Needs You and artifact routing")
   }
+  static func checkWriteReceipts() {
+    let fields: DeskObject = ["edgeId":"a","sourceId":"s","targetId":"t","mode":"auto","revision":4,"autoSubmit":true]
+    let route = SineItem(["id":"a","sourceId":"s","targetId":"t","mode":"auto","revision":5,"autoSubmit":1])
+    let op = FormOperation(fields, inspect: 1)
+    let method = "workbench.configureTrigger"
+    op.finish(SineItem(["requestId":"other","writeState":"rejected"]), method: method)
+    precondition(op.state == .sending)
+    op.finish(SineItem(["id":"a","requestId":op.id,"writeState":"committed","issue":"同步失败","projectionId":"p","projectionSeq":3]), method:method)
+    op.reconcile(stream:"p",sequence:2,routes:[route])
+    precondition(op.state == .syncing)
+    op.reconcile(stream:"p",sequence:3,routes:[route])
+    precondition(op.state == .saved)
+    op.finish(SineItem(["requestId":op.id,"writeState":"rejected"]), method:method)
+    precondition(op.state == .saved)
+    let changed = FormOperation(fields, inspect: 2)
+    changed.finish(SineItem(["id":"a","requestId":changed.id,"writeState":"committed","projectionId":"p","projectionSeq":6]), method:method)
+    changed.reconcile(stream:"new",sequence:1,routes:[])
+    precondition(changed.state == .changed)
+    for state in ["rejected","unknown"] {
+      let pending = FormOperation(fields, inspect: 3)
+      pending.finish(SineItem(["requestId":pending.id,"writeState":state]), method:method)
+      precondition(pending.state == (state == "rejected" ? .rejected : .unknown))
+    }
+    let decision = FormOperation(["id":"delivery","accept":false],inspect:1)
+    decision.finish(SineItem(["requestId":decision.id,"writeState":"committed","id":"wrong","projectionId":"p","projectionSeq":7]),method:"workbench.resolveForm")
+    precondition(decision.state == .changed)
+
+    let suite = "SineChecks-" + UUID().uuidString
+    let previous = CollabKeyStore.defaults
+    let defaults = UserDefaults(suiteName:suite)!
+    CollabKeyStore.defaults = defaults
+    defer {
+      CollabKeyStore.defaults = previous
+      defaults.removePersistentDomain(forName:suite)
+    }
+    let receiver:DeskObject = ["sourceId":"s","botId":"worker","label":"同名","instruction":"样本","mode":"manual"]
+    let first = CollabKeyStore.reserveReceiver(receiver)!
+    let lost = FormOperation(receiver,inspect:1,reservation:first)
+    lost.finish(SineItem(["requestId":lost.id,"writeState":"unknown"]),method:method)
+    precondition(lost.state == .unknown && CollabKeyStore.reserveReceiver(receiver) == nil)
+    precondition(CollabKeyStore.entries.count == 1 && !CollabKeyStore.entries[0].label.contains("同名"))
+    CollabKeyStore.entries[0].finish(committed:true)
+    let again = CollabKeyStore.reserveReceiver(receiver)!
+    first.finish(committed:true)
+    precondition(first.key != again.key && CollabKeyStore.reserveReceiver(receiver) == nil)
+    let committed = FormOperation(receiver,inspect:2,reservation:again)
+    committed.finish(SineItem(["requestId":committed.id,"writeState":"committed","id":"new","projectionId":"s","projectionSeq":10]),method:method)
+    precondition(committed.state == .syncing && CollabKeyStore.reserveReceiver(receiver) == nil)
+    committed.reconcile(stream:"after-reconnect",sequence:1,routes:[
+      SineItem(["id":"new","sourceId":"s","targetBot":"worker","mode":"manual","revision":1])
+    ])
+    precondition(committed.state == .saved && CollabKeyStore.entries.isEmpty)
+    for bucket in [CollabKeyStore.projectBucket,CollabKeyStore.submitBucket,CollabKeyStore.retryBucket] {
+      let capacity = bucket == CollabKeyStore.projectBucket ? 32 : 128
+      for i in 0..<capacity {
+        let slot = "slot-" + String(i)
+        let entry = CollabKeyStore.reserve(bucket:bucket,slot:slot)!
+        entry.finish(committed:false)
+        precondition(CollabKeyStore.load(bucket:bucket,slot:slot) == nil)
+        let original = CollabKeyStore.reserve(bucket:bucket,slot:slot)!
+        let replay = CollabKeyStore.reserve(bucket:bucket,slot:slot)!
+        replay.finish(committed:false)
+        precondition(!replay.fresh && CollabKeyStore.load(bucket:bucket,slot:slot) == original.key)
+      }
+      precondition(CollabKeyStore.reserve(bucket:bucket,slot:"extra") == nil)
+      let pending = CollabKeyStore.entries.filter { $0.bucket == bucket }
+      precondition(pending.count == capacity)
+      pending.first!.finish(committed:true)
+      precondition(CollabKeyStore.reserve(bucket:bucket,slot:"extra") != nil)
+    }
+    print("PASS request-specific receipts, lost replies, receiver recovery and bounded slots")
+  }
   static func main() throws {
+    checkWriteReceipts()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let host = Workbench()

@@ -500,9 +500,12 @@ export class Workspace {
     timer.unref();
     this.timeouts.set(key, timer);
   }
+  configGeneration = 0;
+  catalogReads = new Map();
   async refreshConfig() {
+    const generation = ++this.configGeneration;
     const cfg = await this.rpc.request("server.getConfig");
-    if (this.closed) return;
+    if (this.closed || generation !== this.configGeneration) return;
     if (this.store.environment !== cfg.environment.environmentId) {
       this.fail();
       return;
@@ -512,12 +515,24 @@ export class Workspace {
   }
   async refreshModels(instanceId, limitsOnly = false) {
     if (instanceId) need(peers.includes(instanceId));
-    await this.rpc.request("server.refreshProviders", {
-      ...(instanceId ? { instanceId } : {}),
-      fresh: true,
-      ...(limitsOnly ? { limitsOnly: true } : {}),
-    });
-    await this.refreshConfig();
+    // Coalesce only identical display requests. Explicit execution and consent
+    // checks stay in the daemon and never borrow a catalog read.
+    const key = (instanceId ?? "*") + (limitsOnly ? ":limits" : ":models");
+    const pending = this.catalogReads.get(key);
+    if (pending) return pending;
+    const request = this.rpc
+      .request("server.refreshProviders", {
+        ...(instanceId ? { instanceId } : {}),
+        fresh: true,
+        ...(limitsOnly ? { limitsOnly: true } : {}),
+      })
+      .then(() => (this.closed ? undefined : this.refreshConfig()));
+    this.catalogReads.set(key, request);
+    try {
+      await request;
+    } finally {
+      this.catalogReads.delete(key);
+    }
   }
   async authenticate(id) {
     need(peers.includes(id));

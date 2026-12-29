@@ -417,7 +417,7 @@ struct TaskConversation: View {
         .disabled(readOnly)
         .help("重命名")
         .popover(isPresented: $rename) {
-          renamePopover
+          TrackRename(model:model, bots:bots, bot:bot, name:$name, rename:$rename)
         }
         Spacer(minLength: 4)
         Menu {
@@ -438,8 +438,9 @@ struct TaskConversation: View {
           Button {
             bots.beginCreateCard(model, botId: bot.id)
           } label: {
-            Label(isWorker ? "新建收件卡…" : "新建任务卡…", systemImage: "plus.square")
+            Label(CardDraftChoice.creationTitle(bot), systemImage: "plus.square")
           }
+          .disabled(!CardDraftChoice.isEligibleBot(bot))
           if !isWorker {
             let saved = bots.composer.savedDrafts(for: bot.id)
             if !saved.isEmpty {
@@ -540,6 +541,7 @@ struct TaskConversation: View {
         Spacer(minLength: 4)
         if !readOnly {
           Button(isWorker ? "新建收件卡" : "新任务") { bots.beginCreateCard(model, botId: bot.id) }
+            .disabled(!CardDraftChoice.isEligibleBot(bot))
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(bot.trackColor)
@@ -549,25 +551,6 @@ struct TaskConversation: View {
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 8)
-  }
-
-  private var renamePopover: some View {
-    HStack(spacing: 8) {
-      TextField("Bot 名称", text: $name)
-        .sineField()
-        .frame(width: 170)
-        .onSubmit { saveRename() }
-      Button("保存") { saveRename() }
-        .disabled(!BotChoice.validName(name) || bots.botBusy(bot.id) || !model.online)
-    }
-    .padding(12)
-  }
-
-  private func saveRename() {
-    let trimmed = name.trimmed
-    guard BotChoice.validName(trimmed), !bots.botBusy(bot.id), model.online else { return }
-    bots.send(model, "workbench.rename", ["botId": bot.id, "name": trimmed])
-    rename = false
   }
 
   private var contentArea: some View {
@@ -771,6 +754,7 @@ struct TaskConversation: View {
 
   private var newTaskButton: some View {
     Button("新任务") { bots.beginCreateCard(model, botId: bot.id) }
+      .disabled(!CardDraftChoice.isEligibleBot(bot))
       .buttonStyle(QuietButton(pad: 6))
   }
 
@@ -1870,5 +1854,32 @@ private struct ReplyReadingSheet: View {
       minHeight: 360, idealHeight: 560, maxHeight: .infinity
     )
     .background(Ink.page)
+  }
+}
+
+struct TrackRename: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let bot: SineItem
+  @Binding var name: String
+  @Binding var rename: Bool
+  var body: some View {
+    HStack(spacing: 8) {
+      TextField("Bot 名称", text: $name)
+        .sineField()
+        .frame(width: 170)
+        .onSubmit { saveRename() }
+      Button("保存") { saveRename() }
+        .disabled(!BotChoice.validName(name) || bots.botBusy(bot.id) || !model.online)
+    }
+    .padding(12)
+  }
+
+  private func saveRename() {
+    let trimmed = name.trimmed
+    guard BotChoice.validName(trimmed), !bots.botBusy(bot.id), model.online else { return }
+    guard let live = bots.currentTrack(bot), live["name"] == bot["name"] else { bots.staleMenu(); return }
+    bots.send(model, "workbench.rename", ["botId": bot.id, "name": trimmed])
+    rename = false
   }
 }

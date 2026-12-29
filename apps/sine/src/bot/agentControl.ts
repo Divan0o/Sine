@@ -1,3 +1,4 @@
+import { previewTriggerChange } from "./forms.ts";
 import { cancellation } from "./cancelPreview.ts";
 import { validateTool } from "../../../../divano/macos/native/agentTools.mjs";
 import { AgentSocket, type AgentPeer } from "./agentSocket.ts";
@@ -30,8 +31,7 @@ export class AgentControl {
   private socket?: AgentSocket | undefined;
   private readonly e: BotEngine;
   private readonly refresh: Refresh;
-  private enabling = false;
-  private revision = 0;
+  private starting?: { abort: AbortController; socket?: AgentSocket } | undefined;
   // One desktop preview at a time. No selection, file pin, action or challenge
   // is inherited by a new preview or a restarted service.
   private cleanup?:
@@ -42,32 +42,36 @@ export class AgentControl {
     this.refresh = refresh;
   }
   close() {
-    this.revision++;
+    const starting = this.starting;
+    this.starting = undefined;
+    starting?.abort.abort();
+    starting?.socket?.close();
     const socket = this.socket;
     this.socket = undefined;
     for (const g of this.sessions.values()) g.close();
     socket?.close();
   }
   private async enable(signal: AbortSignal) {
-    need(!this.enabling && !this.socket, invalid);
-    const revision = ++this.revision;
-    this.enabling = true;
-    let socket: AgentSocket | undefined;
+    need(!this.starting && !this.socket, invalid);
+    const attempt: NonNullable<AgentControl["starting"]> = { abort: new AbortController() };
+    this.starting = attempt;
+    const current = AbortSignal.any([signal, attempt.abort.signal]);
     try {
-      await this.helper.prepare(signal);
-      need(!signal.aborted && revision === this.revision, stale);
-      socket = new AgentSocket(this.e.s.root, this.helper.ready(), (disconnect) => {
+      await this.helper.prepare(current);
+      need(!current.aborted && this.starting === attempt, stale);
+      const socket = new AgentSocket(this.e.s.root, this.helper.ready(), (disconnect) => {
         need(this.socket === socket, unavailable);
         return this.connect(disconnect, () => this.helper.ready());
       });
+      attempt.socket = socket;
       await socket.start();
-      need(!signal.aborted && revision === this.revision, stale);
+      need(!current.aborted && this.starting === attempt, stale);
       this.socket = socket;
     } catch (error) {
-      socket?.close();
+      attempt.socket?.close();
       throw error;
     } finally {
-      this.enabling = false;
+      if (this.starting === attempt) this.starting = undefined;
     }
   }
   connect(disconnect: () => void, identity: () => void): AgentPeer {
@@ -192,13 +196,46 @@ export class AgentControl {
         need(typeof id === "string" && typeof approve === "boolean", invalid);
         const g = [...this.sessions.values()].find((x) => x.requests.has(id));
         need(g, stale);
-        need(g.pending(g.requests.get(id)!), stale);
-        if (approve) {
+        const request = g.requests.get(id);
+        need(request && g.pending(request), stale);
+        if (approve && request.kind !== "connect" && request.kind !== "disconnect") {
           await this.refresh(AbortSignal.any([signal, g.abort.signal]));
           need(!signal.aborted, stale);
         }
         await g.decide(id, approve);
         break;
+      }
+      case "previewTriggerChange": {
+        const { sourceId, targetId, edgeId, revision, mode, autoSubmit } = exact(
+          input,
+          "sourceId",
+          "targetId",
+          "edgeId",
+          "revision",
+          "mode",
+          "autoSubmit",
+        );
+        need(
+          typeof sourceId === "string" &&
+            typeof targetId === "string" &&
+            typeof edgeId === "string" &&
+            typeof revision === "number" &&
+            Number.isSafeInteger(revision) &&
+            (mode === "manual" || mode === "auto" || mode === "remove") &&
+            typeof autoSubmit === "boolean",
+          invalid,
+        );
+        const { digest, jobs, pending, actions, tickets, outputs, unknown } = this.e.s.tx(() =>
+          previewTriggerChange(this.e.s, {
+            sourceId,
+            targetId,
+            edgeId,
+            revision,
+            mode,
+            autoSubmit,
+          }),
+        );
+        return { digest, jobs, pending, actions, tickets, outputs, unknown };
       }
       case "previewCancel": {
         const { jobId } = exact(input, "jobId");

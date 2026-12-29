@@ -169,15 +169,16 @@ extension BotSlice {
     guard ["waveform", "color", "track_order"].contains(field) else { return }
     send(model, "bots.updateUiSynth", ["botId": bot.id, field: value])
   }
-  func reorderTracks(_ model: SineSession, _ ids: [String]) {
+  func reorderTracks(_ model: SineSession, _ ids: [String], expected: [String]) {
     let current = tracks(solo: "").map(\.id)
+    guard expected == current else { staleMenu(); return }
     guard !ids.isEmpty,
       !ids.contains(""),
       ids.count == current.count,
       Set(ids) == Set(current),
       ids != current
     else { return }
-    send(model, "workbench.reorder", ["ids": ids, "expected_order": current])
+    send(model, "workbench.reorder", ["ids": ids, "expected_order": expected])
   }
 }
 

@@ -17,12 +17,14 @@ protocol TaskWireLaneProviding: NSView {
   func wireOffscreenSide(for jobId: String) -> TaskWireOffscreenSide?
   func wireHitCard(atWindowPoint point: NSPoint) -> String?
   func wireHitPort(atWindowPoint point: NSPoint) -> Bool
+  func wireCoverageChanged()
   func wireLaneWindowRect() -> NSRect?
   func wireScrollHorizontallyIfNeeded(atWindowPoint point: NSPoint) -> Bool
   func wireDragDidChange(sourceJobId: String?, targetJobId: String?, targetBotId: String?)
 }
 
 extension TaskWireLaneProviding {
+  func wireCoverageChanged() {}
   func wireHitPort(atWindowPoint point: NSPoint) -> Bool { false }
 }
 
@@ -508,6 +510,7 @@ private final class WireObservationTokens {
 final class TaskWireController: ObservableObject {
   #if SINE_CHECKS
   static var frames = 0
+  static var resolutions = 0
   #endif
   private var lanes: [String: WeakLaneBox] = [:]
   private weak var overlay: TaskWireOverlayView?
@@ -529,6 +532,8 @@ final class TaskWireController: ObservableObject {
   private var hoveredRouteId: String?
   private var hoveredJobId: String?
   private var refreshQueued = false
+  private(set) var covered = false
+  private(set) var interactionEpoch: UInt64 = 0
   private var animationPhase: CGFloat = 0
   private var lastTickTime: CFTimeInterval = 0
   private var lastDirtyBounds: NSRect = .null
@@ -562,8 +567,25 @@ final class TaskWireController: ObservableObject {
     windowActive: Bool,
     reduceMotion: Bool,
     tint: NSColor,
-    isFiltering: Bool
+    isFiltering: Bool,
+    covered: Bool = false
   ) {
+    let coverageChanged = self.covered != covered
+    if coverageChanged {
+      interactionEpoch &+= 1
+      self.covered = covered
+      if covered {
+        stopAnimationTimer()
+        cancelWireDrag()
+        hoveredJobId = nil
+        hoveredRouteId = nil
+        resolvedWires.removeAll()
+        currentDragPreview = nil
+        overlay?.toolTip = nil
+        overlay?.updateContent(wires: [], dragPreview: nil, phase: 0)
+      }
+      for box in lanes.values { box.lane?.wireCoverageChanged() }
+    }
     // Only the inbox projection changes routes. Resize, hover and selection
     // are independent of the number of offscreen edges.
     let versionChanged = self.bots !== bots || routeVersion != bots.trackVersion
@@ -603,7 +625,7 @@ final class TaskWireController: ObservableObject {
       }
       connectedJobIds = ids
     }
-    if stateChanged {
+    if stateChanged || coverageChanged {
       scheduleRefresh()
     }
   }
@@ -692,6 +714,7 @@ final class TaskWireController: ObservableObject {
   }
 
   func setHoveredJob(_ jobId: String?) {
+    guard !covered else { return }
     let normalized = (jobId?.isEmpty == false) ? jobId : nil
     guard hoveredJobId != normalized else { return }
     hoveredJobId = normalized
@@ -700,6 +723,7 @@ final class TaskWireController: ObservableObject {
   }
 
   func scheduleRefresh() {
+    guard !covered else { return }
     guard !refreshQueued else { return }
     refreshQueued = true
     DispatchQueue.main.async { [weak self] in
@@ -710,6 +734,7 @@ final class TaskWireController: ObservableObject {
   }
 
   func refreshNow() {
+    guard !covered else { return }
     guard let overlay, overlay.window != nil else {
       resolvedWires = []
       currentDragPreview = nil
@@ -729,6 +754,9 @@ final class TaskWireController: ObservableObject {
         }
       }
     }
+    #if SINE_CHECKS
+      Self.resolutions += 1
+    #endif
     let nextWires = resolveAllWires(in: overlay)
     resolvedWires = nextWires
     if isDraggingWire {
@@ -745,7 +773,7 @@ final class TaskWireController: ObservableObject {
   }
 
   func hitTestAllInteractive(localPoint: NSPoint, windowPoint: NSPoint) -> [(route: SineItem, tooltip: String)] {
-    guard !isDraggingWire else { return [] }
+    guard !covered, !isDraggingWire else { return [] }
     // Never steal clicks from output wire drag ports.
     guard !isPointOverPort(windowPoint) else { return [] }
     var out = [(route: SineItem, tooltip: String)]()
@@ -776,6 +804,7 @@ final class TaskWireController: ObservableObject {
   }
 
   func setHoveredRoute(_ routeId: String?) {
+    guard !covered else { return }
     guard hoveredRouteId != routeId else { return }
     hoveredRouteId = routeId
     guard !resolvedWires.isEmpty else { return }
@@ -808,8 +837,18 @@ final class TaskWireController: ObservableObject {
     bots.openClip(model, jobId)
   }
 
+  func accepts(_ route: SineItem, epoch: UInt64?) -> Bool {
+    guard !covered, epoch == interactionEpoch, let bots, let live = bots.routes.first(where: { $0.id == route.id }),
+          live.count("revision") == route.count("revision"),
+          BotSlice.routeKind(live) == BotSlice.routeKind(route),
+          ["sourceId","targetId","sourceJobId","targetJobId","projectId"].allSatisfy({ live[$0] == route[$0] })
+    else { bots?.staleMenu(); return false }
+    return true
+  }
+
   func makeContextMenu(for route: SineItem) -> NSMenu {
     let menu = NSMenu()
+    menu.autoenablesItems = false
     let kind = BotSlice.routeKind(route)
     let from = route["sourceShort"].or(route["sourceId"].isEmpty ? "上游" : String(route["sourceId"].suffix(8)))
     let to = route["targetShort"].or(route["targetId"].isEmpty ? "新任务" : String(route["targetId"].suffix(8)))
@@ -821,10 +860,15 @@ final class TaskWireController: ObservableObject {
       item.isEnabled = false
       menu.addItem(item)
     }
-    func addItem(_ title: String, _ symbol: String, enabled: Bool = true, action: @escaping () -> Void) {
-      let item = WireMenuItem(title: title, handler: action)
+    let epoch = interactionEpoch
+    func addItem(_ id:String, _ title: String, _ symbol: String, enabled: Bool = true, action: @escaping () -> Void) {
+      let item = WorkbenchMenuItem(title: title) { [weak self] in
+        if self?.accepts(route,epoch:epoch) == true { action() }
+      }
+      item.identifier = NSUserInterfaceItemIdentifier("wire." + id)
       item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
       item.isEnabled = enabled
+      if !enabled { item.toolTip = online ? "当前连线不可修改，请核对端点和版本。" : "连接恢复后可操作。" }
       menu.addItem(item)
     }
 
@@ -832,42 +876,42 @@ final class TaskWireController: ObservableObject {
     case .revoked:
       addHeader("已失效 · \(from) → \(to) · rev \(rev)")
       menu.addItem(.separator())
-      addItem("查看连线详情", "info.circle") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      addItem("details", "查看连线详情", "info.circle") { [weak self] in self?.inspectRoute(route, action: .inspect) }
       if !route["sourceId"].isEmpty {
-        addItem("查看上游历史", "clock.arrow.circlepath") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
+        addItem("sourceHistory", "查看上游历史", "clock.arrow.circlepath") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
       }
       if !route["targetId"].isEmpty {
-        addItem("查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.openTaskHistory(route["targetId"]) }
+        addItem("targetHistory", "查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.openTaskHistory(route["targetId"]) }
       }
     case .project:
       addHeader("项目边 · \(from) → \(to) · 由总控管理")
       menu.addItem(.separator())
-      addItem("打开项目与步骤", "square.stack.3d.up") { [weak self] in self?.inspectRoute(route, action: .inspect) }
-      addItem("查看状态 / 提出整改", "exclamationmark.bubble") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      addItem("project", "打开项目与步骤", "square.stack.3d.up") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      addItem("review", "查看状态 / 提出整改", "exclamationmark.bubble") { [weak self] in self?.inspectRoute(route, action: .inspect) }
       if !route["sourceId"].isEmpty || !route["targetId"].isEmpty {
         menu.addItem(.separator())
         if !route["sourceId"].isEmpty {
-          addItem("查看上游任务", "arrow.up.left") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
+          addItem("source", "查看上游任务", "arrow.up.left") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
         }
         if !route["targetId"].isEmpty {
-          addItem("查看下游任务", "arrow.down.right") { [weak self] in self?.openTaskHistory(route["targetId"]) }
+          addItem("target", "查看下游任务", "arrow.down.right") { [weak self] in self?.openTaskHistory(route["targetId"]) }
         }
       }
     case .reference:
       addHeader("普通引用 · \(from) → \(to) · 不自动执行")
       menu.addItem(.separator())
       if !route["targetId"].isEmpty {
-        addItem("查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+        addItem("targetHistory", "查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.inspectRoute(route, action: .inspect) }
       }
       if !route["sourceId"].isEmpty {
-        addItem("查看上游历史", "arrow.up.left") { [weak self] in
+        addItem("sourceHistory", "查看上游历史", "arrow.up.left") { [weak self] in
           guard let self, let model = self.model else { return }
           self.bots?.openReference(model, route: route, upstream: true)
         }
       }
       menu.addItem(.separator())
       let canUnlink = online && !route["sourceJobId"].isEmpty && !route["targetJobId"].isEmpty
-      addItem("解除引用…", "link.badge.plus", enabled: canUnlink) { [weak self] in
+      addItem("unlink", "解除引用…", "link.badge.plus", enabled: canUnlink) { [weak self] in
         self?.inspectRoute(route, action: .remove)
       }
     case .trigger:
@@ -887,13 +931,13 @@ final class TaskWireController: ObservableObject {
         addHeader("来源已停用，禁止新增投递")
       }
       menu.addItem(.separator())
-      addItem("查看连线详情", "info.circle") { [weak self] in self?.inspectRoute(route, action: .inspect) }
-      addItem("查看轮次与投递", "list.bullet.rectangle") { [weak self] in self?.inspectRoute(route, action: .rounds) }
+      addItem("details", "查看连线详情", "info.circle") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      addItem("rounds", "查看轮次与投递", "list.bullet.rectangle") { [weak self] in self?.inspectRoute(route, action: .rounds) }
       menu.addItem(.separator())
-      addItem("编辑连线…", "slider.horizontal.3", enabled: canEdit) { [weak self] in
+      addItem("edit", "编辑连线…", "slider.horizontal.3", enabled: canEdit) { [weak self] in
         self?.inspectRoute(route, action: .edit)
       }
-      addItem("断开连线…", "scissors", enabled: online) { [weak self] in
+      addItem("disconnect", "断开连线…", "scissors", enabled: online) { [weak self] in
         self?.inspectRoute(route, action: .remove)
       }
     }
@@ -902,13 +946,14 @@ final class TaskWireController: ObservableObject {
 
   func makeCandidatesMenu(
     for hits: [(route: SineItem, tooltip: String)],
-    doubleClick: Bool = false
+    doubleClick: Bool = false, context: Bool = false
   ) -> NSMenu {
     let menu = NSMenu()
     let header = NSMenuItem(title: "重叠连线（选择一条）", action: nil, keyEquivalent: "")
     header.isEnabled = false
     menu.addItem(header)
     menu.addItem(.separator())
+    let epoch = interactionEpoch
     for hit in hits {
       let r = hit.route
       let kindLabel: String
@@ -922,14 +967,20 @@ final class TaskWireController: ObservableObject {
       let to = r["targetShort"].or(r["targetId"].isEmpty ? "新任务" : String(r["targetId"].suffix(6)))
       let rev = r.count("revision")
       let title = "[\(kindLabel)] \(from) → \(to) · rev \(rev)"
-      let item = WireMenuItem(title: title) { [weak self] in
+      if context {
+        let candidate = NSMenuItem(title:title, action:nil, keyEquivalent:"")
+        candidate.submenu = makeContextMenu(for: r)
+        menu.addItem(candidate)
+        continue
+      }
+      let item = WorkbenchMenuItem(title: title) { [weak self] in
+        guard self?.accepts(r,epoch:epoch) == true else { return }
         if doubleClick {
           self?.inspectRouteDoubleClick(r)
         } else {
           self?.inspectRoute(r, action: .inspect)
         }
       }
-      item.submenu = makeContextMenu(for: r)
       menu.addItem(item)
     }
     return menu
@@ -944,7 +995,7 @@ final class TaskWireController: ObservableObject {
     sourceView: TaskWirePortView,
     startWindowPoint: NSPoint
   ) {
-    guard !isDraggingWire, !sourceId.isEmpty, !sourceBot.isEmpty else { return }
+    guard !covered, !isDraggingWire, !sourceId.isEmpty, !sourceBot.isEmpty else { return }
     var started = false
     var finished = false
     dragCancelled = false
@@ -1188,7 +1239,7 @@ final class TaskWireController: ObservableObject {
   // MARK: - Single animation clock
 
   private func canAnimateWindow() -> Bool {
-    guard hostVisible, !reduceMotion, let window = overlay?.window else { return false }
+    guard !covered, hostVisible, !reduceMotion, let window = overlay?.window else { return false }
     return window.isVisible
       && !window.isMiniaturized
       && window.occlusionState.contains(.visible)
@@ -1872,7 +1923,7 @@ final class TaskWireController: ObservableObject {
 }
 
 @MainActor
-private final class WireMenuItem: NSMenuItem {
+final class WorkbenchMenuItem: NSMenuItem {
   private let handler: () -> Void
   init(title: String, handler: @escaping () -> Void) {
     self.handler = handler
@@ -2067,7 +2118,7 @@ final class TaskWireOverlayView: NSView {
     let hits = controller.hitTestAllInteractive(localPoint: local, windowPoint: event.locationInWindow)
     guard !hits.isEmpty else { return nil }
     if hits.count > 1 {
-      return controller.makeCandidatesMenu(for: hits, doubleClick: false)
+      return controller.makeCandidatesMenu(for: hits, context: true)
     }
     return controller.makeContextMenu(for: hits[0].route)
   }
@@ -2103,14 +2154,15 @@ final class TaskWireOverlayView: NSView {
         label = "触发连线 \(from) 到 \(to)，rev \(rev)，\(autoSub)，\(modeText)\(pendingText)"
         help = "点击查看连线详情，双击编辑，右键显示菜单"
       }
+      let epoch = controller?.interactionEpoch
       let elem = WireAXElement(
         pressAction: { [weak self] in
-          guard let controller = self?.controller else { return false }
+          guard let controller = self?.controller, controller.accepts(route,epoch:epoch) else { return false }
           controller.inspectRoute(route, action: .inspect)
           return true
         },
         menuAction: { [weak self] in
-          guard let self, let controller = self.controller else { return false }
+          guard let self, let controller = self.controller, controller.accepts(route,epoch:epoch) else { return false }
           let menu = controller.makeContextMenu(for: route)
           menu.popUp(positioning: nil, at: NSPoint(x: localRect.midX, y: localRect.midY), in: self)
           return true

@@ -21,7 +21,7 @@ import AppKit
     guard event.type == .keyDown, let desk = delegate as? Workbench,
       let command = PanelCommand.match(
         event.charactersIgnoringModifiers, flags: event.modifierFlags),
-      (firstResponder as? NSTextView)?.hasMarkedText() != true,
+      (firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
       (attachedSheet == nil && !desk.session.botSlice.projectsOpen &&
         !desk.session.botSlice.cardCreatorOpen && desk.session.botSlice.editingCard == nil) || command == .pause
     else { return super.performKeyEquivalent(with: event) }
@@ -152,10 +152,11 @@ extension Workbench {
   private var canNavigate: Bool {
     window?.attachedSheet == nil && session.panel == nil && !session.botSlice.projectsOpen &&
       !session.botSlice.cardCreatorOpen && session.botSlice.editingCard == nil &&
-      (window?.firstResponder as? NSTextView)?.hasMarkedText() != true
+      (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true
   }
   @objc func startTask() {
     guard canNavigate else { return }
+    session.botSlice.gear.dismiss()
     reveal()
     let bots = session.botSlice
     bots.settingsPage = nil
@@ -163,17 +164,21 @@ extension Workbench {
   }
   @objc func searchTasks() {
     guard canNavigate else { return }
+    session.botSlice.gear.dismiss()
     reveal()
     session.botSlice.settingsPage = nil
     session.botSlice.searchFocus &+= 1
   }
   @objc func createBot() {
     guard canNavigate else { return }
+    session.botSlice.gear.dismiss()
     reveal()
+    session.botSlice.settingsPage = nil
     session.botSlice.creating = true
   }
   @objc func settings() {
     guard canNavigate else { return }
+    session.botSlice.gear.dismiss()
     reveal()
     session.botSlice.settingsPage = "通用"
   }

@@ -47,6 +47,10 @@ export function fixtureExchange() {
   return nativeExchange(NodePath.join(native, "SineRename"));
 }
 // Opt-in measurements only. The regression assertion uses SQL counts, not timings.
+export function triggerSampleTime() {
+  return process.env.SINE_TRIGGER_BENCH === "1" ? performance.now() : 0;
+}
+
 export async function measureCleanupPreview(preview) {
   global.gc?.();
   const before = process.memoryUsage();
@@ -220,4 +224,22 @@ export function project(f, seed) {
     repo,
     read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
   };
+}
+
+// Exercise the desktop handler layer with a disposable store. Resolve Effect in
+// the daemon's package so the host and workspace do not need separate versions.
+export async function botRpcFixture(engine, onRefresh) {
+  const { sdkRequire } = await import("./macos/Packaging/bundle-agent.mjs");
+  const sdk = sdkRequire(NodePath.resolve(import.meta.dirname, ".."));
+  const Effect = await import(sdk.resolve("effect/Effect"));
+  const { SineBotRpcGroup } = await import("../packages/contracts/src/sineBot.ts");
+  const { botHandlers } = await import("../apps/sine/src/bot/rpc.ts");
+  const refresh = Effect.sync(onRefresh);
+  return (method, input, session, local) =>
+    Effect.runPromise(
+      SineBotRpcGroup.accessHandler(method).pipe(
+        Effect.flatMap((handle) => handle(input, {})),
+        Effect.provide(botHandlers({ engine, refresh }, session, local)),
+      ),
+    );
 }

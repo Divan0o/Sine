@@ -430,7 +430,7 @@ export type Turn = {
   cardId?: string | undefined;
   cardVersion?: number | undefined;
 };
-export function sendTurn(e: BotEngine, p: Turn) {
+export function sendTurn(e: BotEngine, p: Turn, origin?: "agent") {
   const { s } = e;
   need(
     protocolUUID(p.key) &&
@@ -672,6 +672,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
         "UPDATE job_runs SET scope_json=? WHERE job_id=?",
         JSON.stringify({
           ...current,
+          ...(origin === "agent" ? { singleHop: true } : {}),
           ...(p.previous ? { conversation: hash(checkedPrompt) } : {}),
           ...(includedRefs.length ? { taskRefs: includedRefs } : {}),
           ...(includedHistoryRefs.length ? { historyRefs: includedHistoryRefs } : {}),

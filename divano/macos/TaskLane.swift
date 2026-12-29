@@ -4,6 +4,9 @@ import SwiftUI
 
 @MainActor
 struct TaskLane: NSViewRepresentable {
+  #if SINE_CHECKS
+    @MainActor static var cardClicks = 0
+  #endif
   let model: SineSession
   let bots: BotSlice
   let bot: SineItem
@@ -589,10 +592,18 @@ private final class TrialClipGroupView: NSView, TaskClipItem {
   override func accessibilityPerformShowMenu() -> Bool { interaction.showMenu(in: self) }
 }
 
+private final class LaneMenu: NSMenu {
+  var epoch: UInt64?
+}
+
 private final class MovePayload {
   let sourceId: String
   let beforeId: String?
-  init(_ sourceId: String, _ beforeId: String?) {
+  let botId: String
+  let revision: Int?
+  init(_ sourceId: String, _ beforeId: String?, botId: String, revision: Int?) {
+    self.botId = botId
+    self.revision = revision
     self.sourceId = sourceId
     self.beforeId = beforeId
   }
@@ -743,6 +754,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   }
 
   override func mouseDown(with event: NSEvent) {
+    guard wireController?.covered != true else { return }
     if event.buttonNumber == 0 && event.clickCount == 2 {
       let local = convert(event.locationInWindow, from: nil)
       if cardId(atLocalPoint: local, portMargin: Self.portHitOutset) == nil,
@@ -755,20 +767,19 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   }
 
   override func menu(for event: NSEvent) -> NSMenu? {
+    guard wireController?.covered != true else { return nil }
     let local = convert(event.locationInWindow, from: nil)
     guard cardId(atLocalPoint: local, portMargin: 0) == nil, let bot else {
       return super.menu(for: event)
     }
-    let menu = NSMenu()
+    let menu = LaneMenu()
+    menu.epoch = wireController?.interactionEpoch
     menu.autoenablesItems = false
-    let createTitle = bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…"
-    let create = NSMenuItem(title: createTitle, action: #selector(performCreateCard(_:)), keyEquivalent: "")
-    create.target = self
-    create.image = NSImage(systemSymbolName: "plus.square", accessibilityDescription: nil)
-    create.isEnabled = CardDraftChoice.isEligibleBot(bot)
-    menu.addItem(create)
+    menu.addItem(createItem(bot))
     if !BotChoice.providers.contains(bot["provider"]) {
       let history = NSMenuItem(title: "历史与清理…", action: #selector(performOpenHistory(_:)), keyEquivalent: "")
+      history.identifier = .init("track.history")
+      history.representedObject = bot.id
       history.target = self
       history.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
       menu.addItem(history)
@@ -776,23 +787,46 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
     return menu
   }
 
+  private func createItem(_ bot: SineItem) -> NSMenuItem {
+    let item = NSMenuItem(title:CardDraftChoice.creationTitle(bot), action:#selector(performCreateCard(_:)), keyEquivalent:"")
+    item.identifier = .init("card.create")
+    item.target = self
+    item.representedObject = bot.id
+    item.toolTip = CardDraftChoice.creationHint(bot)
+    item.image = NSImage(systemSymbolName:"plus.square", accessibilityDescription:nil)
+    item.isEnabled = CardDraftChoice.isEligibleBot(bot)
+    return item
+  }
+
+  private func currentMenu(_ sender:NSMenuItem) -> Bool {
+    guard let menu = sender.menu as? LaneMenu, menu.epoch == wireController?.interactionEpoch,
+      wireController?.covered != true else { bots?.staleMenu(); return false }
+    return true
+  }
+
   @objc private func performCreateCard(_ sender: NSMenuItem) {
-    guard let model, let bots, let bot else { return }
+    guard currentMenu(sender), let model, let bots, let bot,
+          sender.representedObject as? String == bot.id, CardDraftChoice.isEligibleBot(bot)
+    else { bots?.staleMenu(); return }
     bots.beginCreateCard(model, botId: bot.id)
   }
 
   @objc private func performOpenHistory(_ sender: NSMenuItem) {
+    guard currentMenu(sender), let bot, sender.representedObject as? String == bot.id,
+      !BotChoice.providers.contains(bot["provider"]) else { bots?.staleMenu(); return }
     bots?.settingsPage = "历史记录"
   }
 
   @objc private func performEditCard(_ sender: NSMenuItem) {
-    guard let bots, let cardId = sender.representedObject as? String,
-      let group = groups.first(where: { $0.id == cardId })
-    else { return }
+    guard let bots, let card = sender.representedObject as? (String,Int), let bot,
+      CardDraftChoice.isEligibleBot(bot), currentMenu(sender),
+      let group = groups.first(where: { $0.id == card.0 }), group.job.cardVersionInt == card.1
+    else { bots?.staleMenu(); return }
     bots.beginEditCard(group.job)
   }
 
   override func mouseMoved(with event: NSEvent) {
+    guard wireController?.covered != true else { return }
     let local = convert(event.locationInWindow, from: nil)
     let hit = cardId(atLocalPoint: local, portMargin: Self.portHitOutset)
     if hoveredJobId != hit {
@@ -825,8 +859,13 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
     return best?.id
   }
 
+  func wireCoverageChanged() {
+    hoveredJobId = nil
+    syncPorts()
+  }
+
   private func syncPorts() {
-    guard let bot, !isCardDragging else {
+    guard wireController?.covered != true, let bot, !isCardDragging else {
       for p in [hoverInPort, hoverOutPort, selectedInPort, selectedOutPort] where !p.isHidden {
         p.isHidden = true
         p.isHovered = false
@@ -1312,7 +1351,10 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
 
   private func bindItem(_ item: any TaskClipItem) {
     item.interaction.onClick = { [weak self] id in
-      guard let self, let model = self.model, let bots = self.bots else { return }
+      guard let self, self.wireController?.covered != true, let model = self.model, let bots = self.bots else { return }
+      #if SINE_CHECKS
+        TaskLane.cardClicks += 1
+      #endif
       bots.openClip(model, id)
     }
     item.interaction.onDragStart = { [weak self] source, event in
@@ -1342,6 +1384,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   }
 
   private func handleKey(from currentId: String, keyCode: UInt16) {
+    guard wireController?.covered != true else { return }
     guard !groups.isEmpty, let model, let bots else { return }
     let idx = groupId(for: currentId).flatMap { idToIndex[$0] } ?? 0
     let targetIdx: Int
@@ -1367,24 +1410,59 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   }
 
   private func makeMenu(for jobId: String) -> NSMenu? {
-    guard let idx = idToIndex[jobId] else { return nil }
-    let menu = NSMenu()
+    guard wireController?.covered != true, let idx = idToIndex[jobId], groups.indices.contains(idx) else { return nil }
+    let menu = LaneMenu()
+    menu.epoch = wireController?.interactionEpoch
     menu.autoenablesItems = false
-    func add(_ title: String, _ symbol: String, before: String?) {
+    let epoch = menu.epoch
+    func add(_ id:String, _ title: String, _ symbol: String, before: String?) {
       let item = NSMenuItem(title: title, action: #selector(performMenuMove(_:)), keyEquivalent: "")
       item.target = self
       item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      item.representedObject = MovePayload(jobId, before)
+      let owner = bot?.id ?? ""
+      item.identifier = NSUserInterfaceItemIdentifier("card." + id)
+      item.representedObject = MovePayload(jobId, before, botId:owner, revision:bots?.browser.lanes[owner]?.revision)
       item.isEnabled = canReorder && TaskMoveDrop.reordered(order, from: jobId, before: before) != nil
+      if !item.isEnabled { item.toolTip = canReorder ? "没有可移动的相邻位置，请核对分页。" : "当前视图无法排序。" }
       menu.addItem(item)
     }
-    add("向左移", "arrow.left", before: idx > 0 ? order[idx - 1] : jobId)
+    let owner = bot?.id
+    let cardVersion = groups[idx].job.cardVersionInt
+    let concrete = bots?.executionId(for: jobId)
+    func action(_ id: String, _ title: String, _ symbol: String,
+                _ execute: @escaping (BotSlice, SineSession) -> Void) {
+      let item = WorkbenchMenuItem(title:title) { [weak self] in
+        guard let self, let bots = self.bots, let model = self.model,
+              self.wireController?.covered != true, self.wireController?.interactionEpoch == epoch
+        else { self?.bots?.staleMenu(); return }
+        guard owner == self.bot?.id, let index = self.idToIndex[jobId],
+              self.groups[index].job.cardVersionInt == cardVersion,
+              bots.executionId(for: jobId) == concrete
+        else { bots.staleMenu(); return }
+        execute(bots,model)
+      }
+      item.identifier = .init("card." + id)
+      item.image = NSImage(systemSymbolName:symbol, accessibilityDescription:nil)
+      menu.addItem(item)
+    }
+    action("open", "打开对话", "bubble.left") { bots,model in bots.openClip(model, jobId) }
+    if groups[idx].job["trialId"].isEmpty {
+      action("routes", "连线与轮次…", "point.3.connected.trianglepath.dotted") { bots,model in
+        bots.connect(model, sourceId:jobId, targetId:"", targetBot:"")
+      }
+    }
+    action("copy","复制任务卡 ID","doc.on.doc") { _,_ in
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(jobId, forType:.string)
+    }
+    menu.addItem(.separator())
+    add("left","向左移", "arrow.left", before: idx > 0 ? order[idx - 1] : jobId)
     let rightBefore: String? = idx + 2 < order.count ? order[idx + 2] : nil
     // nil is an absolute end-of-track operation. Never infer the adjacent
     // position past the last loaded clip while another page remains.
     let canStepRight = idx + 1 < order.count && (!more || rightBefore != nil)
-    add("向右移", "arrow.right", before: canStepRight ? rightBefore : jobId)
-    add("移到末尾", "arrow.right.to.line", before: nil)
+    add("right","向右移", "arrow.right", before: canStepRight ? rightBefore : jobId)
+    add("end","移到末尾", "arrow.right.to.line", before: nil)
     if let bot {
       menu.addItem(.separator())
       if let group = groups.first(where: { $0.id == jobId }),
@@ -1394,15 +1472,11 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
         let edit = NSMenuItem(title: "编辑标题与目标…", action: #selector(performEditCard(_:)), keyEquivalent: "")
         edit.target = self
         edit.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
-        edit.representedObject = jobId
+        edit.identifier = .init("card.edit")
+        edit.representedObject = (jobId, group.job.cardVersionInt ?? -1)
         menu.addItem(edit)
       }
-      let createTitle = bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…"
-      let create = NSMenuItem(title: createTitle, action: #selector(performCreateCard(_:)), keyEquivalent: "")
-      create.target = self
-      create.image = NSImage(systemSymbolName: "plus.square", accessibilityDescription: nil)
-      create.isEnabled = CardDraftChoice.isEligibleBot(bot)
-      menu.addItem(create)
+      menu.addItem(createItem(bot))
     }
     return menu
   }
@@ -1410,9 +1484,10 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   @objc func performMenuMove(_ sender: NSMenuItem) {
     guard canReorder, let model, let bots, let bot,
       let p = sender.representedObject as? MovePayload,
-      idToIndex[p.sourceId] != nil,
+      currentMenu(sender), p.botId == bot.id, p.revision != nil,
+      p.revision == bots.browser.lanes[bot.id]?.revision, idToIndex[p.sourceId] != nil,
       TaskMoveDrop.reordered(order, from: p.sourceId, before: p.beforeId) != nil
-    else { return }
+    else { bots?.staleMenu(); return }
     bots.moveTask(model, bot.id, p.sourceId, p.beforeId)
   }
 
@@ -1435,7 +1510,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   }
 
   private func startDrag(from source: any TaskClipItem, event: NSEvent) {
-    guard canReorder, let bot, !source.jobId.isEmpty, idToIndex[source.jobId] != nil else { return }
+    guard wireController?.covered != true, canReorder, let bot, !source.jobId.isEmpty, idToIndex[source.jobId] != nil else { return }
     isCardDragging = true
     syncPorts()
     let pb = NSPasteboardItem()

@@ -779,8 +779,62 @@ async function verifyStartup(hasCodex, hasAgy) {
         mode: "auto",
         autoSubmit: false,
       });
-      const route = inbox().routes.find((r) => r.id === routeId);
+      let route = inbox().routes.find((r) => r.id === routeId);
       const cardId = route.targetId;
+      const samples = [],
+        previews = [];
+      const cycles = process.env.SINE_TRIGGER_BENCH === "1" ? 100 : 2;
+      const peerFile = join(home, "peer.mjs");
+      for (const available of [true, false]) {
+        if (!available) NodeFS.renameSync(peerFile, peerFile + ".unavailable");
+        try {
+          samples.length = previews.length = 0;
+          for (let i = 0; i < cycles; i++) {
+            const input = {
+              sourceId: jobId,
+              targetId: cardId,
+              edgeId: routeId,
+              mode: i % 2 === 0 ? "manual" : "auto",
+              autoSubmit: false,
+              revision: route.revision,
+            };
+            const start = performance.now();
+            const { management } = await botResult("workbench.manage", {
+              managementOp: "previewTriggerChange",
+              data: JSON.stringify(input),
+            });
+            assert.match(management.digest, /^[a-f0-9]{64}$/);
+            assert.equal(management.jobs, 0);
+            const confirmed = performance.now();
+            previews.push(confirmed - start);
+            const saved = await botResult("workbench.configureTrigger", {
+              ...input,
+              expectedImpact: management.digest,
+            });
+            const snapshot = inbox();
+            assert.equal(saved.writeState, "committed");
+            assert.equal(saved.id, routeId);
+            assert.equal(saved.projectionId, snapshot.projectionId);
+            assert(snapshot.projectionSeq >= saved.projectionSeq);
+            route = snapshot.routes.find((r) => r.id === routeId);
+            assert.equal(route.revision, input.revision + 1);
+            assert.equal(route.mode, input.mode);
+            samples.push(performance.now() - confirmed);
+          }
+          const sorted = samples.toSorted((a, b) => a - b);
+          const p95 = sorted[Math.ceil(cycles * 0.95) - 1];
+          console.log(
+            "PASS isolated trigger projection",
+            JSON.stringify({ available, cycles, p95, previews, samples }),
+          );
+          if (cycles === 100) {
+            assert(p95 <= 150);
+            assert(sorted.at(-1) <= 500);
+          }
+        } finally {
+          if (!available) NodeFS.renameSync(peerFile + ".unavailable", peerFile);
+        }
+      }
       const waitingCard = (await botResult("workbench.track", { botId: workerId })).track.jobs[0];
       assert.equal(waitingCard.id, cardId);
       assert.equal(waitingCard.status, "waiting");
@@ -1084,7 +1138,60 @@ async function verifyStartup(hasCodex, hasAgy) {
       assert.equal(inbox().bots.find((b) => b.id === dedicated).removed, true);
       assert.equal((await rpc.request("jobs.get", { jobId: manual })).job.status, "cancelled");
       assert.equal((await manage("enable", { enabled: true })).enabled, true);
-      assert.equal((await manage("enable", { enabled: false })).enabled, false);
+      if (process.env.SINE_TRIGGER_BENCH === "1") {
+        // A real desktop write occupies the bridge queue AND waits inside
+        // discovery. The urgent stop must reach the same authenticated socket
+        // before the provider (an isolated fixture) responds or times out.
+        const original = read(peerFile);
+        const marker = join(home, "refresh-started");
+        const stops = [];
+        try {
+          for (const delay of [3000, 6000]) {
+            if (stops.length)
+              assert.equal((await manage("enable", { enabled: true })).enabled, true);
+            NodeFS.rmSync(marker, { force: true });
+            NodeFS.writeFileSync(
+              peerFile,
+              '(await import("node:fs")).writeFileSync(' +
+                JSON.stringify(marker) +
+                ', "ready");\n' +
+                "await new Promise(resolve => setTimeout(resolve, " +
+                delay +
+                "));\n" +
+                original,
+            );
+            const requestId = crypto.randomUUID();
+            let finished = false;
+            const pending = act({
+              ...creation,
+              name: "隔离等待" + delay,
+              key: crypto.randomUUID(),
+              op: "bot",
+              method: "workbench.create",
+              requestId,
+            }).finally(() => {
+              finished = true;
+            });
+            try {
+              await until(() => NodeFS.existsSync(marker), "slow fixture discovery");
+              const start = performance.now();
+              assert.equal((await manage("enable", { enabled: false })).enabled, false);
+              const elapsed = performance.now() - start;
+              assert.equal(finished, false, "stop must bypass in-flight discovery");
+              assert(elapsed <= 1000);
+              stops.push(elapsed);
+            } finally {
+              await pending;
+            }
+            assert.equal((await manage("status")).enabled, false);
+          }
+          console.log("PASS urgent Agent stop on the same WS during 3s/6s provider delays", stops);
+        } finally {
+          NodeFS.writeFileSync(peerFile, original);
+        }
+      } else {
+        assert.equal((await manage("enable", { enabled: false })).enabled, false);
+      }
       console.log(
         "PASS v8 empty card, first send, preview-bound cancellation, history retention and signed agent opt-in",
       );

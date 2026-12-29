@@ -100,7 +100,13 @@ private final class TrackInsertionOverlayView: NSView {
 
 private final class TrackReorderMenuItemPayload {
   let ids: [String]
-  init(_ ids: [String]) { self.ids = ids }
+  let original: [String]
+  let generation: UInt64
+  init(_ ids: [String], original: [String], generation:UInt64) {
+    self.ids = ids
+    self.original = original
+    self.generation = generation
+  }
 }
 
 private final class DragToken {
@@ -133,6 +139,8 @@ final class TrackReorderController: ObservableObject {
   private weak var dragWindow: NSWindow?
 
   private var canReorder = false
+  private var generation: UInt64 = 0
+  private var onStale: (() -> Void)?
   private var latestOrderIds: [String] = []
   private var tintColor: NSColor = .controlAccentColor
   private var onCommit: (([String]) -> Void)?
@@ -142,9 +150,12 @@ final class TrackReorderController: ObservableObject {
     canReorder: Bool,
     orderIds: [String],
     tint: NSColor,
+    onStale: (() -> Void)? = nil,
     onCommit: @escaping ([String]) -> Void,
     onDraggingChange: @escaping (String?) -> Void
   ) {
+    if self.canReorder != canReorder || latestOrderIds != orderIds { generation &+= 1 }
+    self.onStale = onStale
     self.canReorder = canReorder
     self.latestOrderIds = orderIds
     self.tintColor = tint
@@ -196,28 +207,33 @@ final class TrackReorderController: ObservableObject {
 
   func makeContextMenu(for botId: String, orderIds: [String], canReorder: Bool) -> NSMenu {
     let menu = NSMenu()
+    menu.autoenablesItems = false
     let index = orderIds.firstIndex(of: botId)
 
     let moveUp = NSMenuItem(title: "上移", action: #selector(handleMenuMove(_:)), keyEquivalent: "")
     moveUp.target = self
     moveUp.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
     if canReorder, let next = BotDrop.movedStep(orderIds, id: botId, delta: -1) {
-      moveUp.representedObject = TrackReorderMenuItemPayload(next)
+      moveUp.representedObject = TrackReorderMenuItemPayload(next, original: orderIds, generation:generation)
       moveUp.isEnabled = true
     } else {
       moveUp.isEnabled = false
     }
+    moveUp.identifier = .init("track.up")
+    if !moveUp.isEnabled { moveUp.toolTip = canReorder ? "已在首位" : "当前视图无法排序" }
     menu.addItem(moveUp)
 
     let moveDown = NSMenuItem(title: "下移", action: #selector(handleMenuMove(_:)), keyEquivalent: "")
     moveDown.target = self
     moveDown.image = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)
     if canReorder, let next = BotDrop.movedStep(orderIds, id: botId, delta: 1) {
-      moveDown.representedObject = TrackReorderMenuItemPayload(next)
+      moveDown.representedObject = TrackReorderMenuItemPayload(next, original: orderIds, generation:generation)
       moveDown.isEnabled = true
     } else {
       moveDown.isEnabled = false
     }
+    moveDown.identifier = .init("track.down")
+    if !moveDown.isEnabled { moveDown.toolTip = canReorder ? "已在末位" : "当前视图无法排序" }
     menu.addItem(moveDown)
 
     if index == nil {
@@ -227,11 +243,14 @@ final class TrackReorderController: ObservableObject {
     return menu
   }
 
+  func accepts(_ original: [String]) -> Bool {
+    canReorder && latestOrderIds == original
+  }
+
   @objc private func handleMenuMove(_ sender: NSMenuItem) {
-    guard canReorder, let payload = sender.representedObject as? TrackReorderMenuItemPayload else {
-      return
-    }
-    guard payload.ids.count == latestOrderIds.count, Set(payload.ids) == Set(latestOrderIds) else {
+    guard let payload = sender.representedObject as? TrackReorderMenuItemPayload,
+      payload.generation == generation, accepts(payload.original) else {
+      onStale?()
       return
     }
     onCommit?(payload.ids)

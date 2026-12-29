@@ -336,3 +336,154 @@ NodeTest.test(
     NodeAssert.ok(permitIndex > 0 && refreshIndex > permitIndex);
   },
 );
+
+NodeTest.test(
+  "real bot RPC checks the desktop scope before choosing live provider discovery",
+  async (t) => {
+    const { fixture, settings, botRpcFixture } = await import("./bot-fixture.mjs");
+    const f = fixture(t);
+    const engine = f.engine();
+    const sourceId = f.run();
+    const botId = engine.configure({ ...settings, name: "接收", slug: "receive" });
+    let refreshes = 0;
+    const dispatch = await botRpcFixture(engine, () => ++refreshes);
+    const call = (method, input, scopes = fullDesktopScopes, local = true) =>
+      dispatch(method, input, desktopSession(scopes), local);
+    const setup = { sourceId, botId, label: "接收卡", mode: "manual", autoSubmit: false };
+    const method = "workbench.configureTrigger";
+    NodeAssert.equal((await call(method, setup, baseScopes)).ok, false);
+    NodeAssert.equal((await call(method, setup, fullDesktopScopes, false)).ok, false);
+    NodeAssert.equal(refreshes, 0);
+    const result = await call(method, setup);
+    NodeAssert.equal(result.ok, true);
+    const targetId = engine.s.get(
+      "SELECT target_id FROM card_edges WHERE edge_id=?",
+      result.id,
+    ).target_id;
+    for (const [i, mode] of ["auto", "manual", "remove"].entries()) {
+      const edit = {
+        sourceId,
+        targetId,
+        mode,
+        edgeId: result.id,
+        revision: i + 1,
+        autoSubmit: false,
+      };
+      NodeAssert.equal((await call(method, edit)).ok, true);
+      NodeAssert.equal((await call(method, edit)).ok, false);
+    }
+    NodeAssert.equal(refreshes, 0);
+    NodeAssert.equal(f.sent.length, 0);
+    const decision = { ticketId: NodeCrypto.randomUUID(), decision: "reject" };
+    await call("approvals.decide", decision);
+    NodeAssert.equal(refreshes, 0);
+    await call("workbench.resolveForm", { id: NodeCrypto.randomUUID(), accept: false });
+    NodeAssert.equal(refreshes, 0);
+    for (const op of [
+      "workbench.submitForm",
+      "workbench.resolveForm",
+      "workbench.retryForm",
+      "approvals.decide",
+    ]) {
+      const before = refreshes;
+      await call(op, { ...decision, decision: "approve" });
+      NodeAssert.equal(refreshes, before + 1, op);
+    }
+  },
+);
+
+NodeTest.test(
+  "route edits return the correct post-commit projection even with a nonresponsive catalog and a thousand edges",
+  async (t) => {
+    const { fixture, settings, botRpcFixture, triggerSampleTime } =
+      await import("./bot-fixture.mjs");
+    const { createReceiver } = await import("../apps/sine/src/bot/cards.ts");
+    const { configureTrigger, previewTriggerChange } =
+      await import("../apps/sine/src/bot/forms.ts");
+    const f = fixture(t),
+      engine = f.engine(),
+      s = engine.s;
+    const targetBot = engine.configure({ ...settings, name: "接收", slug: "inbox" });
+    const sourceId = f.run(),
+      targetId = createReceiver(s, targetBot, "对照", "");
+    const initial = { sourceId, targetId, mode: "manual", autoSubmit: false };
+    const edgeId = configureTrigger(engine, initial);
+    let discoveries = 0;
+    const call = await botRpcFixture(engine, () => {
+      discoveries++;
+      throw new Error("catalog stalled");
+    });
+    const events = [];
+    const c = {
+      extra: new Set(),
+      emit(name, value) {
+        events.push({ name, value });
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe() {
+          return () => {};
+        },
+        request(method, input) {
+          return call(method, input, desktopSession(fullDesktopScopes), true);
+        },
+      },
+    };
+    const count = process.env.SINE_TRIGGER_BENCH === "1" ? 100 : 2;
+    await openBots(c);
+    try {
+      let revision = 1;
+      for (const edges of [1, 1000]) {
+        if (edges === 1000) {
+          s.tx(() => {
+            const insert = s.db.prepare(
+              "INSERT INTO card_edges(edge_id,source_id,target_id,mode,enabled,revision,auto_submit,source_gen,target_gen) VALUES(?,?,?,'manual',1,1,0,1,1)",
+            );
+            for (let i = 1; i < edges; i++) {
+              const left = createReceiver(s, f.botId, "源" + i, ""),
+                right = createReceiver(s, targetBot, "收" + i, "");
+              insert.run(NodeCrypto.randomUUID(), left, right);
+            }
+          });
+        }
+        const preview = [],
+          writes = [];
+        for (let i = 0; i < count; i++) {
+          events.length = 0;
+          const requestId = NodeCrypto.randomUUID(),
+            input = { ...initial, mode: i % 2 === 0 ? "auto" : "manual", edgeId, revision };
+          const now = triggerSampleTime();
+          const impact = previewTriggerChange(s, input);
+          const start = triggerSampleTime();
+          preview.push(start - now);
+          await handleBot(c, {
+            method: "workbench.configureTrigger",
+            requestId,
+            ...input,
+            expectedImpact: impact.digest,
+          });
+          const receipt = events.find(({ name }) => name === "botResult").value,
+            projection = events.findLast(({ name }) => name === "botInbox").value;
+          NodeAssert.equal(receipt.requestId, requestId);
+          NodeAssert.equal(receipt.writeState, "committed");
+          NodeAssert.equal(receipt.projectionSeq, projection.projectionSeq);
+          NodeAssert.equal(projection.routes.length, edges);
+          const route = projection.routes.find((row) => row.id === edgeId);
+          NodeAssert.equal(route.mode, input.mode);
+          NodeAssert.equal(route.revision, ++revision);
+          writes.push(triggerSampleTime() - start);
+        }
+        if (count === 100) {
+          const sorted = writes.toSorted((a, b) => a - b);
+          t.diagnostic(JSON.stringify({ edges, preview, writes, p95: sorted[94] }));
+          NodeAssert.ok(sorted[94] <= (edges === 1 ? 150 : 250));
+          if (edges === 1) NodeAssert.ok(sorted[99] <= 500);
+        }
+      }
+      NodeAssert.equal(discoveries, 0);
+      NodeAssert.equal(f.sent.length, 0);
+    } finally {
+      for (const dispose of c.extra) dispose();
+    }
+  },
+);

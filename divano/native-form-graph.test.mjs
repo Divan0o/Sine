@@ -5,6 +5,7 @@ import { approveLive, fixture, plan, settings } from "./bot-fixture.mjs";
 import { botFor } from "../apps/sine/src/bot/domain.ts";
 import {
   configureTrigger,
+  previewTriggerChange,
   listRounds,
   resolveForm,
   retryForm,
@@ -676,26 +677,36 @@ NodeTest.test(
     const savedApprovalC = approvalFor(e, jobC);
     NodeAssert.equal(f.job(jobC).status, "needs_approval");
 
-    configureTrigger(e, {
+    const removeAB = {
       sourceId: jobA,
       targetId: cardB,
       edgeId: edgeAB,
       revision: 1,
       mode: "remove",
       autoSubmit: false,
+    };
+    NodeAssert.throws(() => configureTrigger(e, removeAB));
+    configureTrigger(e, {
+      ...removeAB,
+      expectedImpact: previewTriggerChange(e.s, removeAB).digest,
     });
     NodeAssert.equal(deliveryOf(e, subB, cardB).state, "revoked");
     resolveForm(e, { id: dB.id, accept: true });
     NodeAssert.equal(deliveryOf(e, subB, cardB).state, "revoked");
     NodeAssert.equal(jobForDelivery(e, dB.id), undefined);
 
-    configureTrigger(e, {
+    const removeAC = {
       sourceId: jobA,
       targetId: cardC,
       edgeId: edgeAC,
       revision: 1,
       mode: "remove",
       autoSubmit: false,
+    };
+    NodeAssert.throws(() => configureTrigger(e, removeAC));
+    configureTrigger(e, {
+      ...removeAC,
+      expectedImpact: previewTriggerChange(e.s, removeAC).digest,
     });
     NodeAssert.equal(f.job(jobC).status, "cancelled");
     NodeAssert.equal(ticketStatus(e, jobC), "revoked");

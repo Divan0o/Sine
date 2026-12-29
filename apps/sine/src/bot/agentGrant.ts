@@ -34,6 +34,7 @@ export function publicName(text: string) {
   }
 }
 export type Confirmation = {
+  kind: "live" | "connect" | "disconnect";
   id: string;
   title: string;
   detail: string;
@@ -256,19 +257,26 @@ export class Grant {
       const committed = this.e.s.get(
         `SELECT 1 FROM job_runs WHERE idempotency_key=? UNION ALL
         SELECT 1 FROM project_decisions WHERE key=? UNION ALL
-        SELECT 1 FROM form_submissions WHERE request_key=? LIMIT 1`,
+        SELECT 1 FROM form_submissions WHERE request_key IN (?,?) LIMIT 1`,
         "turn:" + key,
         key,
         key,
+        "agent:" + key,
       );
       if (!committed) this.budget++;
       throw error;
     }
   }
-  request(title: string, detail: string, perform: NonNullable<Confirmation["perform"]>) {
+  request(
+    title: string,
+    detail: string,
+    perform: NonNullable<Confirmation["perform"]>,
+    kind: Confirmation["kind"] = "live",
+  ) {
     need(this.requests.size < 32 && detail.length <= 2000, unavailable);
     const id = uuid();
     this.requests.set(id, {
+      kind,
       id,
       title,
       detail,

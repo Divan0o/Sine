@@ -454,6 +454,7 @@ export const SineBotRpcGroup = RpcGroup.make(
       revision: Schema.optional(Schema.Int),
       mode: Schema.Literals(["auto", "manual", "remove"]),
       autoSubmit: Schema.Boolean,
+      expectedImpact: Schema.optional(Schema.String),
       upgradeReference: Schema.optional(Schema.Boolean),
       sourceJobId: Schema.optional(Schema.String),
       targetJobId: Schema.optional(Schema.String),
