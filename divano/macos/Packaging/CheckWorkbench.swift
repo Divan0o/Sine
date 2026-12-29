@@ -496,6 +496,10 @@ private final class CheckWorkbench: NSObject {
       check(frameMetric("gearMenuDisplay", "gearMenuOffscreen"), 50)
       check(frameMetric("settingsDisplay", "settingsOffscreen"), 100)
       check("generalControl", 100)
+      check("coveredGrid", 100)
+      check("coveredWorkspace", 100)
+      check("coveredGeneral", 100)
+      check("coveredGeneralControl", 100)
       check("returnCard", 100)
     }
     if scenario.hasPrefix("cycles-") {
@@ -955,9 +959,28 @@ private final class CheckWorkbench: NSObject {
         baseline ? "gearSheetDisplay" : "settingsDisplay",
         baseline ? "gearSheetOffscreen" : "settingsOffscreen"), now() - start)
     let checkControl = !baseline && args.contains("--controls")
+    // Measure the first action on the page that just opened. When both flags
+    // are set, the hit grid and two extra navigations are separate operations.
+    func exerciseScale(_ metric:String, since began:Double) -> Bool {
+      guard let slider = root.find({ $0.id == "general-scale" && $0.enabled && $0.rect.width > 0 }),
+            !bots.gear.isOpen, WorkbenchMenuController.monitors == 0 else { return false }
+      let scale = model.scale
+      let up = NSSelectorFromString("accessibilityPerformIncrement")
+      let down = NSSelectorFromString("accessibilityPerformDecrement")
+      guard slider.node.responds(to:up), slider.node.responds(to:down) else { return false }
+      _ = slider.node.perform(scale < 1.5 ? up : down)
+      guard wait(for:{ model.scale != scale }) else { return false }
+      add(metric,now() - began)
+      guard settleFrame(), let reset = root.find({ $0.id == "general-scale" }) else { return false }
+      _ = reset.node.perform(scale < 1.5 ? down : up)
+      guard wait(for:{ model.scale == scale }), settleFrame() else { return false }
+      return true
+    }
+    if checkControl && !exerciseScale("generalControl", since:start) { return false }
     if args.contains("--covered") {
       guard let host = window.contentView else { return false }
       // Hit-test a grid across the toolbar, lanes and composer, including gaps.
+      let gridStart = now()
       var checked = 0
       for x in stride(from:20.0,to:Double(host.bounds.width),by:80) {
         for y in stride(from:20.0,to:Double(host.bounds.height),by:80) {
@@ -969,29 +992,24 @@ private final class CheckWorkbench: NSObject {
         }
       }
       add("coveredHits",Double(checked))
+      add("coveredGrid",now() - gridStart)
       let frames = TaskWireController.frames
       let scopes = ScopeView.frames
       let resolutions = TaskWireController.resolutions
+      let workspaceStart = now()
       bots.settingsPage = "工作目录"
       guard settleFrame() else { return false }
+      add("coveredWorkspace",now() - workspaceStart)
+      let generalStart = now()
       bots.settingsPage = "通用"
       guard settleFrame(), frames == TaskWireController.frames, scopes == ScopeView.frames,
             resolutions == TaskWireController.resolutions else { return false }
+      add("coveredGeneral",now() - generalStart)
       add("hiddenResolutions",Double(TaskWireController.resolutions - resolutions))
-    }
-    if checkControl {
-      guard let slider = root.find({ $0.id == "general-scale" && $0.enabled && $0.rect.width > 0 }),
-            !bots.gear.isOpen, WorkbenchMenuController.monitors == 0 else { return false }
-      let scale = model.scale
-      let up = NSSelectorFromString("accessibilityPerformIncrement")
-      let down = NSSelectorFromString("accessibilityPerformDecrement")
-      guard slider.node.responds(to:up), slider.node.responds(to:down) else { return false }
-      _ = slider.node.perform(scale < 1.5 ? up : down)
-      guard wait(for:{ model.scale != scale }) else { return false }
-      add("generalControl",now() - start)
-      guard settleFrame(), let reset = root.find({ $0.id == "general-scale" }) else { return false }
-      _ = reset.node.perform(scale < 1.5 ? down : up)
-      guard wait(for:{ model.scale == scale }), settleFrame() else { return false }
+      if checkControl {
+        guard exerciseScale("coveredGeneralControl", since:generalStart) else { return false }
+        add("controlAndCoverage",now() - start)
+      }
     }
     let selected = bots.target
     let beforeReturn = TaskWireController.resolutions
