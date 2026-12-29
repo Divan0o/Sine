@@ -162,13 +162,6 @@ private struct StudioWorkspace: View {
     }
   }
 
-  private var selection: SineItem? {
-    if !bots.selectedBot.isEmpty {
-      return bots.visibleBots.first(where: { $0.id == bots.selectedBot })
-    }
-    return allTracks.first
-  }
-
   private func laneJobs(for bot: SineItem) -> [SineItem] {
     guard isSearching else { return bots.lane(bot.id) }
     let remote = bots.matches.filter { $0["botId"] == bot.id }
@@ -217,7 +210,7 @@ private struct StudioWorkspace: View {
     GeometryReader { box in
       let convWidth = layout.width(box.size.width)
       let botOrderIds = allTracks.map(\.id)
-      let chosenId = selection?.id
+      let chosenId = bots.workspaceSelection?.id
       let visibleTracks = tracks
       let activeVisible = visible && !bots.settingsNavigation.isOpen && !bots.projectsOpen
       let _ = reorder.configure(
@@ -316,7 +309,7 @@ private struct StudioWorkspace: View {
             .onChange(of: bots.settingsNavigation.isOpen) { _, open in
               if open {
                 gear.dismiss()
-                gear.anchorBotId = bots.selectedBot.isEmpty ? selection?.id : bots.selectedBot
+                gear.anchorBotId = bots.selectedBot.isEmpty ? bots.workspaceSelection?.id : bots.selectedBot
               } else {
                 let id = bots.selectedBot
                 guard id != gear.anchorBotId, !id.isEmpty, allTracks.contains(where: { $0.id == id }) else { return }
@@ -352,17 +345,10 @@ private struct StudioWorkspace: View {
     }
   }
 
+  // Changes to transcript controls and their keyboard loop are local to the
+  // split pane. Keep the parent track layout independent of the transcript.
   private var conversationPane: some View {
-    VStack(spacing: 0) {
-      if let current = selection {
-        TaskConversation(model: model, bots: bots, bot: current)
-      } else {
-        Button("收起对话") { layout.collapsed = true }.buttonStyle(QuietButton(pad:6))
-        ContentUnavailableView("选择一个 Bot", systemImage: "bubble.left.and.bubble.right")
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Ink.page)
-      }
-    }
+    WorkbenchSurface(page: ConversationPane(model: model, bots: bots), visible: true, coversEditor: false)
   }
 
   private var header: some View {
@@ -454,6 +440,33 @@ private struct StudioWorkspace: View {
     .padding(.horizontal, 14)
     .frame(height: 46)
     .background(Ink.page)
+  }
+}
+
+private extension BotSlice {
+  var workspaceSelection: SineItem? {
+    selectedBot.isEmpty ? tracks(solo: "").first : visibleBots.first { $0.id == selectedBot }
+  }
+}
+
+private struct ConversationPane: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  private var layout: WorkbenchLayout { bots.layout }
+  var body: some View {
+    VStack(spacing: 0) {
+      if let current = bots.workspaceSelection {
+        TaskConversation(model: model, bots: bots, bot: current)
+      } else {
+        Button("收起对话") { layout.collapsed = true }.buttonStyle(QuietButton(pad:6))
+        ContentUnavailableView("选择一个 Bot", systemImage: "bubble.left.and.bubble.right")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Ink.page)
+      }
+    }
+    .foregroundStyle(Ink.text)
+    .font(.system(size: 13))
+    .tint(StudioInk.accent)
   }
 }
 

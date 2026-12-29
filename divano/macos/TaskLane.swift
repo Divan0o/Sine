@@ -1069,11 +1069,12 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
       recomputeLayout()
       restoreAnchor(reset: botChanged)
     }
+    let previousOrigin = enclosingScrollView?.contentView.bounds.origin
     if (selectedChanged || botChanged) && !selected.isEmpty { scrollIntoView(selected) }
     let didChangeVisible = layoutVisible()
     if (botChanged || controllerChanged), let wires, !bot.id.isEmpty {
       wires.register(lane: self)
-    } else if didChangeVisible || selectedChanged || layoutChanged {
+    } else if didChangeVisible || previousOrigin != enclosingScrollView?.contentView.bounds.origin || layoutChanged {
       wireController?.scheduleRefresh()
     }
     if let fid = pendingFocusId, let view = itemView(for: fid) {

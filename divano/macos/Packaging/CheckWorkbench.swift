@@ -624,6 +624,8 @@ private final class CheckWorkbench: NSObject {
         return false
       }
       let target = bot ? "B\(index)" : "J\(index)"
+      let layouts = TaskWireController.resolutions
+      let highlights = TaskWireController.selectionRepaints
       func correct() -> Bool {
         bot ? bots.selectedBot == target : bots.target == target && bots.selectedBot == "B0"
       }
@@ -647,6 +649,10 @@ private final class CheckWorkbench: NSObject {
         return true
       }
       let shown = now() - start
+      if args.contains("--links1000") {
+        add("wireLayouts",Double(TaskWireController.resolutions - layouts))
+        add("wireRepaints",Double(TaskWireController.selectionRepaints - highlights))
+      }
       let marker =
         baseline
         ? root.pane { $0.label == (bot ? "Track-\(index)" : "S-\(index)") } != nil

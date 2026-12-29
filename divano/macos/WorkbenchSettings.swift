@@ -66,9 +66,11 @@ struct WorkbenchSurface<Page: View>: NSViewRepresentable {
   let page: Page
   let visible:Bool
   var layout: ProjectEditor.Layout?
+  var coversEditor = true
 
   final class Container: NSView {
     var layout: ProjectEditor.Layout?
+    var coversEditor = true
     let page:NSHostingView<Page>
     init(page:Page) {
       self.page = NSHostingView(rootView:page)
@@ -81,7 +83,7 @@ struct WorkbenchSurface<Page: View>: NSViewRepresentable {
     required init?(coder:NSCoder) { nil }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if !page.isHidden { resignCoveredEditor(showing:true) }
+      if coversEditor && !page.isHidden { resignCoveredEditor(showing:true) }
     }
     func resignCoveredEditor(showing:Bool) {
       guard let window, let responder = window.firstResponder as? NSView,
@@ -97,6 +99,7 @@ struct WorkbenchSurface<Page: View>: NSViewRepresentable {
   func makeNSView(context:Context) -> Container {
     let host = Container(page:page)
     host.layout = layout
+    host.coversEditor = coversEditor
     return host
   }
   func updateNSView(_ container:Container, context:Context) {
