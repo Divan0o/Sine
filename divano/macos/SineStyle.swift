@@ -4,16 +4,20 @@ import SwiftUI
 typealias SineState<Value> = SwiftUI.State<Value>
 
 enum SineStyle {
-  static func color(_ light: Int, _ dark: Int) -> Color {
-    Color(
-      nsColor: NSColor(
-        name: nil,
-        dynamicProvider: { appearance in
-          let n = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-          return NSColor(
-            srgbRed: CGFloat((n >> 16) & 255) / 255, green: CGFloat((n >> 8) & 255) / 255,
-            blue: CGFloat(n & 255) / 255, alpha: 1)
-        }))
+  static func dynamicColor(_ light: Int, _ dark: Int) -> NSColor {
+    NSColor(name: nil) { appearance in
+      let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+      return NSColor(
+        srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+        green: CGFloat((hex >> 8) & 0xFF) / 255,
+        blue: CGFloat(hex & 0xFF) / 255,
+        alpha: 1
+      )
+    }
+  }
+
+  static func color(_ light:Int, _ dark:Int) -> Color {
+    Color(nsColor:dynamicColor(light,dark))
   }
   // Keep the shared accent used by legacy rows adaptive in both appearances.
   static let green = color(0x000000, 0xFFFFFF)

@@ -281,7 +281,7 @@ private struct TrackHead: View, Equatable {
   @SineState private var draftName = ""
 
   private func move(_ delta: Int) {
-    guard reorder?.accepts(botOrderIds) == true,
+    guard bots.currentTrack(bot) != nil, reorder?.accepts(botOrderIds) == true,
           let next = BotDrop.movedStep(botOrderIds, id: bot.id, delta: delta) else {
       bots.staleMenu()
       return
@@ -290,7 +290,7 @@ private struct TrackHead: View, Equatable {
   }
 
   @ViewBuilder private var trackMenu: some View {
-    Button { bots.beginCreateCard(model, botId: bot.id) } label: {
+    Button { if bots.currentTrack(bot) != nil { bots.beginCreateCard(model, botId:bot.id) } } label: {
       Label(CardDraftChoice.creationTitle(bot), systemImage:"plus.square")
     }
     .disabled(!CardDraftChoice.isEligibleBot(bot))
@@ -312,14 +312,11 @@ private struct TrackHead: View, Equatable {
       if bots.currentTrack(bot) != nil { solo = solo == bot.id ? "" : bot.id }
     }
     .accessibilityIdentifier("track.solo")
-    Button { move(-1) } label: { Label("上移", systemImage:"arrow.up") }
-      .accessibilityIdentifier("track.up")
-      .disabled(!canReorderBots || botOrderIds.first == bot.id)
-      .help(!canReorderBots ? "当前视图无法排序" : botOrderIds.first == bot.id ? "已在首位" : "上移")
-    Button { move(1) } label: { Label("下移", systemImage:"arrow.down") }
-      .accessibilityIdentifier("track.down")
-      .disabled(!canReorderBots || botOrderIds.last == bot.id)
-      .help(!canReorderBots ? "当前视图无法排序" : botOrderIds.last == bot.id ? "已在末位" : "下移")
+    ForEach(TrackStep.allCases,id: \.rawValue) { step in
+      let hint = step.reason(bot.id,botOrderIds,allowed:canReorderBots)
+      Button { move(step.rawValue) } label: { Label(step.title,systemImage:step.symbol) }
+        .accessibilityIdentifier(step.id).disabled(hint != nil).help(hint ?? step.title)
+    }
     if !CardDraftChoice.isDisabledProvider(bot) {
       Button(paused ? "恢复" : "暂停") {
         if let live = bots.currentTrack(bot) { bots.setTrack(model, live, paused ? "active" : "paused") }
@@ -444,41 +441,55 @@ private struct TrackHead: View, Equatable {
 // when the first mouse event arrives before SwiftUI activates the window.
 struct WorkbenchClick: NSViewRepresentable {
   let key: String
+  var menu: WorkbenchMenuController? = nil
+  var session: SineSession? = nil
   let select: (Int) -> Void
 
-  func makeNSView(context: Context) -> HitArea { HitArea() }
-  func updateNSView(_ view: HitArea, context: Context) {
+  func makeNSView(context:Context) -> HitArea { HitArea() }
+  func updateNSView(_ view:HitArea,context:Context) {
     view.key = key
+    view.controller = menu
+    view.session = session
+    view.select = select
+    if let menu { menu.register(view) }
     #if SINE_CHECKS
       if key == WorkbenchMenuController.items.first?.id { HitArea.firstOption = view }
     #endif
-    view.select = select
   }
   final class HitArea: NSView {
     #if SINE_CHECKS
       static weak var firstOption: HitArea?
     #endif
+    weak var controller: WorkbenchMenuController?
+    weak var session: SineSession?
     var key = ""
     var select: ((Int) -> Void)?
     private var pressed: String?
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func rightMouseDown(with event: NSEvent) {
-      if key == "gear" || key == "close-menu" { pressed = key }
-      else { super.rightMouseDown(with: event) }
+    override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
+    override func rightMouseDown(with event:NSEvent) {
+      if controller != nil { mouseDown(with:event) } else { super.rightMouseDown(with:event) }
     }
-    override func rightMouseUp(with event: NSEvent) {
-      if key == "gear" || key == "close-menu" { mouseUp(with: event) }
-      else { super.rightMouseUp(with: event) }
+    override func rightMouseDragged(with event:NSEvent) {
+      if controller != nil { mouseDragged(with:event) } else { super.rightMouseDragged(with:event) }
     }
-    override func mouseDown(with event: NSEvent) {
+    override func rightMouseUp(with event:NSEvent) {
+      if controller != nil { mouseUp(with:event) } else { super.rightMouseUp(with:event) }
+    }
+    override func mouseDown(with event:NSEvent) {
+      if let menu = controller {
+        menu.press(key,in:window,session:session,at:event.locationInWindow,button:event.buttonNumber)
+        return
+      }
       pressed = event.buttonNumber == 0 ? key : nil
     }
-    override func mouseDragged(with event: NSEvent) {
-      if !bounds.contains(convert(event.locationInWindow, from:nil)) { pressed = nil }
+    override func mouseDragged(with event:NSEvent) {
+      if let menu = controller { menu.move(event.locationInWindow,button:event.buttonNumber); return }
+      if !bounds.contains(convert(event.locationInWindow,from:nil)) { pressed = nil }
     }
-    override func mouseUp(with event: NSEvent) {
+    override func mouseUp(with event:NSEvent) {
+      if let menu = controller { menu.release(at:event.locationInWindow,button:event.buttonNumber); return }
       defer { pressed = nil }
-      guard pressed == key, bounds.contains(convert(event.locationInWindow, from:nil)) else { return }
+      guard pressed == key, bounds.contains(convert(event.locationInWindow,from:nil)) else { return }
       select?(event.clickCount)
     }
   }

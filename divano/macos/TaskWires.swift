@@ -862,14 +862,16 @@ final class TaskWireController: ObservableObject {
     }
     let epoch = interactionEpoch
     func addItem(_ id:String, _ title: String, _ symbol: String, enabled: Bool = true, action: @escaping () -> Void) {
-      let item = WorkbenchMenuItem(title: title) { [weak self] in
-        if self?.accepts(route,epoch:epoch) == true { action() }
-      }
-      item.identifier = NSUserInterfaceItemIdentifier("wire." + id)
-      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      item.isEnabled = enabled
-      if !enabled { item.toolTip = online ? "当前连线不可修改，请核对端点和版本。" : "连接恢复后可操作。" }
-      menu.addItem(item)
+      let tip = enabled ? nil : (online ? "当前连线不可修改，请核对端点和版本。" : "连接恢复后可操作。")
+      menu.addItem(WorkbenchMenuItem(
+        id: "wire." + id,
+        title: title,
+        symbol: symbol,
+        enabled: enabled,
+        toolTip: tip
+      ) { [weak self] in
+        if self?.accepts(route, epoch: epoch) == true { action() }
+      })
     }
 
     switch kind {
@@ -1929,6 +1931,20 @@ final class WorkbenchMenuItem: NSMenuItem {
     self.handler = handler
     super.init(title: title, action: #selector(trigger), keyEquivalent: "")
     target = self
+  }
+  convenience init(
+    id: String,
+    title: String,
+    symbol: String,
+    enabled: Bool = true,
+    toolTip: String? = nil,
+    handler: @escaping () -> Void
+  ) {
+    self.init(title: title, handler: handler)
+    identifier = .init(id)
+    image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    isEnabled = enabled
+    if let toolTip { self.toolTip = toolTip }
   }
   required init(coder: NSCoder) {
     self.handler = {}

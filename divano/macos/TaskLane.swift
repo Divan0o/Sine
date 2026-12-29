@@ -592,23 +592,6 @@ private final class TrialClipGroupView: NSView, TaskClipItem {
   override func accessibilityPerformShowMenu() -> Bool { interaction.showMenu(in: self) }
 }
 
-private final class LaneMenu: NSMenu {
-  var epoch: UInt64?
-}
-
-private final class MovePayload {
-  let sourceId: String
-  let beforeId: String?
-  let botId: String
-  let revision: Int?
-  init(_ sourceId: String, _ beforeId: String?, botId: String, revision: Int?) {
-    self.botId = botId
-    self.revision = revision
-    self.sourceId = sourceId
-    self.beforeId = beforeId
-  }
-}
-
 @MainActor
 private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLaneProviding {
   static let height: CGFloat = 60
@@ -772,57 +755,45 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
     guard cardId(atLocalPoint: local, portMargin: 0) == nil, let bot else {
       return super.menu(for: event)
     }
-    let menu = LaneMenu()
-    menu.epoch = wireController?.interactionEpoch
+    let epoch = wireController?.interactionEpoch
+    let menu = NSMenu()
     menu.autoenablesItems = false
-    menu.addItem(createItem(bot))
+    menu.addItem(createItem(bot, epoch: epoch))
     if !BotChoice.providers.contains(bot["provider"]) {
-      let history = NSMenuItem(title: "历史与清理…", action: #selector(performOpenHistory(_:)), keyEquivalent: "")
-      history.identifier = .init("track.history")
-      history.representedObject = bot.id
-      history.target = self
-      history.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
-      menu.addItem(history)
+      let botId = bot.id
+      menu.addItem(WorkbenchMenuItem(
+        id: "track.history",
+        title: "历史与清理…",
+        symbol: "clock.arrow.circlepath"
+      ) { [weak self] in
+        guard let self, self.isMenuCurrent(epoch), let liveBot = self.bot,
+              liveBot.id == botId, !BotChoice.providers.contains(liveBot["provider"])
+        else { self?.bots?.staleMenu(); return }
+        self.bots?.settingsPage = "历史记录"
+      })
     }
     return menu
   }
 
-  private func createItem(_ bot: SineItem) -> NSMenuItem {
-    let item = NSMenuItem(title:CardDraftChoice.creationTitle(bot), action:#selector(performCreateCard(_:)), keyEquivalent:"")
-    item.identifier = .init("card.create")
-    item.target = self
-    item.representedObject = bot.id
-    item.toolTip = CardDraftChoice.creationHint(bot)
-    item.image = NSImage(systemSymbolName:"plus.square", accessibilityDescription:nil)
-    item.isEnabled = CardDraftChoice.isEligibleBot(bot)
-    return item
+  private func isMenuCurrent(_ epoch: UInt64?) -> Bool {
+    wireController?.covered != true && wireController?.interactionEpoch == epoch
   }
 
-  private func currentMenu(_ sender:NSMenuItem) -> Bool {
-    guard let menu = sender.menu as? LaneMenu, menu.epoch == wireController?.interactionEpoch,
-      wireController?.covered != true else { bots?.staleMenu(); return false }
-    return true
-  }
-
-  @objc private func performCreateCard(_ sender: NSMenuItem) {
-    guard currentMenu(sender), let model, let bots, let bot,
-          sender.representedObject as? String == bot.id, CardDraftChoice.isEligibleBot(bot)
-    else { bots?.staleMenu(); return }
-    bots.beginCreateCard(model, botId: bot.id)
-  }
-
-  @objc private func performOpenHistory(_ sender: NSMenuItem) {
-    guard currentMenu(sender), let bot, sender.representedObject as? String == bot.id,
-      !BotChoice.providers.contains(bot["provider"]) else { bots?.staleMenu(); return }
-    bots?.settingsPage = "历史记录"
-  }
-
-  @objc private func performEditCard(_ sender: NSMenuItem) {
-    guard let bots, let card = sender.representedObject as? (String,Int), let bot,
-      CardDraftChoice.isEligibleBot(bot), currentMenu(sender),
-      let group = groups.first(where: { $0.id == card.0 }), group.job.cardVersionInt == card.1
-    else { bots?.staleMenu(); return }
-    bots.beginEditCard(group.job)
+  private func createItem(_ bot: SineItem, epoch: UInt64?) -> NSMenuItem {
+    let botId = bot.id
+    return WorkbenchMenuItem(
+      id: "card.create",
+      title: CardDraftChoice.creationTitle(bot),
+      symbol: "plus.square",
+      enabled: CardDraftChoice.isEligibleBot(bot),
+      toolTip: CardDraftChoice.creationHint(bot)
+    ) { [weak self] in
+      guard let self, self.isMenuCurrent(epoch), let model = self.model,
+            let bots = self.bots, let liveBot = self.bot,
+            liveBot.id == botId, CardDraftChoice.isEligibleBot(liveBot)
+      else { self?.bots?.staleMenu(); return }
+      bots.beginCreateCard(model, botId: liveBot.id)
+    }
   }
 
   override func mouseMoved(with event: NSEvent) {
@@ -1411,84 +1382,91 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
 
   private func makeMenu(for jobId: String) -> NSMenu? {
     guard wireController?.covered != true, let idx = idToIndex[jobId], groups.indices.contains(idx) else { return nil }
-    let menu = LaneMenu()
-    menu.epoch = wireController?.interactionEpoch
+    let menu = NSMenu()
     menu.autoenablesItems = false
-    let epoch = menu.epoch
-    func add(_ id:String, _ title: String, _ symbol: String, before: String?) {
-      let item = NSMenuItem(title: title, action: #selector(performMenuMove(_:)), keyEquivalent: "")
-      item.target = self
-      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      let owner = bot?.id ?? ""
-      item.identifier = NSUserInterfaceItemIdentifier("card." + id)
-      item.representedObject = MovePayload(jobId, before, botId:owner, revision:bots?.browser.lanes[owner]?.revision)
-      item.isEnabled = canReorder && TaskMoveDrop.reordered(order, from: jobId, before: before) != nil
-      if !item.isEnabled { item.toolTip = canReorder ? "没有可移动的相邻位置，请核对分页。" : "当前视图无法排序。" }
-      menu.addItem(item)
-    }
+    let epoch = wireController?.interactionEpoch
     let owner = bot?.id
+    let expectedOrder = order
+    let revision = owner.flatMap { bots?.browser.lanes[$0]?.revision }
     let cardVersion = groups[idx].job.cardVersionInt
     let concrete = bots?.executionId(for: jobId)
+
+    func addMove(_ id: String, _ title: String, _ symbol: String, before: String?) {
+      let enabled = canReorder && TaskMoveDrop.reordered(expectedOrder, from: jobId, before: before) != nil
+      menu.addItem(WorkbenchMenuItem(
+        id: "card." + id,
+        title: title,
+        symbol: symbol,
+        enabled: enabled,
+        toolTip: enabled ? nil : (canReorder ? "没有可移动的相邻位置，请核对分页。" : "当前视图无法排序。")
+      ) { [weak self] in
+        guard let self, self.canReorder, let model = self.model, let bots = self.bots, let bot = self.bot,
+              self.isMenuCurrent(epoch), owner == bot.id, revision != nil,
+              revision == bots.browser.lanes[bot.id]?.revision,
+              self.order == expectedOrder,
+              self.idToIndex[jobId] != nil,
+              TaskMoveDrop.reordered(self.order, from: jobId, before: before) != nil
+        else { self?.bots?.staleMenu(); return }
+        bots.moveTask(model, bot.id, jobId, before)
+      })
+    }
+
     func action(_ id: String, _ title: String, _ symbol: String,
                 _ execute: @escaping (BotSlice, SineSession) -> Void) {
-      let item = WorkbenchMenuItem(title:title) { [weak self] in
+      menu.addItem(WorkbenchMenuItem(id: "card." + id, title: title, symbol: symbol) { [weak self] in
         guard let self, let bots = self.bots, let model = self.model,
-              self.wireController?.covered != true, self.wireController?.interactionEpoch == epoch
+              self.isMenuCurrent(epoch)
         else { self?.bots?.staleMenu(); return }
         guard owner == self.bot?.id, let index = self.idToIndex[jobId],
+              self.groups.indices.contains(index),
               self.groups[index].job.cardVersionInt == cardVersion,
               bots.executionId(for: jobId) == concrete
         else { bots.staleMenu(); return }
-        execute(bots,model)
-      }
-      item.identifier = .init("card." + id)
-      item.image = NSImage(systemSymbolName:symbol, accessibilityDescription:nil)
-      menu.addItem(item)
+        execute(bots, model)
+      })
     }
-    action("open", "打开对话", "bubble.left") { bots,model in bots.openClip(model, jobId) }
+
+    action("open", "打开对话", "bubble.left") { bots, model in bots.openClip(model, jobId) }
     if groups[idx].job["trialId"].isEmpty {
-      action("routes", "连线与轮次…", "point.3.connected.trianglepath.dotted") { bots,model in
-        bots.connect(model, sourceId:jobId, targetId:"", targetBot:"")
+      action("routes", "连线与轮次…", "point.3.connected.trianglepath.dotted") { bots, model in
+        bots.connect(model, sourceId: jobId, targetId: "", targetBot: "")
       }
     }
-    action("copy","复制任务卡 ID","doc.on.doc") { _,_ in
+    action("copy", "复制任务卡 ID", "doc.on.doc") { _, _ in
       NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(jobId, forType:.string)
+      NSPasteboard.general.setString(jobId, forType: .string)
     }
     menu.addItem(.separator())
-    add("left","向左移", "arrow.left", before: idx > 0 ? order[idx - 1] : jobId)
-    let rightBefore: String? = idx + 2 < order.count ? order[idx + 2] : nil
+    addMove("left", "向左移", "arrow.left", before: idx > 0 ? expectedOrder[idx - 1] : jobId)
+    let rightBefore: String? = idx + 2 < expectedOrder.count ? expectedOrder[idx + 2] : nil
     // nil is an absolute end-of-track operation. Never infer the adjacent
     // position past the last loaded clip while another page remains.
-    let canStepRight = idx + 1 < order.count && (!more || rightBefore != nil)
-    add("right","向右移", "arrow.right", before: canStepRight ? rightBefore : jobId)
-    add("end","移到末尾", "arrow.right.to.line", before: nil)
+    let canStepRight = idx + 1 < expectedOrder.count && (!more || rightBefore != nil)
+    addMove("right", "向右移", "arrow.right", before: canStepRight ? rightBefore : jobId)
+    addMove("end", "移到末尾", "arrow.right.to.line", before: nil)
     if let bot {
       menu.addItem(.separator())
-      if let group = groups.first(where: { $0.id == jobId }),
-        group.job.isIndependentCard,
-        group.job.cardVersionInt != nil,
+      if groups[idx].job.isIndependentCard,
+        let editVersion = groups[idx].job.cardVersionInt,
         CardDraftChoice.isEligibleBot(bot) {
-        let edit = NSMenuItem(title: "编辑标题与目标…", action: #selector(performEditCard(_:)), keyEquivalent: "")
-        edit.target = self
-        edit.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
-        edit.identifier = .init("card.edit")
-        edit.representedObject = (jobId, group.job.cardVersionInt ?? -1)
-        menu.addItem(edit)
+        menu.addItem(WorkbenchMenuItem(
+          id: "card.edit",
+          title: "编辑标题与目标…",
+          symbol: "pencil"
+        ) { [weak self] in
+          guard let self, let bots = self.bots, let liveBot = self.bot,
+                owner == liveBot.id, CardDraftChoice.isEligibleBot(liveBot),
+                self.isMenuCurrent(epoch),
+                let index = self.idToIndex[jobId], self.groups.indices.contains(index),
+                self.groups[index].job.isIndependentCard,
+                self.groups[index].job.cardVersionInt == editVersion
+          else { self?.bots?.staleMenu(); return }
+          bots.beginEditCard(self.groups[index].job)
+        })
       }
-      menu.addItem(createItem(bot))
+      menu.addItem(createItem(bot, epoch: epoch))
     }
     return menu
-  }
-
-  @objc func performMenuMove(_ sender: NSMenuItem) {
-    guard canReorder, let model, let bots, let bot,
-      let p = sender.representedObject as? MovePayload,
-      currentMenu(sender), p.botId == bot.id, p.revision != nil,
-      p.revision == bots.browser.lanes[bot.id]?.revision, idToIndex[p.sourceId] != nil,
-      TaskMoveDrop.reordered(order, from: p.sourceId, before: p.beforeId) != nil
-    else { bots?.staleMenu(); return }
-    bots.moveTask(model, bot.id, p.sourceId, p.beforeId)
   }
 
   private static func encodeDrag(botId: String, jobId: String) -> String {
