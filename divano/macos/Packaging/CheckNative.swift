@@ -6353,10 +6353,18 @@ import SwiftUI
     preview("j0-0",2,"折叠中")
     precondition(bots.preview != "折叠中")
     bots.layout.collapsed = false
-    bots.settingsPage = "通用"
-    preview("j0-0",2,"设置中")
-    precondition(bots.preview != "设置中" && posted.isEmpty)
-    bots.settingsPage = nil
+    var invalidations = 0
+    let observer = bots.objectWillChange.sink { _ in invalidations += 1 }
+    for _ in 0..<100 {
+      bots.settingsPage = "通用"
+      preview("j0-0",2,"设置中")
+      precondition(bots.preview != "设置中" && posted.isEmpty)
+      bots.settingsPage = "历史记录"
+      precondition(bots.settingsPage == "历史记录")
+      bots.settingsPage = nil
+    }
+    observer.cancel()
+    precondition(invalidations == 0 && bots.target == "j0-0")
     jobs[0]["status"] = "completed"
     jobs[0]["reply"] = "最终回执"
     data["jobs"] = jobs

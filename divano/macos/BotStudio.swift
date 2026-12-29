@@ -135,7 +135,6 @@ private struct StudioWorkspace: View {
   @FocusState private var searching: Bool
   @SineState private var dragging: String?
   @SineState private var gear = WorkbenchMenuController()
-  @SineState private var anchorBotId: String?
   @SineState private var magnifyBase: Int?
   @StateObject private var reorder = TrackReorderController()
   @StateObject private var wires = TaskWireController()
@@ -212,21 +211,21 @@ private struct StudioWorkspace: View {
   var body: some View {
     let project = bots.projectsOpen && model.panel == nil
     let hidden = project || bots.settingsPage != nil
-    ZStack {
-      mainWorkspace
-        .opacity(hidden ? 0 : 1)
-        .allowsHitTesting(!hidden)
-        .accessibilityHidden(hidden)
-      if project {
-        ProjectPanel(model: model, bots: bots)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Ink.page)
-      } else if bots.settingsPage != nil {
-        WorkbenchSettings(model: model, bots: bots)
-      } else {
-        WorkbenchMenuOverlay(controller: gear, bots: bots)
+    mainWorkspace
+      .opacity(hidden ? 0 : 1)
+      .allowsHitTesting(!hidden)
+      .accessibilityHidden(hidden)
+      .overlay {
+        if project {
+          ProjectPanel(model: model, bots: bots)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Ink.page)
+        } else if bots.settingsPage != nil {
+          WorkbenchSettings(model: model, bots: bots)
+        } else {
+          WorkbenchMenuOverlay(controller: gear, bots: bots)
+        }
       }
-    }
   }
 
   private var mainWorkspace: some View {
@@ -330,9 +329,9 @@ private struct StudioWorkspace: View {
             }
             .onChange(of: bots.settingsPage) { oldValue, newValue in
               if oldValue == nil && newValue != nil {
-                anchorBotId = bots.selectedBot.isEmpty ? selection?.id : bots.selectedBot
+                gear.anchorBotId = bots.selectedBot.isEmpty ? selection?.id : bots.selectedBot
               } else if oldValue != nil && newValue == nil,
-                let id = anchorBotId,
+                let id = gear.anchorBotId,
                 !id.isEmpty,
                 tracks.contains(where: { $0.id == id })
               {
@@ -477,6 +476,7 @@ private struct StudioWorkspace: View {
 // Only the overlay observes the open state. No transient AppKit window or
 // ordering transition stands between the first layout and a quick second click.
 @MainActor final class WorkbenchMenuController: ObservableObject {
+  var anchorBotId: String?
   @Published private(set) var isOpen = false
   private(set) weak var window: NSWindow?
   private var escapeMonitor: Any?

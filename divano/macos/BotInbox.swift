@@ -6,6 +6,11 @@ import SwiftUI
   @Published var text = ""
 }
 
+// Opening settings must not invalidate every task, composer and inbox observer.
+@MainActor @Observable final class WorkbenchSettingsNavigation {
+  var page: String?
+}
+
 @MainActor final class BotSlice: ObservableObject {
   // Both readers observe exactly one replacement per cursor, including on disconnect.
   let remote = RemotePairing()
@@ -214,7 +219,11 @@ import SwiftUI
   let layout = WorkbenchLayout()
   let composer = WorkbenchDrafts()
   @Published var browser = TrackBrowser() { didSet { trackVersion &+= 1 } }
-  @Published var settingsPage: String?
+  private let settingsNavigation = WorkbenchSettingsNavigation()
+  var settingsPage: String? {
+    get { settingsNavigation.page }
+    set { settingsNavigation.page = newValue }
+  }
   @Published var creating = false
   @Published var cardCreatorOpen = false
   @Published var cardCreatorBotId = ""
