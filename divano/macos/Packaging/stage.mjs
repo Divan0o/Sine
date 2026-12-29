@@ -141,7 +141,7 @@ for (const [source, binary] of [
       "-Wall",
       "-Wextra",
       "-Werror",
-      ...(binary === "SineAgent" ? ["-framework","Security","-framework","CoreFoundation"] : []),
+      ...(binary === "SineAgent" ? ["-framework", "Security", "-framework", "CoreFoundation"] : []),
       NodePath.join(root, "divano/macos/Packaging", source),
       "-o",
       NodePath.join(contents, "MacOS", binary),

@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -436,7 +437,7 @@ NodeTest.test(
 NodeTest.test(
   "ImageIO and desktop file sanitization produce daemon-compatible immutable bytes",
   {
-    skip: process.platform !== "darwin",
+    skip: NodeOS.type() !== "Darwin",
   },
   async (t) => {
     const { execFileSync } = await import("node:child_process");

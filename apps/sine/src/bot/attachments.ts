@@ -1,7 +1,6 @@
 import { NodeCrypto } from "./platform.ts";
 import {
   exact,
-  hash,
   invalid,
   localError,
   need,
@@ -196,7 +195,7 @@ function checkName(raw: unknown, mime: string): string {
       !raw.startsWith(".") &&
       !raw.endsWith(".") &&
       !raw.includes("..") &&
-      !/[\/\\:\x00-\x1f\x7f\p{Cf}]/u.test(raw),
+      !/[/\\:\x00-\x1f\x7f\p{Cf}]/u.test(raw),
     unsafe,
   );
   const lower = raw.normalize("NFKC").toLowerCase();

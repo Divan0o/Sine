@@ -36,7 +36,7 @@ function referenceRouteViews(s) {
     });
 }
 
-function insertJob(s, botId, status, now, rootId = undefined) {
+function insertJob(s, botId, status, now, rootId) {
   const id = uuid();
   s.run(
     `INSERT INTO job_runs(job_id,bot_id,root_job_id,thread_id,trigger_source,status,title,input_prompt,
