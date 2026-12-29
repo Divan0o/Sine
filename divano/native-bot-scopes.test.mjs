@@ -389,3 +389,98 @@ NodeTest.test(
     }
   },
 );
+
+NodeTest.test(
+  "route edits return the correct post-commit projection even with a nonresponsive catalog and a thousand edges",
+  async (t) => {
+    const { fixture, settings, botRpcFixture } = await import("./bot-fixture.mjs");
+    const { createReceiver } = await import("../apps/sine/src/bot/cards.ts");
+    const { configureTrigger, previewTriggerChange } =
+      await import("../apps/sine/src/bot/forms.ts");
+    const f = fixture(t),
+      engine = f.engine(),
+      s = engine.s;
+    const targetBot = engine.configure({ ...settings, name: "接收", slug: "inbox" });
+    const sourceId = f.run(),
+      targetId = createReceiver(s, targetBot, "对照", "");
+    const initial = { sourceId, targetId, mode: "manual", autoSubmit: false };
+    const edgeId = configureTrigger(engine, initial);
+    let discoveries = 0;
+    const call = await botRpcFixture(engine, () => {
+      discoveries++;
+      throw new Error("catalog stalled");
+    });
+    const events = [];
+    const c = {
+      extra: new Set(),
+      emit(name, value) {
+        events.push({ name, value });
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe() {
+          return () => {};
+        },
+        request(method, input) {
+          return call(method, input, desktopSession(fullDesktopScopes), true);
+        },
+      },
+    };
+    const count = process.env.SINE_TRIGGER_BENCH === "1" ? 100 : 2;
+    await openBots(c);
+    try {
+      let revision = 1;
+      for (const edges of [1, 1000]) {
+        if (edges === 1000) {
+          s.tx(() => {
+            const insert = s.db.prepare(
+              "INSERT INTO card_edges(edge_id,source_id,target_id,mode,enabled,revision,auto_submit,source_gen,target_gen) VALUES(?,?,?,'manual',1,1,0,1,1)",
+            );
+            for (let i = 1; i < edges; i++) {
+              const left = createReceiver(s, f.botId, "源" + i, ""),
+                right = createReceiver(s, targetBot, "收" + i, "");
+              insert.run(NodeCrypto.randomUUID(), left, right);
+            }
+          });
+        }
+        const preview = [],
+          writes = [];
+        for (let i = 0; i < count; i++) {
+          events.length = 0;
+          const requestId = NodeCrypto.randomUUID(),
+            input = { ...initial, mode: i % 2 === 0 ? "auto" : "manual", edgeId, revision };
+          const now = performance.now();
+          const impact = previewTriggerChange(s, input);
+          const start = performance.now();
+          preview.push(start - now);
+          await handleBot(c, {
+            method: "workbench.configureTrigger",
+            requestId,
+            ...input,
+            expectedImpact: impact.digest,
+          });
+          const receipt = events.find(({ name }) => name === "botResult").value,
+            projection = events.findLast(({ name }) => name === "botInbox").value;
+          NodeAssert.equal(receipt.requestId, requestId);
+          NodeAssert.equal(receipt.writeState, "committed");
+          NodeAssert.equal(receipt.projectionSeq, projection.projectionSeq);
+          NodeAssert.equal(projection.routes.length, edges);
+          const route = projection.routes.find((row) => row.id === edgeId);
+          NodeAssert.equal(route.mode, input.mode);
+          NodeAssert.equal(route.revision, ++revision);
+          writes.push(performance.now() - start);
+        }
+        if (count === 100) {
+          const sorted = writes.toSorted((a, b) => a - b);
+          t.diagnostic(JSON.stringify({ edges, preview, writes, p95: sorted[94] }));
+          NodeAssert.ok(sorted[94] <= (edges === 1 ? 150 : 250));
+          if (edges === 1) NodeAssert.ok(sorted[99] <= 500);
+        }
+      }
+      NodeAssert.equal(discoveries, 0);
+      NodeAssert.equal(f.sent.length, 0);
+    } finally {
+      for (const dispose of c.extra) dispose();
+    }
+  },
+);

@@ -933,3 +933,43 @@ NodeTest.test(
     NodeAssert.equal(e.s.get("SELECT count(*) n FROM card_edges").n, 1);
   },
 );
+
+NodeTest.test(
+  "a pending human approval cannot resume after revoke or shutdown interrupts provider discovery",
+  async (t) => {
+    for (const shutdown of [false, true]) {
+      const started = Promise.withResolvers(),
+        rest = Promise.withResolvers();
+      const { f, e, allow, call, manage } = setup(t, async (signal) => {
+        started.resolve(signal);
+        await rest.promise;
+      });
+      const id = await allow(["read", "create"], [f.botId], 2);
+      const req = await call("create_bot", {
+        name: "待核对",
+        key: NodeCrypto.randomUUID(),
+        role: "standard",
+        provider: "codex",
+        model: "test",
+        waveform: "sine",
+        color: "#727272",
+      });
+      const approval = manage("resolve", { id: req.id, approve: true });
+      const signal = await started.promise;
+      try {
+        const status = shutdown
+          ? await manage("enable", { enabled: false })
+          : await manage("revoke", { id });
+        NodeAssert.equal(signal.aborted, true);
+        NodeAssert.equal(
+          status.sessions.some((item) => item.id === id),
+          false,
+        );
+      } finally {
+        rest.resolve();
+      }
+      await NodeAssert.rejects(approval);
+      NodeAssert.equal(e.s.get("SELECT count(*) n FROM bots").n, 1);
+    }
+  },
+);
