@@ -250,7 +250,7 @@ export function botHandlers(
       "workbench.proposePatch": (p) =>
         run("workbench.proposePatch", (e, signal) => proposeWorkerPatch(e, p, signal)),
       "workbench.configureTrigger": (p) =>
-        run("workbench.configureTrigger", (e) => configureTrigger(e, p)),
+        run("workbench.configureTrigger", (e) => configureTrigger(e, p), false),
       "workbench.submitForm": (p) =>
         run("workbench.submitForm", (e, signal) => submitLive(e, p, signal)),
       "workbench.resolveForm": (p) =>

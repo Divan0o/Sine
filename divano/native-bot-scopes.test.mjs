@@ -336,3 +336,66 @@ NodeTest.test(
     NodeAssert.ok(permitIndex > 0 && refreshIndex > permitIndex);
   },
 );
+
+NodeTest.test(
+  "real bot RPC checks the desktop scope before choosing live provider discovery",
+  async (t) => {
+    const { sdkRequire } = await import("./macos/Packaging/bundle-agent.mjs");
+    const sdk = sdkRequire(NodePath.resolve(here, ".."));
+    const Effect = await import(sdk.resolve("effect/Effect"));
+    const { SineBotRpcGroup } = await import("../packages/contracts/src/sineBot.ts");
+    const { botHandlers } = await import("../apps/sine/src/bot/rpc.ts");
+    const { fixture, settings } = await import("./bot-fixture.mjs");
+    const f = fixture(t);
+    const engine = f.engine();
+    const sourceId = f.run();
+    const botId = engine.configure({ ...settings, name: "接收", slug: "receive" });
+    let refreshes = 0;
+    const service = { engine, refresh: Effect.sync(() => ++refreshes) };
+    const call = (method, input, scopes = fullDesktopScopes, local = true) =>
+      Effect.runPromise(
+        SineBotRpcGroup.accessHandler(method).pipe(
+          Effect.flatMap((handle) => handle(input, {})),
+          Effect.provide(botHandlers(service, desktopSession(scopes), local)),
+        ),
+      );
+    const setup = { sourceId, botId, label: "接收卡", mode: "manual", autoSubmit: false };
+    const method = "workbench.configureTrigger";
+    NodeAssert.equal((await call(method, setup, baseScopes)).ok, false);
+    NodeAssert.equal((await call(method, setup, fullDesktopScopes, false)).ok, false);
+    NodeAssert.equal(refreshes, 0);
+    const result = await call(method, setup);
+    NodeAssert.equal(result.ok, true);
+    const targetId = engine.s.get(
+      "SELECT target_id FROM card_edges WHERE edge_id=?",
+      result.id,
+    ).target_id;
+    for (const [i, mode] of ["auto", "manual", "remove"].entries()) {
+      const edit = {
+        sourceId,
+        targetId,
+        mode,
+        edgeId: result.id,
+        revision: i + 1,
+        autoSubmit: false,
+      };
+      NodeAssert.equal((await call(method, edit)).ok, true);
+      NodeAssert.equal((await call(method, edit)).ok, false);
+    }
+    NodeAssert.equal(refreshes, 0);
+    NodeAssert.equal(f.sent.length, 0);
+    const decision = { ticketId: NodeCrypto.randomUUID(), decision: "reject" };
+    await call("approvals.decide", decision);
+    NodeAssert.equal(refreshes, 0);
+    for (const op of [
+      "workbench.submitForm",
+      "workbench.resolveForm",
+      "workbench.retryForm",
+      "approvals.decide",
+    ]) {
+      const before = refreshes;
+      await call(op, { ...decision, decision: "approve" });
+      NodeAssert.equal(refreshes, before + 1, op);
+    }
+  },
+);
