@@ -76,7 +76,7 @@ struct BotStudio: View {
       .font(.system(size: 13))
       .background(StudioInk.desk)
       .tint(StudioInk.accent)
-      .sheet(isPresented: $bots.collaborationOpen) {
+      .sheet(isPresented: $bots.collaborationOpen, onDismiss: { bots.panelDismissed(model, wires:true) }) {
         TaskCollaboration(model:model,bots:bots)
       }
       .sheet(isPresented: $bots.creating) {
@@ -402,12 +402,12 @@ private struct StudioWorkspace: View {
       .frame(height: 28)
       .background(Ink.chip, in: RoundedRectangle(cornerRadius: 7))
 
-      Button { bots.openProject(model, root: bots.projects.first?.id ?? "") } label: {
-        Image(systemName: "square.stack.3d.up")
+      Button { bots.openRecentProject(model) } label: {
+        Label("项目", systemImage:"square.stack.3d.up")
       }.buttonStyle(QuietButton(pad: 6)).help("项目协作").accessibilityLabel("项目协作")
       Button {
         bots.connect(model,sourceId:bots.target,targetId:"",targetBot:"")
-      } label: { Label("协作",systemImage:"point.3.connected.trianglepath.dotted") }
+      } label: { Label("任务连线",systemImage:"point.3.connected.trianglepath.dotted") }
       .buttonStyle(QuietButton(pad:6)).help("任务连线、递交表单与轮次")
       .accessibilityIdentifier("collaboration")
       DensityButtons(layout: layout, zoom: layout.zoom)

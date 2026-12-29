@@ -110,7 +110,6 @@ struct TaskCollaboration: View {
 
   @SineState private var operation: FormOperation?
   @SineState private var reviewKeys = false
-  @SineState private var pendingRelease: CollabKeyStore.Entry?
   private var canWrite: Bool {
     onlineReady && !bots.busy && !bots.formsWaiting && operation?.state != .sending && operation?.state != .syncing
   }
@@ -1100,8 +1099,7 @@ struct TaskCollaboration: View {
             .foregroundStyle(Ink.sub)
           Spacer(minLength: 4)
           Button("打开项目…") {
-            bots.openProject(model, root: route["projectId"])
-            dismiss()
+            bots.openProject(model, root: route["projectId"],anchor:route["targetJobId"])
           }
           .buttonStyle(QuietButton(pad: 5))
         } else if isRemoved {
@@ -2118,37 +2116,8 @@ struct TaskCollaboration: View {
     return parts.joined(separator: "\n")
   }
 
-  @ViewBuilder private var pendingRequests: some View {
-    let entries = CollabKeyStore.entries
-    if !entries.isEmpty {
-      DisclosureGroup("待核对请求（\(entries.count)）", isExpanded: $reviewKeys) {
-        Text("上次操作可能已保存。先刷新核对连线、轮次或项目。清除记录不会撤销服务端操作。")
-          .font(.caption).foregroundStyle(Ink.sub)
-        ScrollView {
-          LazyVStack {
-            ForEach(entries) { item in
-              HStack {
-                Text(verbatim:item.label)
-                Spacer()
-                Button("已核对…") { pendingRelease = item }.disabled(!canWrite)
-              }
-            }
-          }
-        }.frame(maxHeight:120)
-      }
-      .padding(.horizontal,14)
-      .confirmationDialog("确认放弃原请求保护？", isPresented: Binding(
-        get: { pendingRelease != nil }, set: { if !$0 { pendingRelease = nil } }
-      ), titleVisibility: .visible, presenting: pendingRelease) { entry in
-        Button("已核对，允许再次新建或提交",role:.destructive) {
-          guard canWrite else { return }
-          entry.finish(committed:true)
-          bots.invalidateProjectPreview()
-          notice = "已解除该条保护。再次提交可能产生新的卡或轮次。"
-        }
-        Button("取消",role:.cancel) {}
-      } message: { entry in Text(verbatim:entry.label + " · 清除后重复提交可能造成重复任务。") }
-    }
+  private var pendingRequests: some View {
+    PendingCollabRequests(bots:bots,entries:CollabKeyStore.entries,canWrite:canWrite,reviewKeys:$reviewKeys)
   }
 
   private func sendTrigger(_ payload: DeskObject) {
@@ -2729,11 +2698,12 @@ private struct CollabTaskPicker: View {
 // MARK: - Persisted UUID Idempotency Keys
 
 @MainActor enum CollabKeyStore {
+  static let decisionBucket = "sine.collab.projectDecisions.v1"
   static let projectBucket = "sine.collab.projectKeys.v1"
   static let submitBucket = "sine.collab.submitKeys.v1"
   static let retryBucket = "sine.collab.retryKeys.v1"
   static let receiverBucket = "sine.collab.receivers.v1"
-  private static let names = [projectBucket:"项目", submitBucket:"提交", retryBucket:"重试", receiverBucket:"新建收件卡"]
+  private static let names = [decisionBucket:"项目决定", projectBucket:"项目", submitBucket:"提交", retryBucket:"重试", receiverBucket:"新建收件卡"]
   @Observable final class Cache {
     var version = 0
     @ObservationIgnored var snapshot: [Entry]?
@@ -2750,7 +2720,11 @@ private struct CollabTaskPicker: View {
     let bucket, slot, key: String
     let fresh: Bool
     var id: String { bucket + "/" + slot }
-    @MainActor var label: String { (names[bucket] ?? "请求") + " · " + String(slot.prefix(12)) }
+    @MainActor var label: String {
+      let action = bucket == decisionBucket ? slot.split(separator:".").last.map(String.init) : nil
+      let title = action.flatMap(ProjectAction.title) ?? names[bucket] ?? "请求"
+      return title + " · " + String(slot.prefix(12))
+    }
 
     // An unsent retry says nothing about the original attempt.
     @MainActor func finish(committed: Bool) {
@@ -2789,7 +2763,7 @@ private struct CollabTaskPicker: View {
       return Entry(bucket:bucket,slot:slot,key:existing,fresh:false)
     }
     var dict = defaults.dictionary(forKey: bucket) ?? [:]
-    guard dict.count < (bucket == projectBucket ? 32 : 128), dict[slot] == nil else { return nil }
+    guard dict.count < (bucket == projectBucket || bucket == decisionBucket ? 32 : 128), dict[slot] == nil else { return nil }
     let key = proposed ?? UUID().uuidString.lowercased()
     dict[slot] = key
     defaults.set(dict,forKey:bucket)
@@ -2801,4 +2775,44 @@ private struct CollabTaskPicker: View {
     let slot = Data(SHA256.hash(data:bytes)).base64EncodedString()
     return reserve(bucket:receiverBucket,slot:slot)
   }
+}
+
+struct PendingCollabRequests: View {
+  let bots: BotSlice
+  let entries: [CollabKeyStore.Entry]
+  let canWrite: Bool
+  @Binding var reviewKeys: Bool
+  @SineState private var pendingRelease: CollabKeyStore.Entry?
+  var body: some View {
+    if !entries.isEmpty {
+      DisclosureGroup("待核对请求（\(entries.count)）", isExpanded: $reviewKeys) {
+        Text("上次操作可能已保存。先刷新核对连线、轮次或项目。清除记录不会撤销服务端操作。")
+          .font(.caption).foregroundStyle(Ink.sub)
+        ScrollView {
+          LazyVStack {
+            ForEach(entries) { item in
+              HStack {
+                Text(verbatim:item.label)
+                Spacer()
+                Button("已核对…") { pendingRelease = item }.disabled(!canWrite)
+              }
+            }
+          }
+        }.frame(maxHeight:120)
+      }
+      .padding(.horizontal,14)
+      .confirmationDialog("确认放弃原请求保护？", isPresented: Binding(
+        get: { pendingRelease != nil }, set: { if !$0 { pendingRelease = nil } }
+      ), titleVisibility: .visible, presenting: pendingRelease) { entry in
+        Button("已核对，允许再次新建或提交",role:.destructive) {
+          guard canWrite else { return }
+          entry.finish(committed:true)
+          bots.invalidateProjectPreview()
+
+        }
+        Button("取消",role:.cancel) {}
+      } message: { entry in Text(verbatim:entry.label + " · 清除后重复提交可能造成重复任务。") }
+    }
+  }
+
 }

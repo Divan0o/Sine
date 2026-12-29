@@ -1,277 +1,428 @@
 import AppKit
 import SwiftUI
 
-/// The rack and Needs You share the same cursor. Only the visible project loads its detail.
-struct ProjectPanel: View {
-  let model: SineSession
-  @ObservedObject var bots: BotSlice
-
-  var body: some View {
-    VStack(spacing: 12) {
-      HStack {
-        Label("项目协作", systemImage: "square.stack.3d.up").font(.headline)
-        Spacer()
-        if bots.busy { ProgressView().controlSize(.small) }
-        Button("返回") { bots.projectsOpen = false }
-          .keyboardShortcut(.cancelAction).accessibilityIdentifier("closeProjectPanel")
-      }
-      if !bots.issue.isEmpty { Text(verbatim: bots.issue).foregroundStyle(Ink.warning) }
-      Divider()
-      HStack(alignment: .top, spacing: 14) {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 10) {
-            Button { bots.showProject(model, root: "") } label: {
-              Label("新项目", systemImage: "plus")
-            }.buttonStyle(QuietButton())
-            ForEach(bots.projects) { p in
-              Button { bots.showProject(model, root: p.id) } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                  Text(verbatim: p["goal"]).lineLimit(2)
-                  Text(p.flag("paused") ? "已暂停" : p["stage"]).font(.caption).foregroundStyle(Ink.sub)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                  .background(p.id == bots.projectRoot ? Ink.chip : .clear, in: RoundedRectangle(cornerRadius: 7))
-              }.buttonStyle(.plain)
-            }
-          }
-        }.frame(width: 162)
-        Divider()
-        if bots.projectRoot.isEmpty {
-          NewProject(model: model, bots: bots)
-        } else {
-          ProjectReader(model: model, bots: bots, root: bots.projectRoot, panel: true).id(bots.projectRoot)
-        }
-      }
-    }.padding(18).frame(maxWidth: 780, minHeight: 420, maxHeight: 600)
-      .onDisappear { bots.clearProject(bots.projectRoot) }
-  }
-}
-
 func validProjectGoal(_ goal: String) -> Bool {
   let value = goal.trimmed
   return !value.isEmpty && value.utf16.count <= 480
 }
 
-private struct NewProject: View {
-  let model: SineSession
-  @ObservedObject var bots: BotSlice
-  @SineState private var owner = ""
-  @SineState private var reviewer = ""
-  @SineState private var goal = ""
-  @SineState private var repo = ""
-  @SineState private var check = "test"
-  @SineState private var auto = false
-  @SineState private var selected = [String: String]()
-
-  private var active: [SineItem] {
-    bots.bots.filter { $0["status"] == "active" && (repo.isEmpty || $0.trackGate != .read) }
-  }
-  private var authors: [SineItem] { active.filter { $0["role"] == "worker" && selected[$0.id] != nil } }
-  private func files(_ id: String) -> [String] {
-    repo.isEmpty ? [] : (selected[id] ?? "").components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }
-  }
-  private func pickFolder() {
-    let dialog = NSOpenPanel()
-    dialog.canChooseDirectories = true
-    dialog.canChooseFiles = false
-    dialog.allowsMultipleSelection = false
-    dialog.prompt = "选定仓库"
-    if dialog.runModal() == .OK, let url = dialog.url {
-      repo = url.path
-      selected.removeAll()
-    }
-  }
-  private var draft: DeskObject {
-    let team: [DeskObject] = authors.map { ["botId": $0.id, "files": files($0.id)] }
-    return ["botId": owner, "goal": goal.trimmed,
-      "repo": repo, "check": check, "reviewerId": reviewer, "auto": auto, "workers": team]
-  }
-
-  var body: some View {
-    let leads = active.filter { $0["role"] == "standard" }
-    let workers = active.filter { $0["role"] == "worker" }
-    let reviewers = workers.filter { selected[$0.id] == nil }
-    ScrollView {
-      VStack(alignment: .leading, spacing: 13) {
-        Picker("总控", selection: $owner) {
-          Text("选择普通 Bot").tag("")
-          ForEach(leads) { b in Text(verbatim: b["name"]).tag(b.id) }
-        }
-        TextField("项目目标与验收条件", text: $goal, axis: .vertical).lineLimit(2...5)
-        HStack {
-          Button(repo.isEmpty ? "选择 Git 仓库…" : URL(fileURLWithPath: repo).lastPathComponent) { pickFolder() }
-          if !repo.isEmpty {
-            Picker("隔离检查", selection: $check) {
-              Text("测试").tag("test")
-              Text("静态检查").tag("lint")
-              Text("构建").tag("build")
-            }
-            Button("改为文本") { repo = ""; selected.removeAll() }
-          } else { Text("文本协作").foregroundStyle(Ink.sub) }
-        }
-        Divider()
-        Text("执行 Worker · 选 1–3 名，另留一名独立评审").fontWeight(.medium)
-        if !repo.isEmpty {
-          Text("仅限已有文本文件，每行一个仓库相对路径。各人分工不得重叠，合计最多 8 个文件。")
-            .font(.caption).foregroundStyle(Ink.sub)
-        }
-        ForEach(selected.keys.filter { id in !workers.contains { $0.id == id } }.sorted(), id: \.self) { id in
-          HStack {
-            Text("已选 Worker 暂不可用，请重新选择。")
-            Button("移除失效成员") {
-              selected[id] = nil
-              bots.invalidateProjectPreview()
-            }
-          }
-        }
-        ForEach(workers) { b in
-          Toggle(b["name"] + (b.count("armed") == 1 ? " · ARM" : " · 手动接收"),
-            isOn: Binding(get: { selected[b.id] != nil }, set: { selected[b.id] = $0 ? "" : nil }))
-            .disabled(b.id == reviewer || (selected.count >= 3 && selected[b.id] == nil))
-          if selected[b.id] != nil && !repo.isEmpty {
-            TextField("相对路径", text: Binding(get: { selected[b.id] ?? "" }, set: { selected[b.id] = $0 }),
-              axis: .vertical).lineLimit(1...8)
-          }
-        }
-        Picker("独立评审", selection: $reviewer) {
-          Text("选择其他 Worker").tag("")
-          ForEach(reviewers) { b in Text(verbatim: b["name"]).tag(b.id) }
-        }
-        Toggle("确认计划后允许自动接收与一次 P1 定向整改", isOn: $auto)
-        Text("自动接收还需开启对应 ARM。规划、执行和评审每次外发仍需批准。应用补丁、检查与合并分别审批。")
-          .font(.caption).foregroundStyle(Ink.sub)
-        terms(leads, reviewers)
-      }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
-    }.onAppear { if leads.contains(where: { $0.id == bots.selectedBot }) { owner = bots.selectedBot } }
-  }
-
-  @ViewBuilder private func terms(_ leads: [SineItem], _ reviewers: [SineItem]) -> some View {
-    let n = authors.count
-    let fixed = repo.isEmpty ? 1 : 2
-    let budget = leads.first(where: { $0.id == owner })?.count("fanout") ?? 0
-    let valid = leads.contains(where: { $0.id == owner }) && n > 0 && selected.count == n && reviewers.contains(where: { $0.id == reviewer })
-    if valid {
-      Text("首轮外发 \(n + 2) 次 · 子任务预算 \(budget) · 首轮 \(n + fixed) · 单人整改累计 \(n + 2 * fixed + 1) · 全员整改累计 \(2 * (n + fixed))")
-        .font(.callout).fontWeight(.medium)
-      if budget < n + fixed { Text("总控预算不足，无法开始。").foregroundStyle(Ink.warning) }
-    }
-    let ready = bots.preflight(for: draft)
-    if let ready {
-      if !repo.isEmpty {
-        Text(verbatim: "目标分支 " + ready["branch"] + " · 基线 " + ready["baseLabel"] + " · 材料 \(ready.count("bytes")) 字节")
-          .fontWeight(.medium).textSelection(.enabled)
-      }
-      Text("评审共 3,500 个 UTF-16 单位，固定预留 \(ready.count("reviewFixed"))。首轮每人建议最多 \(ready.count("reviewChars"))，含证据标记。")
-        .font(.callout)
-      Text("整改历史最多预留 \(ready.count("reviewReserve"))，按上限每人余 \(ready.count("reviewAfterRepair"))。确认分工和整改时按实际长度重算。")
-        .font(.callout)
-      Text("预检完成 · 首轮外发 \(ready.count("sends")) 次，需 \(ready.count("first")) 个子任务。创建后仍须逐次审批。")
-        .font(.callout)
-    }
-    Button(ready == nil ? "本机预检 · 不外发" : "申请规划 · Needs You") {
-      bots.send(model, "workbench.startProject", draft)
-    }
-      .buttonStyle(QuietButton(prominent: true))
-      .disabled(!valid || budget < n + fixed || (ready.map { $0.count("first") > $0.count("limit") } ?? false) || !validProjectGoal(goal) ||
-        (!repo.isEmpty && authors.contains(where: { files($0.id).isEmpty })) || bots.busy)
+enum ProjectColumns: Int {
+  case compact = 1
+  case split, full
+  static func fit(_ width: CGFloat, scale: CGFloat, previous: Self? = nil) -> Self {
+    let minimum = 460 * scale
+    let wide = max(1100, minimum + 246 + 298 + 84)
+    let split = max(980, minimum + 246 + 62)
+    if width >= wide - (previous == .full ? 6 : 0) { return .full }
+    if width >= split - (previous == .compact || previous == nil ? 0 : 6) { return .split }
+    return .compact
   }
 }
 
-struct ProjectReader: View {
-  let model: SineSession
+/// One host for the entire window. Resizing changes column visibility, not the current request.
+struct ProjectPanel: View {
+  @ObservedObject var model: SineSession
   @ObservedObject var bots: BotSlice
-  let root: String
-  var panel = false
-  @SineState private var cancel = false
-  private var summary: SineItem? { bots.projects.first { $0.id == root } }
-  private var visible: Bool { panel == bots.projectsOpen }
-  private func decide(_ p: SineItem, _ choice: String) {
-    let op = choice == "confirm" ? "confirmPlan" : ["pause","resume","cancel"].contains(choice) ? "setProjectState" : "resolveProject"
-    bots.send(model, "workbench." + op, ["root": root, "key": UUID().uuidString.lowercased(),
-      "revision": p.count("revision"), "choice": choice])
-  }
+  @SineState private var previous: ProjectColumns?
+  @SineState private var browse = false
+  @SineState private var reviewing = false
+  @SineState private var section = ProjectSection.progress
+  @SineState private var older = false
+  @SineState private var expanded = Set<String>()
+  @SineState private var anchor: String?
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 12) {
-        let p = bots.projectDetail
-        if visible && p.id == root && p.count("revision") >= (summary?.count("revision") ?? 0) {
-          detail(p)
-        } else if visible {
-          Button("重新读取项目") { bots.showProject(model, root: root) }
+    GeometryReader { box in
+      let mode = ProjectColumns.fit(box.size.width, scale: model.scale, previous: previous)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          if mode == .compact {
+            Button(browse ? "返回项目" : "项目列表") { browse.toggle() }
+          } else {
+            Label("项目协作", systemImage: "square.stack.3d.up").font(.headline)
+          }
+          Spacer()
+          if bots.creatingProject || bots.projectIsReading { ProgressView().controlSize(.small) }
+          Button {
+            select("")
+          } label: {
+            Label("新建项目", systemImage: "plus")
+          }
+          .buttonStyle(QuietButton()).accessibilityIdentifier("newProject")
+          Button("返回") {
+            if browse { browse = false } else { bots.closeProject(model) }
+          }.keyboardShortcut(bots.projectsOpen ? .cancelAction : nil).accessibilityIdentifier(
+            "closeProjectPanel")
         }
-      }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+        if !bots.issue.isEmpty || !bots.projectSync.isEmpty {
+          HStack {
+            Text(verbatim: bots.projectSync.isEmpty ? bots.issue : "已提交，页面同步中。").foregroundStyle(
+              Ink.warning
+            ).lineLimit(2)
+            Button("重新同步") { bots.send(model, "refresh") }.disabled(!model.online)
+          }
+        }
+        PendingCollabRequests(
+          bots: bots, entries: bots.pendingProjectEntries,
+          canWrite: model.online && !model.isAwaitingReconnectState
+            && !model.isAuthorizingOrConfirming && !bots.busy && !bots.formsWaiting
+            && bots.projectSync.isEmpty, reviewKeys: $reviewing)
+        Divider()
+        HStack(alignment: .top, spacing: 12) {
+          if mode != .compact || browse {
+            projectList.frame(
+              width: mode == .compact ? nil : min(246, max(204, box.size.width * 0.2)))
+          }
+          if mode != .compact { Divider() }
+          if mode != .compact || !browse {
+            ProjectWorkspace(
+              model: model, bots: bots, wide: mode == .full,
+              section: $section, older: $older, expanded: $expanded, anchor: $anchor)
+          }
+        }
+      }
+      .padding(.horizontal, 16).padding(.vertical, 12)
+      .font(.system(size: 13 * model.scale))
+      .background(Ink.page)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .onChange(of: mode, initial: true) { _, next in
+        previous = next
+        if next != .compact { browse = false }
+      }
+      .onChange(of: bots.projectsOpen) { _, open in
+        if !open {
+          browse = false
+          reviewing = false
+        }
+      }
+      .onChange(of: bots.projectRoot) { _, _ in
+        section = .progress
+        older = false
+        expanded.removeAll()
+        anchor = nil
+      }
     }
-    .onAppear { if visible && bots.projectDetail.id != root { bots.showProject(model, root: root) } }
-    .onChange(of: bots.projectsOpen) { _, open in
-      if !panel && !open { bots.showProject(model, root: root) }
-    }
-    .onDisappear { if !panel { bots.clearProject(root) } }
   }
 
-  @ViewBuilder private func detail(_ p: SineItem) -> some View {
-    let rows = p.items("rows")
-    let ids = Set(rows.map { $0["job"] })
-    Text(p.flag("paused") ? "项目已暂停" : p["stage"]).font(.headline)
-    Text("第 \(p.count("round")) 轮 · 已收 \(p.count("received"))/\(p.count("total")) · 子任务 \(p.count("used"))/\(p.count("budget")) · 执行中 \(rows.filter { $0["status"] == "running" }.count)")
-      .font(.callout).foregroundStyle(Ink.sub)
-    if !p["issue"].isEmpty { Text(verbatim: p["issue"]).foregroundStyle(Ink.warning) }
-    if panel && p["state"] == "attention" && p["action"].isEmpty && !p["issue"].isEmpty {
-      Button("调整范围并新建项目…") { bots.showProject(model, root: "") }
-      Text("原项目与证据保留。新项目需要重新预检和审批。").font(.caption).foregroundStyle(Ink.sub)
-    }
-    controls(p)
-    Divider()
-    Text("计划").fontWeight(.semibold)
-    Text(verbatim: p["plan"]).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-    Divider()
-    Text("结果与轮次").fontWeight(.semibold)
-    ForEach(Array(rows.enumerated()), id: \.offset) { _, step in
-      row(step, paused: p.flag("paused"))
-    }
-    if !p.items("notes").isEmpty {
-      Text("评审与问题").fontWeight(.semibold)
-      ForEach(Array(p.items("notes").enumerated()), id: \.offset) { _, note in
-        Text(verbatim: "第 \(note.count("round")) 轮 · " + note["issue"] + " · " + note["severity"] + "\n" + note["finding"])
-          .textSelection(.enabled)
-      }
-    }
-    ForEach(bots.tickets.filter { ids.contains($0["jobId"]) }) { ticket in
-      BotApprovalCard(model: model, bots: bots, ticket: ticket)
-    }
+  private func select(_ root: String) {
+    browse = false
+    bots.showProject(model, root: root)
   }
-  @ViewBuilder private func controls(_ p: SineItem) -> some View {
-    let labels = ["confirm":"确认计划与分工","repair":"申请整改","reissue":"重开合并票","retry":"重新申请外发","release":"回收已核验工作区"]
-    HStack {
-      if let title = labels[p["action"]] {
-        Button(title) { decide(p, p["action"]) }.buttonStyle(QuietButton(prominent: true))
+  private var projectList: some View {
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 6) {
+        Text("最近项目").font(.caption.bold()).foregroundStyle(Ink.sub)
+        if bots.projects.isEmpty { Text("暂无项目，填写目标开始协作。").foregroundStyle(Ink.sub) }
+        ForEach(bots.projects) { item in
+          Button {
+            select(item.id)
+          } label: {
+            VStack(alignment: .leading, spacing: 6) {
+              Text(verbatim: item["goal"]).lineLimit(2)
+              Text(item.flag("paused") ? "已暂停" : item["stage"]).font(.caption).foregroundStyle(
+                Ink.sub)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+              .background(
+                item.id == bots.projectRoot ? Ink.chip : .clear,
+                in: RoundedRectangle(cornerRadius: 8)
+              )
+              .contentShape(Rectangle())
+          }.buttonStyle(.plain)
+        }
       }
-      if !["completed","failed","cancelled"].contains(p["state"]) {
-        Button(p.flag("paused") ? "恢复" : "暂停") { decide(p, p.flag("paused") ? "resume" : "pause") }
-        Button("取消项目", role: .destructive) { cancel = true }
-          .confirmationDialog("取消项目并停止全部关联连线？未执行的许可将撤销，已执行的动作仍需核对。", isPresented: $cancel) {
-            Button("取消项目", role: .destructive) { decide(p, "cancel") }
+    }.frame(maxWidth: .infinity)
+  }
+}
+
+enum ProjectAction {
+  static func title(_ action: String) -> String? {
+    [
+      "confirm": "确认计划与分工", "repair": "申请整改", "reissue": "重开合并票", "retry": "重新申请外发",
+      "release": "回收已核验工作区", "pause": "暂停项目", "resume": "恢复项目", "cancel": "取消整个项目",
+    ][action]
+  }
+}
+
+enum ProjectSection: String, CaseIterable {
+  case progress = "分工与进度"
+  case review = "评审记录"
+  case output = "交付物"
+}
+
+extension SineItem {
+  var projectStepID: String { "\(count("round"))/\(self["role"])/\(count("attempt"))" }
+}
+
+struct ProjectWorkspace: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let wide: Bool
+  @Binding var section: ProjectSection
+  @Binding var older: Bool
+  @Binding var expanded: Set<String>
+  @Binding var anchor: String?
+  @SineState private var cancel: SineItem?
+  @SineState private var hasEdited = false
+  @SineState private var focused = false
+  @SineState private var staleConfirmation = false
+
+  // Keep the editor attached after the first visit. Removing and recreating
+  // AppKit text inputs also installs new text-suggestion observers every time.
+  var body: some View {
+    let p = bots.projectDetail
+    let editing = bots.projectsOpen && bots.projectRoot.isEmpty
+    let loaded = bots.projectsOpen && !editing && p.id == bots.projectRoot
+    let rows = loaded ? p.items("rows") : []
+    let ready = loaded && bots.canActOnProject(p) && model.online
+    ZStack(alignment: .topLeading) {
+      HStack(alignment: .top, spacing: 12) {
+        ScrollView {
+          if loaded {
+            details(p, rows, ready)
+          } else if !editing && bots.projectsOpen {
+            if !bots.projectReadError.isEmpty || !bots.projectIsReading {
+              syncHint
+            } else {
+              ProgressView("正在读取项目…")
+            }
           }
+        }.scrollPosition(id: $anchor, anchor: .top)
+        if wide {
+          Divider()
+          ScrollView {
+            if loaded { side(p, rows, ready).padding(8) }
+          }.frame(width: 298)
+        }
+      }.buttonStyle(QuietButton()).accessibilityHidden(editing)
+      if editing || hasEdited {
+        WorkbenchSurface(
+          page: ProjectEditor(model: model, bots: bots, wide: wide),
+          visible: editing, layout: wide ? 1 : 0
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityHidden(!editing)
+        .onAppear { hasEdited = true }
       }
-    }.disabled(bots.busy)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .onChange(of: bots.projectRoot) { _, _ in
+      cancel = nil
+      staleConfirmation = false
+      focused = false
+    }
+    .confirmationDialog(
+      "取消整个项目？",
+      isPresented: Binding(
+        get: { cancel != nil }, set: { if !$0 { cancel = nil } }
+      ), titleVisibility: .visible, presenting: cancel
+    ) { original in
+      Button("取消整个项目", role: .destructive) {
+        guard bots.canActOnProject(original) else {
+          staleConfirmation = true
+          return
+        }
+        bots.decideProject(model, detail: original, choice: "cancel")
+      }
+      Button("保留运行", role: .cancel) {}
+    } message: { original in
+      Text(verbatim: cancelSummary(original))
+    }
   }
-  @ViewBuilder private func row(_ s: SineItem, paused: Bool) -> some View {
-    let role = ["R":"规划","V":"评审","I":"集成交付"][s["role"]] ?? s["role"]
-    let status = ["waiting_review":"候选停驻","reused":"复用原结果","pending":"待接收","rejected":"已拒绝","revoked":"已撤销"][s["status"]] ?? BotPanel.statusLabel(s)
-    VStack(alignment: .leading, spacing: 5) {
-      Text(verbatim: "第 \(s.count("round")) 轮 · " + role + " · " + status)
-      if s.count("retained") > 0 { Text("工作区已保留").font(.caption) }
-      if !s["delivery"].isEmpty && !paused {
-        HStack {
-          Button("接收") { bots.send(model, "workbench.resolveForm", ["id":s["delivery"],"accept":true]) }
-          Button("拒绝") { bots.send(model, "workbench.resolveForm", ["id":s["delivery"],"accept":false]) }
-        }.disabled(bots.busy)
+
+  private func details(_ p: SineItem, _ rows: [SineItem], _ ready: Bool) -> some View {
+    LazyVStack(alignment: .leading, spacing: 14) {
+      Text(verbatim: p["goal"].or("项目协作")).font(.title3.weight(.semibold))
+        .fixedSize(horizontal: false, vertical: true)
+      Text(verbatim: (p.flag("paused") ? "已暂停 · " : "") + p["stage"] + " · 第 \(p.count("round")) 轮")
+        .fontWeight(.semibold)
+      if !ready || staleConfirmation { syncHint }
+      if !wide { side(p, rows, ready) }
+      HStack(spacing: 4) {
+        ForEach(ProjectSection.allCases, id: \.rawValue) { tab in
+          Button(tab.rawValue) { section = tab }
+            .buttonStyle(QuietButton(hot: tab == section))
+            .background(tab == section ? Ink.chip : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .accessibilityAddTraits(tab == section ? .isSelected : [])
+        }
+      }.accessibilityElement(children: .contain).accessibilityLabel("项目内容")
+      switch section {
+      case .progress:
+        DisclosureGroup("计划与验收条件") {
+          Text(verbatim: p["plan"]).textSelection(.enabled).fixedSize(
+            horizontal: false, vertical: true)
+        }
+        if p.count("round") > 1 {
+          Button {
+            older.toggle()
+          } label: {
+            Label("查看往轮记录", systemImage: older ? "checkmark.square.fill" : "square")
+          }.buttonStyle(QuietButton(hot: older)).accessibilityValue(older ? "已选中" : "未选中")
+        }
+        ForEach(rows.filter { older || $0.count("round") == p.count("round") }, id: \.projectStepID)
+        { row in
+          step(row, p, ready).id(row.projectStepID)
+        }
+      case .review:
+        if p.items("notes").isEmpty { Text("尚无评审记录。").foregroundStyle(Ink.sub) }
+        ForEach(p.items("notes"), id: \.findingID) { note in
+          VStack(alignment: .leading, spacing: 6) {
+            Text(
+              verbatim: "第 \(note.count("round")) 轮 · " + note["issue"] + " · " + note["severity"]
+            ).fontWeight(.medium)
+            Text(verbatim: note["finding"]).textSelection(.enabled)
+          }.frame(maxWidth: .infinity, alignment: .leading).card()
+        }
+      case .output:
+        let deliveries = rows.filter {
+          !$0["job"].isEmpty
+            && ($0.count("retained") > 0
+              || ["completed", "reused", "waiting_review"].contains($0["status"]))
+        }
+        if deliveries.isEmpty { Text("还没有可查看的交付结果。").foregroundStyle(Ink.sub) }
+        ForEach(deliveries, id: \.projectStepID) { row in step(row, p, ready, output: true) }
       }
-      if !s["job"].isEmpty {
-        Button("查看原始回执与产物") {
-          bots.projectsOpen = false
-          DispatchQueue.main.async { bots.openFormJob(model, jobId: s["job"]) }
-        }.buttonStyle(.link)
+    }.scrollTargetLayout().padding(10).frame(maxWidth: .infinity, alignment: .leading)
+      .onAppear {
+        guard !focused, !bots.projectFocus.isEmpty,
+          let step = rows.first(where: { $0["job"] == bots.projectFocus })
+        else { return }
+        focused = true
+        older = step.count("round") != p.count("round")
+        expanded.insert(step.projectStepID)
+        anchor = step.projectStepID
       }
-    }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
+  }
+
+  private func cancelSummary(_ p: SineItem) -> String {
+    let rows = p.items("rows")
+    let scope = Set(rows.map { $0["job"] }.filter { !$0.isEmpty }).union([p.id])
+    let count = bots.tickets.filter { scope.contains($0["jobId"]) }.count
+    let origin = rows.first { $0["job"] == bots.projectFocus }.map(role) ?? "项目详情"
+    return
+      "从\(origin)发起，取消「\(p["goal"])」第 \(p.count("round")) 轮及全部关联任务和连线。当前可见 \(scope.count) 项任务、\(count) 张待审批单，还包含其他关联任务。未执行的许可将撤销，已发出的动作无法撤回，结果不确定时仍需核对。"
+  }
+
+  private var syncHint: some View {
+    HStack {
+      Text(
+        verbatim: staleConfirmation
+          ? "范围已变化，请刷新后重新确认。"
+          : bots.projectReadError.or(
+            bots.hasUnresolvedDecision(bots.projectRoot) ? "决定待核对，请检查上方请求。" : "正在同步项目，操作暂不可用。"))
+      Button("重新读取") {
+        staleConfirmation = false
+        if bots.loaded {
+          bots.showProject(model, root: bots.projectRoot)
+        } else {
+          bots.send(model, "refresh")
+        }
+      }.disabled(!model.online || bots.projectIsReading)
+    }.foregroundStyle(Ink.sub)
+  }
+
+  private func side(_ p: SineItem, _ rows: [SineItem], _ ready: Bool) -> some View {
+    let ids = Set(rows.map { $0["job"] }.filter { !$0.isEmpty }).union([p.id])
+    let pending = bots.tickets.filter { ids.contains($0["jobId"]) }
+    let checks = bots.waiting.filter { ids.contains($0.id) }
+    let deliveries = rows.filter { !$0["delivery"].isEmpty }
+    return VStack(alignment: .leading, spacing: 12) {
+      Text("当前待办").font(.headline)
+      if !p["issue"].isEmpty { Text(verbatim: p["issue"]).foregroundStyle(Ink.warning) }
+      if ready {
+        ForEach(checks) { job in
+          VerificationCard(model: model, bots: bots, job: job).id(job.verificationKey)
+        }
+        if !pending.isEmpty { Text("待审批 \(pending.count) 项").fontWeight(.medium) }
+        ForEach(pending) { ticket in
+          BotApprovalCard(model: model, bots: bots, ticket: ticket).id(ticket["ref"])
+        }
+        if !p.flag("paused") {
+          ForEach(deliveries, id: \.projectStepID) { row in
+            Text(verbatim: "待接收 · " + role(row))
+            HStack {
+              ForEach([true, false], id: \.self) { accept in
+                Button(accept ? "接收" : "拒绝") {
+                  bots.resolveProjectDelivery(
+                    model, detail: p, delivery: row["delivery"], accept: accept)
+                }
+              }
+            }
+          }
+        }
+      }
+      if checks.isEmpty && pending.isEmpty && deliveries.isEmpty && p["action"].isEmpty {
+        Text("暂无待处理事项").foregroundStyle(Ink.sub)
+      }
+      controls(p).disabled(!ready)
+      Divider()
+      Text(
+        "结果 \(p.count("received")) / \(p.count("total")) · 子任务 \(p.count("used")) / \(p.count("budget"))"
+      )
+      .font(.callout).foregroundStyle(Ink.sub)
+    }.frame(maxWidth: .infinity, alignment: .leading).card()
+  }
+
+  @ViewBuilder private func controls(_ p: SineItem) -> some View {
+    if let title = ProjectAction.title(p["action"]) {
+      Button(title) { bots.decideProject(model, detail: p, choice: p["action"]) }.buttonStyle(
+        QuietButton(prominent: true))
+    }
+    if p["state"] == "attention" && p["action"].isEmpty {
+      Button("调整范围并新建项目…") { bots.showProject(model, root: "") }
+      Text("原项目与证据保留。").font(.caption).foregroundStyle(Ink.sub)
+    }
+    if !["completed", "cancelled", "failed"].contains(p["state"]) {
+      Button(p.flag("paused") ? "恢复项目" : "暂停项目") {
+        bots.decideProject(model, detail: p, choice: p.flag("paused") ? "resume" : "pause")
+      }
+      Button("取消整个项目…", role: .destructive) { cancel = p }
+    }
+  }
+
+  private func role(_ row: SineItem) -> String {
+    let key = row["role"]
+    let name = bots.bots.first(where: { $0.id == row["botId"] })?["name"] ?? ""
+    return (["R": "总控规划", "V": "独立评审", "I": "集成交付"][key] ?? "执行 " + key)
+      + (name.isEmpty ? "" : " · " + name)
+  }
+  private func step(_ row: SineItem, _ p: SineItem, _ ready: Bool, output: Bool = false)
+    -> some View
+  {
+    let key = row.projectStepID
+    let status =
+      [
+        "waiting_review": "候选停驻", "reused": "复用原结果", "pending": "待接收", "rejected": "已拒绝",
+        "revoked": "已撤销", "superseded": "已替代",
+      ][row["status"]] ?? BotPanel.statusLabel(row)
+    let toggle = output ? "output/" + key : key
+    return DisclosureGroup(
+      isExpanded: Binding(
+        get: { output != expanded.contains(toggle) },
+        set: { value in
+          if value != output { expanded.insert(toggle) } else { expanded.remove(toggle) }
+        })
+    ) {
+      VStack(alignment: .leading, spacing: 6) {
+        if row.count("retained") > 0 { Text("工作区已保留").font(.caption) }
+        if !row["job"].isEmpty {
+          Button("查看原始回执与产物") {
+            guard bots.canActOnProject(p) else { return }
+            bots.openFormJob(model, jobId: row["job"])
+          }.buttonStyle(.link).disabled(!ready)
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading)
+    } label: {
+      VStack(alignment: .leading, spacing: 5) {
+        Text(verbatim: role(row)).fontWeight(.medium)
+        Text(verbatim: "第 \(row.count("round")) 轮 · 尝试 \(row.count("attempt")) · \(status)")
+          .foregroundStyle(Ink.sub)
+      }
+    }.card()
+  }
+}
+
+extension SineItem {
+  fileprivate var findingID: String {
+    String(count("round")) + "/" + self["issue"] + "/" + self["finding"]
   }
 }

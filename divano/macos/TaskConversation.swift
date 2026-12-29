@@ -162,12 +162,17 @@ struct TaskConversation: View {
       if let job, isProjectWaitingCard {
         projectWaitingPanel(job)
       } else if let job, !job["projectId"].isEmpty, job.id == job["projectId"] {
-        ProjectReader(model: model, bots: bots, root: job.id).id(job.id)
+        let row = bots.projects.first { $0.id == job.id }
+        VStack(alignment:.leading,spacing:12) {
+          Label(row?["stage"] ?? "项目协作",systemImage:"square.stack.3d.up").font(.headline)
+          Text(verbatim:row?["goal"] ?? job["message"]).lineLimit(5)
+          if let row { Text("第 \(row.count("round")) 轮 · 待接收 \(row.count("waiting"))").foregroundStyle(Ink.sub) }
+        }.padding(16).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
       } else {
         contentArea
       }
       if let job, !job["projectId"].isEmpty {
-        Button("查看项目与交付") { bots.openProject(model, root: job["projectId"]) }
+        Button("查看项目与交付") { bots.openProject(model, root: job["projectId"], anchor:job.id) }
           .buttonStyle(QuietButton()).padding(8)
       } else if readOnly {
         let disabledProvider = !BotChoice.providers.contains(bot["provider"])
@@ -310,8 +315,6 @@ struct TaskConversation: View {
           .foregroundStyle(Ink.sub)
           .multilineTextAlignment(.center)
       }
-      Button("跳至项目") { bots.openProject(model, root: job["projectId"]) }
-        .buttonStyle(QuietButton(prominent: true, pad: 10))
     }
     .padding(16)
     .frame(maxWidth: .infinity, maxHeight: .infinity)

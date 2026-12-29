@@ -6,7 +6,8 @@ struct SineHome: View {
   var body: some View {
     BotStudio(model: model, bots: model.botSlice)
       .foregroundStyle(Ink.text).tint(Ink.green)
-      .sheet(isPresented: Binding(get: { model.panel != nil }, set: { if !$0 { model.closePanel() } })) {
+      .sheet(isPresented: Binding(get: { model.panel != nil }, set: { if !$0 { model.closePanel() } }),
+        onDismiss: { model.botSlice.panelDismissed(model) }) {
         SinePanels(model: model)
       }
   }

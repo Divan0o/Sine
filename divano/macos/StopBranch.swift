@@ -46,3 +46,35 @@ struct StopBranch: View {
     bots.send(model, "jobs.cancel", ["jobId": jobId, "includeIndependent": all, "expected": p["digest"]])
   }
 }
+
+/// A comparison and its candidates share one cancellation boundary.
+struct StopTrial: View {
+  let model: SineSession
+  @ObservedObject var bots: BotSlice
+  let id: String
+  @SineState private var confirming: SineItem?
+  private var active: SineItem? {
+    guard let trial = bots.trials.first(where: { $0.id == id }) ?? bots.trialHistory.first(where: { $0.id == id }),
+          ["queued","running"].contains(trial["status"]) else { return nil }
+    return trial
+  }
+  var body: some View {
+    Button("取消整次对照…") { confirming = active }
+      .disabled(!model.online || bots.busy || active == nil)
+      .confirmationDialog("取消整次对照？", isPresented:Binding(
+        get: { confirming != nil },set: { if !$0 { confirming = nil } }
+      ), titleVisibility:.visible, presenting:confirming) { old in
+        Button("取消整次对照",role:.destructive) {
+          guard model.online, let t = active, t.id == old.id, t["status"] == old["status"],
+            t["rootJobId"] == old["rootJobId"] else {
+            model.note("对照状态已变化，请刷新后核对。",temporary:true)
+            return
+          }
+          bots.send(model,"harness.cancelTrial",["trialId":t.id])
+        }
+        Button("保留运行",role:.cancel) {}
+      } message: { old in
+        Text("对照 \(old.id.prefix(8)) 的基线、通用及领域候选将一起停止。已经发生的外发无法撤回。")
+      }
+  }
+}
