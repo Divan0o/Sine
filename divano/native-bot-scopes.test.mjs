@@ -393,7 +393,8 @@ NodeTest.test(
 NodeTest.test(
   "route edits return the correct post-commit projection even with a nonresponsive catalog and a thousand edges",
   async (t) => {
-    const { fixture, settings, botRpcFixture } = await import("./bot-fixture.mjs");
+    const { fixture, settings, botRpcFixture, triggerSampleTime } =
+      await import("./bot-fixture.mjs");
     const { createReceiver } = await import("../apps/sine/src/bot/cards.ts");
     const { configureTrigger, previewTriggerChange } =
       await import("../apps/sine/src/bot/forms.ts");
@@ -449,9 +450,9 @@ NodeTest.test(
           events.length = 0;
           const requestId = NodeCrypto.randomUUID(),
             input = { ...initial, mode: i % 2 === 0 ? "auto" : "manual", edgeId, revision };
-          const now = performance.now();
+          const now = triggerSampleTime();
           const impact = previewTriggerChange(s, input);
-          const start = performance.now();
+          const start = triggerSampleTime();
           preview.push(start - now);
           await handleBot(c, {
             method: "workbench.configureTrigger",
@@ -468,7 +469,7 @@ NodeTest.test(
           const route = projection.routes.find((row) => row.id === edgeId);
           NodeAssert.equal(route.mode, input.mode);
           NodeAssert.equal(route.revision, ++revision);
-          writes.push(performance.now() - start);
+          writes.push(triggerSampleTime() - start);
         }
         if (count === 100) {
           const sorted = writes.toSorted((a, b) => a - b);

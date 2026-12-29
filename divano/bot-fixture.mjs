@@ -47,6 +47,10 @@ export function fixtureExchange() {
   return nativeExchange(NodePath.join(native, "SineRename"));
 }
 // Opt-in measurements only. The regression assertion uses SQL counts, not timings.
+export function triggerSampleTime() {
+  return process.env.SINE_TRIGGER_BENCH === "1" ? performance.now() : 0;
+}
+
 export async function measureCleanupPreview(preview) {
   global.gc?.();
   const before = process.memoryUsage();
