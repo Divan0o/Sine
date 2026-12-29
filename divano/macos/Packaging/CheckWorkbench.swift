@@ -104,10 +104,12 @@ private final class OffscreenWindow: NSWindow {
   }
 
   private weak var pressed: NSView?
+  private(set) var firstRowHit = false
   func deliver(_ event: NSEvent, at point: NSPoint) {
     guard let host = contentView else { return }
     if event.type == .leftMouseDown {
       pressed = host.hitTest(host.superview?.convert(point, from: nil) ?? point)
+      firstRowHit = pressed != nil && pressed === WorkbenchClick.HitArea.firstOption
       pressed?.mouseDown(with: event)
     } else if event.type == .leftMouseUp {
       pressed?.mouseUp(with: event)
@@ -745,10 +747,71 @@ private final class CheckWorkbench: NSObject {
   func rapidMenu() {
     for _ in 0..<(args.contains("--rapid100") ? 100 : args.contains("--smoke") ? 1 : 5) {
       for delay in [95, 110, 130] {
-        guard autoreleasepool(invoking: { settingsTrial(delay: delay) }) else { misses += 1; return }
+        guard autoreleasepool(invoking: { settingsTrial(delay: delay) }) else {
+          misses += 1
+          bots.gear.dismiss()
+          bots.settingsPage = nil
+          _ = settleFrame()
+          continue
+        }
       }
     }
   }
+  // Schedule independently of the AX lookup. Even a late menu must face the
+  // second click. Preserve the original readiness deadline as a separate gate.
+  private func scheduledClicks(_ delay:Int, gear:Element, point:NSPoint, isolated:OffscreenWindow) -> Bool {
+    guard let row = WorkbenchClick.HitArea.firstOption, row.window === window else {
+      add("unavailableAnchor",1)
+      return false
+    }
+    let target = row.convert(NSPoint(x:row.bounds.midX,y:row.bounds.midY),to:nil)
+    let before = bots.gear.choices, clips = TaskLane.cardClicks
+    var fired: Double?, hit = false
+    let start = now()
+    add("scheduledMs",Double(delay))
+    let click = DispatchWorkItem {
+      fired = now()
+      gear.event(.leftMouseDown,at:target)
+      hit = isolated.firstRowHit
+      gear.event(.leftMouseUp,at:target)
+    }
+    defer { click.cancel() }
+    DispatchQueue.main.asyncAfter(deadline:.now() + .milliseconds(delay), execute:click)
+    gear.event(.leftMouseDown,at:point)
+    gear.event(.leftMouseUp,at:point)
+    add("openDispatch",now()-start)
+    var ready = false
+    repeat {
+      guard settleFrame(), fired == nil else { break }
+      let lookup = now()
+      let option = menuOption()
+      add("optionAX",now()-lookup)
+      if let option {
+        ready = option.window === window && option.rect.contains(target) &&
+          abs(point.y - option.center.y) < 3 * gear.rect.height
+        break
+      }
+    } while now()-start < Double(delay)
+    let elapsed = now()-start
+    add("gearMenuOffscreen",elapsed)
+    let onTime = ready && elapsed < Double(delay)
+    add("readinessMiss",onTime ? 0 : 1)
+    guard wait(2.5,for:{ fired != nil }), let sent = fired else {
+      add("unsent",1)
+      return false
+    }
+    add("clickDelay",sent-start)
+    add("dispatchLag",max(0,sent-start-Double(delay)))
+    add("hitFirstRow",hit ? 1 : 0)
+    let count = bots.gear.choices - before
+    add("choices",Double(count))
+    add("passThrough",Double(TaskLane.cardClicks-clips))
+    guard hit, count == 1, TaskLane.cardClicks == clips else { return false }
+    let opened = finishSettings(sent)
+    if !onTime && opened { add("lateSuccess",1) }
+    return opened && onTime
+  }
+
   func settingsTrial(delay: Int? = nil) -> Bool {
     guard let gear = root.find({ baseline ? $0.label == "设置" : $0.id == "gear" }) else {
       return false
@@ -761,6 +824,9 @@ private final class CheckWorkbench: NSObject {
     if delay != nil {
       guard settleFrame() else { return false }
       add("locateGearAndLayout", now() - lookup)
+    }
+    if let delay, let isolated = window as? OffscreenWindow, !baseline {
+      return scheduledClicks(delay,gear:gear,point:point,isolated:isolated)
     }
     var start = delay == nil ? lookup : now()
     gear.event(.leftMouseDown, at: point)
@@ -830,6 +896,19 @@ private final class CheckWorkbench: NSObject {
         baseline ? "gearSheetOffscreen" : "settingsOffscreen"), now() - start)
     let checkControl = !baseline && args.contains("--controls")
     if args.contains("--covered") {
+      guard let host = window.contentView else { return false }
+      // Hit-test a grid across the toolbar, lanes and composer, including gaps.
+      var checked = 0
+      for x in stride(from:20.0,to:Double(host.bounds.width),by:80) {
+        for y in stride(from:20.0,to:Double(host.bounds.height),by:80) {
+          let point = host.convert(NSPoint(x:x,y:y),to:host.superview)
+          var hit = host.hitTest(point)
+          while hit != nil && !(hit is SettingsSurface.Container) { hit = hit?.superview }
+          guard hit != nil else { add("leakedHitX",x); add("leakedHitY",y); return false }
+          checked += 1
+        }
+      }
+      add("coveredHits",Double(checked))
       let frames = TaskWireController.frames
       let scopes = ScopeView.frames
       let resolutions = TaskWireController.resolutions
@@ -841,9 +920,18 @@ private final class CheckWorkbench: NSObject {
       add("hiddenResolutions",Double(TaskWireController.resolutions - resolutions))
     }
     if checkControl {
-      guard root.find({ $0.id == "general-scale" && $0.enabled && $0.rect.width > 0 }) != nil,
+      guard let slider = root.find({ $0.id == "general-scale" && $0.enabled && $0.rect.width > 0 }),
             !bots.gear.isOpen, WorkbenchMenuController.monitors == 0 else { return false }
+      let scale = model.scale
+      let up = NSSelectorFromString("accessibilityPerformIncrement")
+      let down = NSSelectorFromString("accessibilityPerformDecrement")
+      guard slider.node.responds(to:up), slider.node.responds(to:down) else { return false }
+      _ = slider.node.perform(scale < 1.5 ? up : down)
+      guard wait(for:{ model.scale != scale }) else { return false }
       add("generalControl",now() - start)
+      guard settleFrame(), let reset = root.find({ $0.id == "general-scale" }) else { return false }
+      _ = reset.node.perform(scale < 1.5 ? down : up)
+      guard wait(for:{ model.scale == scale }), settleFrame() else { return false }
     }
     let selected = bots.target
     let beforeReturn = TaskWireController.resolutions
@@ -861,8 +949,9 @@ private final class CheckWorkbench: NSObject {
     if checkControl {
       let index = Int(selected.dropFirst()) ?? 0
       guard bots.target == selected, let first = task(index), first.enabled else { return false }
+      let before = TaskLane.cardClicks
       first.click()
-      guard bots.target == "J\(index)" else { return false }
+      guard bots.target == "J\(index)", TaskLane.cardClicks == before + 1 else { return false }
       add("returnCard", now() - returning)
     }
     return true
@@ -1075,6 +1164,84 @@ private final class CheckWorkbench: NSObject {
       && bots.tracks(solo: "").map(\.id) == original, "moveUp")
   }
 
+  // Exercise real cached sections, including repeated requests for an anchor.
+  private func checkAnchors() -> Bool {
+    func probe(_ view:NSView,_ name:String) -> NSView? {
+      if view.identifier?.rawValue == "security-" + name { return view }
+      for child in view.subviews { if let match = probe(child,name) { return match } }
+      return nil
+    }
+    defer { bots.settingsPage = nil }
+    for name in ["resident","agent","remote","resident"] {
+      bots.settingsPage = "通用"
+      guard settleFrame() else { return false }
+      bots.settingsNavigation.section = name
+      bots.settingsPage = "安全与审批"
+      guard wait(for:{
+        guard let host = window.contentView, let v = probe(host,name), !v.isHiddenOrHasHiddenAncestor else { return false }
+        let frame = v.convert(v.bounds,to:nil)
+        return frame.height > 0 && v.visibleRect.height > 0 && host.bounds.contains(NSPoint(x:frame.midX,y:frame.midY))
+      }) else { add("missing-" + name,1); return false }
+      add("visible-" + name,1)
+      bots.settingsPage = nil
+      guard settleFrame() else { return false }
+    }
+    // The shortcut exercises a separate session without a mounted creation sheet.
+    guard let isolated = window as? OffscreenWindow else { return false }
+    let host = Workbench()
+    host.window = isolated
+    host.session.botSlice.settingsPage = "通用"
+    host.createBot()
+    guard host.session.botSlice.creating, host.session.botSlice.settingsPage == nil else { return false }
+    add("shortcut",1)
+    return backgroundIsolated()
+  }
+
+  private func collaboration() -> Bool {
+    guard background, bots.routes.count == 1000, let content = window.contentView else { return false }
+    var label:Binding<String>?
+    TaskCollaboration.builtRows = 0
+    TaskCollaboration.inspectEditor = { field,newCard,showAll in
+      label = field
+      newCard.wrappedValue = true
+      showAll.wrappedValue = true
+    }
+    let host = NSHostingView(rootView:TaskCollaboration(model:model,bots:bots))
+    host.frame = NSRect(x:0,y:0,width:680,height:620)
+    content.addSubview(host)
+    defer {
+      TaskCollaboration.inspectEditor = nil
+      host.removeFromSuperview()
+    }
+    func list(_ view:NSView) -> NSScrollView? {
+      if let s = view as? NSScrollView, let doc = s.documentView, doc.bounds.height > 5000 { return s }
+      for child in view.subviews { if let found = list(child) { return found } }
+      return nil
+    }
+    guard settleFrame(), wait(2.5,for:{list(host) != nil}), let editor = label, let scroll = list(host) else { return false }
+    let initial = TaskCollaboration.builtRows
+    add("initialRows",Double(initial))
+    for _ in 0..<100 {
+      let start = now()
+      editor.wrappedValue += "文"
+      guard settleFrame() else { return false }
+      add("inputLayout",now()-start)
+    }
+    add("inputRows",Double(TaskCollaboration.builtRows-initial))
+    guard initial < 1000, editor.wrappedValue.count >= 100, let doc = scroll.documentView else { return false }
+    for part in [0.5,1.0,0.0] {
+      let start = now()
+      scroll.contentView.scroll(to:NSPoint(x:0,y:(doc.bounds.height-scroll.contentSize.height)*part))
+      scroll.reflectScrolledClipView(scroll.contentView)
+      guard settleFrame(),settleFrame() else { return false }
+      add("routeScroll",now()-start)
+      add("offset",scroll.contentView.bounds.minY)
+      if part > 0 && scroll.contentView.bounds.minY <= 0 { return false }
+    }
+    add("builtRows",Double(TaskCollaboration.builtRows))
+    return TaskCollaboration.builtRows > initial && backgroundIsolated()
+  }
+
   func checkWires() {
     defer { report("wires") }
     func verify(_ condition: Bool, _ name: String) {
@@ -1219,6 +1386,24 @@ private final class CheckWorkbench: NSObject {
     verify(bots.inspectedRoute?.kind == .revoked && bots.formRouteAction == .inspect, "revokedReadOnly")
 
     // 7. Context menus respect typed permissions
+    let revoked = controller.makeContextMenu(for:removedRoute)
+    let identifiers = revoked.items.compactMap { $0.identifier?.rawValue }
+    verify(identifiers.contains("wire.sourceHistory") && identifiers.contains("wire.targetHistory") &&
+      Set(identifiers).count == identifiers.count, "revokedHistoryIDs")
+    let savedEpoch = controller.interactionEpoch
+    let lateMenu = controller.makeContextMenu(for:triggerRoute)
+    let original = bots.inspectedRoute?.edgeId
+    for covered in [true,false] {
+      controller.configure(model:model,bots:bots,routes:bots.routes,selectedJobId:"J0",
+        botOrderIds:tracks.compactMap { $0["id"] as? String },windowActive:!covered,
+        reduceMotion:false,tint:.controlAccentColor,isFiltering:false,covered:covered)
+      verify(!controller.accepts(triggerRoute,epoch:savedEpoch), "staleWireGeneration")
+      if let i = lateMenu.items.firstIndex(where: { $0.identifier?.rawValue == "wire.details" }) {
+        lateMenu.performActionForItem(at:i)
+      } else { misses += 1 }
+      verify(bots.inspectedRoute?.edgeId == original, "staleWireNoNavigation")
+    }
+    verify(controller.accepts(triggerRoute,epoch:controller.interactionEpoch),"newWireGeneration")
     let projMenu = controller.makeContextMenu(for: projectRoute)
     let projTitles = projMenu.items.map(\.title)
     verify(
@@ -1541,6 +1726,16 @@ private final class CheckWorkbench: NSObject {
       model.scale = 1.5
       if !settleFrame() { misses += 1 }
     }
+    if args.contains("--anchors") {
+      if !checkAnchors() { misses += 1 }
+      report("anchors")
+      return
+    }
+    if args.contains("--collaboration") {
+      if !collaboration() { misses += 1 }
+      report("collaboration")
+      return
+    }
     if args.contains("--retention") || args.contains("--cycles") {
       func resident(_ label: String) {
         var info = mach_task_basic_info()
@@ -1554,7 +1749,9 @@ private final class CheckWorkbench: NSObject {
         add(label, Double(info.resident_size))
       }
       if args.contains("--cycles") {
-        for batch in 0...5 {
+        let batches = args.contains("--soak") ? 20 : 5
+        var warmRSS: Double?
+        for batch in 0...batches {
           for _ in 0..<(batch == 0 ? 50 : 100) {
             guard autoreleasepool(invoking: { settingsTrial() }) else {
               misses += 1
@@ -1566,6 +1763,21 @@ private final class CheckWorkbench: NSObject {
           var usage = rusage()
           getrusage(RUSAGE_SELF, &usage)
           resident("rssBytes")
+          if let rss = samples["rssBytes"]?.last {
+            if let warmRSS {
+              add("growthPercent",100 * (rss / warmRSS - 1))
+              if batch == batches && rss > warmRSS * 1.10 { misses += 1 }
+            } else { warmRSS = rss }
+          }
+          var vm = task_vm_info_data_t()
+          var words = mach_msg_type_number_t(MemoryLayout.size(ofValue:vm)/4)
+          let rc = withUnsafeMutablePointer(to:&vm) { ptr in
+            ptr.withMemoryRebound(to:integer_t.self,capacity:Int(words)) {
+              task_info(mach_task_self_,task_flavor_t(TASK_VM_INFO),$0,&words)
+            }
+          }
+          if rc != KERN_SUCCESS { misses += 1 }
+          add("footprintBytes",Double(vm.phys_footprint))
           add("peakBytes",Double(usage.ru_maxrss))
           add("monitors",Double(WorkbenchMenuController.monitors))
           add("pending",Double(outstanding))
