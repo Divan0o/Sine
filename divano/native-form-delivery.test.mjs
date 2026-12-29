@@ -1,7 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeTest from "node:test";
-import { fixture, approveLive, plan, settings } from "./bot-fixture.mjs";
+import { fixture, approveLive, plan, settings, triggerSampleTime } from "./bot-fixture.mjs";
 import { createBot, editLink, sendTurn } from "../apps/sine/src/bot/workbench.ts";
 import {
   configureTrigger,
@@ -10,6 +10,7 @@ import {
   routeViews,
   submitForm,
   resolveForm,
+  resolveLive,
   listRounds,
   retryForm,
 } from "../apps/sine/src/bot/forms.ts";
@@ -414,5 +415,85 @@ NodeTest.test(
     NodeAssert.equal(route.targetId, dst1);
     NodeAssert.equal(route.mode, "auto");
     NodeAssert.equal(e.s.get("SELECT count(*) n FROM task_links").n, 0);
+  },
+);
+
+for (const accept of [false, true]) {
+  NodeTest.test("resolve returns a receipt only for the actual decision " + accept, async (t) => {
+    const { e, request } = await setup(t);
+    const submission = submitForm(e, request);
+    const { id } = e.s.get("SELECT id FROM form_deliveries WHERE submission_id=?", submission);
+    const decide = (accept) => resolveLive(e, { id, accept }, new AbortController().signal);
+    NodeAssert.equal(await decide(accept), id);
+    await NodeAssert.rejects(decide(!accept));
+    NodeAssert.equal(await decide(accept), id);
+    NodeAssert.equal(
+      e.s.get("SELECT state FROM form_deliveries WHERE id=?", id).state,
+      accept ? "accepted" : "declined",
+    );
+  });
+}
+
+NodeTest.test(
+  "edge-local revocation follows descendants without touching unrelated live roots",
+  async (t) => {
+    const { e, f, id, request, key, card, rows } = await setup(t, "auto");
+    const { s } = e;
+    submitForm(e, request);
+    const parent = rows().find((r) => r.jobId).jobId;
+    const last = e.configure({ ...settings, name: "终点", slug: "final" });
+    e.routines.arm({ botId: last, generation: 1, enabled: true, queued_job_policy: "drain" });
+    configureTrigger(e, {
+      sourceId: card,
+      botId: last,
+      label: "终点卡",
+      mode: "auto",
+      autoSubmit: true,
+    });
+    await approveLive(e, parent);
+    const child = s.get("SELECT job_id FROM job_runs WHERE parent_job_id=?", parent).job_id;
+    NodeAssert.equal(f.job(child).status, "needs_approval");
+    const many = process.env.SINE_TRIGGER_BENCH === "1";
+    const n = many ? 1000 : 10;
+    s.tx(() => {
+      const insert = s.db
+        .prepare(`INSERT INTO job_runs(job_id,bot_id,root_job_id,trigger_source,status,title,input_prompt,objective_digest,workspace_mode,auth_generation,provider_id,model_id,created_at,updated_at)
+      VALUES(?,?,?,'desktop_chat','running','sample','test','digest','none',1,'codex','test',1,1)`);
+      for (let i = 0; i < n; i++) insert.run("sample" + i, f.botId, "sample" + i);
+    });
+    const change = {
+      sourceId: id,
+      targetId: card,
+      edgeId: key,
+      revision: 1,
+      mode: "remove",
+      autoSubmit: false,
+    };
+    const samples = [];
+    for (let i = 0; i < (many ? 100 : 2); i++) {
+      const start = triggerSampleTime();
+      const impact = previewTriggerChange(s, change);
+      NodeAssert.equal(impact.jobs, 1);
+      NodeAssert.equal(impact.tickets, 1);
+      samples.push(triggerSampleTime() - start);
+    }
+    const expectedImpact = previewTriggerChange(s, change).digest;
+    const start = triggerSampleTime();
+    configureTrigger(e, { ...change, expectedImpact });
+    const revokeMs = triggerSampleTime() - start;
+    NodeAssert.equal(f.job(child).status, "cancelled");
+    NodeAssert.equal(
+      s.get("SELECT count(*) n FROM job_runs WHERE status='running' AND job_id LIKE 'sample%'").n,
+      n,
+    );
+    if (many)
+      t.diagnostic(
+        JSON.stringify({
+          unrelated: n,
+          p95: samples.toSorted((a, b) => a - b)[94],
+          max: Math.max(...samples),
+          revokeMs,
+        }),
+      );
   },
 );

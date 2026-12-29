@@ -31,8 +31,7 @@ export class AgentControl {
   private socket?: AgentSocket | undefined;
   private readonly e: BotEngine;
   private readonly refresh: Refresh;
-  private enabling = false;
-  private revision = 0;
+  private starting?: { abort: AbortController; socket?: AgentSocket } | undefined;
   // One desktop preview at a time. No selection, file pin, action or challenge
   // is inherited by a new preview or a restarted service.
   private cleanup?:
@@ -43,32 +42,36 @@ export class AgentControl {
     this.refresh = refresh;
   }
   close() {
-    this.revision++;
+    const starting = this.starting;
+    this.starting = undefined;
+    starting?.abort.abort();
+    starting?.socket?.close();
     const socket = this.socket;
     this.socket = undefined;
     for (const g of this.sessions.values()) g.close();
     socket?.close();
   }
   private async enable(signal: AbortSignal) {
-    need(!this.enabling && !this.socket, invalid);
-    const revision = ++this.revision;
-    this.enabling = true;
-    let socket: AgentSocket | undefined;
+    need(!this.starting && !this.socket, invalid);
+    const attempt: NonNullable<AgentControl["starting"]> = { abort: new AbortController() };
+    this.starting = attempt;
+    const current = AbortSignal.any([signal, attempt.abort.signal]);
     try {
-      await this.helper.prepare(signal);
-      need(!signal.aborted && revision === this.revision, stale);
-      socket = new AgentSocket(this.e.s.root, this.helper.ready(), (disconnect) => {
+      await this.helper.prepare(current);
+      need(!current.aborted && this.starting === attempt, stale);
+      const socket = new AgentSocket(this.e.s.root, this.helper.ready(), (disconnect) => {
         need(this.socket === socket, unavailable);
         return this.connect(disconnect, () => this.helper.ready());
       });
+      attempt.socket = socket;
       await socket.start();
-      need(!signal.aborted && revision === this.revision, stale);
+      need(!current.aborted && this.starting === attempt, stale);
       this.socket = socket;
     } catch (error) {
-      socket?.close();
+      attempt.socket?.close();
       throw error;
     } finally {
-      this.enabling = false;
+      if (this.starting === attempt) this.starting = undefined;
     }
   }
   connect(disconnect: () => void, identity: () => void): AgentPeer {

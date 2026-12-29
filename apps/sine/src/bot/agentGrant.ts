@@ -257,8 +257,9 @@ export class Grant {
       const committed = this.e.s.get(
         `SELECT 1 FROM job_runs WHERE idempotency_key=? UNION ALL
         SELECT 1 FROM project_decisions WHERE key=? UNION ALL
-        SELECT 1 FROM form_submissions WHERE request_key=? LIMIT 1`,
+        SELECT 1 FROM form_submissions WHERE request_key IN (?,?) LIMIT 1`,
         "turn:" + key,
+        "agent:" + key,
         key,
         key,
       );

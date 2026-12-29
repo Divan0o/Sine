@@ -81,6 +81,7 @@ type Edge = {
   auto_submit: number;
 };
 type Delivery = {
+  request_key: string;
   id: string;
   parent_id: string;
   origin: string;
@@ -94,7 +95,7 @@ type Delivery = {
   round_no: number | null;
 };
 const byDelivery =
-  "SELECT d.*,x.parent_id,x.origin,x.body FROM form_deliveries d JOIN form_submissions x ON x.id=d.submission_id";
+  "SELECT d.*,x.request_key,x.parent_id,x.origin,x.body FROM form_deliveries d JOIN form_submissions x ON x.id=d.submission_id";
 function card(s: BotStore, id: string) {
   const c = s.get<Card>("SELECT * FROM task_cards WHERE card_id=?", id);
   need(c, invalid);
@@ -145,17 +146,20 @@ export function preflightTrigger(s: BotStore, sourceId: string, targetId: string
   validatePair(s, card(s, sourceId), card(s, targetId));
   need(canTrigger(s, sourceId, targetId), invalid);
 }
-const revocationRoots = `SELECT a.job_id FROM card_attempts a
-    JOIN form_deliveries d ON a.card_id=d.target_id AND a.round_no=d.round_no
-    JOIN (
-      WITH RECURSIVE affected(id) AS (
-        SELECT job_id FROM job_runs WHERE status IN ('queued','running','needs_approval','blocked')
-        UNION SELECT job_id FROM form_outbox WHERE state='ready'
-        UNION SELECT f.parent_id FROM form_submissions f JOIN form_deliveries x ON x.submission_id=f.id WHERE x.state='pending'
-        UNION SELECT j.parent_job_id FROM job_runs j JOIN affected p ON p.id=j.job_id WHERE j.parent_job_id IS NOT NULL
-      ) SELECT id FROM affected
-    ) live ON live.id=a.job_id
-    WHERE d.edge_id=?`;
+// Start with the selected edge. A global walk of every live job on each edit
+// also holds the SQLite writer while visiting entirely unrelated work.
+const revocationRoots = `
+  WITH RECURSIVE descendants(root,id) AS (
+    SELECT a.job_id,a.job_id FROM form_deliveries d
+    JOIN card_attempts a ON a.card_id=d.target_id AND a.round_no=d.round_no
+    WHERE d.edge_id=?
+    UNION SELECT p.root,j.job_id FROM descendants p JOIN job_runs j ON j.parent_job_id=p.id
+  )
+  SELECT DISTINCT p.root job_id FROM descendants p JOIN job_runs j ON j.job_id=p.id
+  WHERE j.status IN ('queued','running','needs_approval','blocked')
+    OR EXISTS (SELECT 1 FROM form_outbox o WHERE o.job_id=p.id AND o.state='ready')
+    OR EXISTS (SELECT 1 FROM form_submissions f JOIN form_deliveries d ON d.submission_id=f.id
+               WHERE f.parent_id=p.id AND d.state='pending')`;
 function revokes(old: Edge, p: Setup, from: number, to: number) {
   return (
     p.mode === "remove" ||
@@ -509,6 +513,7 @@ function accept(
     ...(reproduction ? { ...reproduction.code, verificationOf: binding!.verificationOf } : {}),
     effective: step?.role === "V" ? "L0_READONLY" : plan.effective,
     delivery: d.id,
+    ...(d.request_key.startsWith("agent:") ? { singleHop: true } : {}),
     card: dst.card_id,
     roundNo: round,
     attempt,
@@ -580,10 +585,15 @@ export function submitForm(e: BotEngine, p: Submission, automatic = false) {
   return commitForm(e, p, automatic, prepared);
 }
 
-export async function submitLive(e: BotEngine, p: Submission, signal: AbortSignal) {
+export async function submitLive(
+  e: BotEngine,
+  p: Submission,
+  signal: AbortSignal,
+  caller?: "agent",
+) {
   const prepared = p.selection ? await prepareBinding(p.selection, signal) : undefined;
   need(!signal.aborted && !e.closing, stale);
-  return commitForm(e, p, false, prepared);
+  return commitForm(e, p, false, prepared, caller);
 }
 
 function commitForm(
@@ -591,6 +601,7 @@ function commitForm(
   p: Submission,
   automatic: boolean,
   prepared?: ReturnType<typeof sourceBinding>,
+  caller?: "agent",
 ) {
   const { s } = e;
   return s.tx(() => {
@@ -604,8 +615,14 @@ function commitForm(
     const src = jobFor(s, p.jobId),
       origin = sourceCard(s, p.jobId),
       bot = botFor(s, src.bot_id);
-    need(!JSON.parse(src.scope_json).project, stale);
-    const requestKey = automatic ? "receipt:" + p.key : p.key;
+    const scope = JSON.parse(src.scope_json);
+    // Recheck even when flushing a persisted outbox after restart.
+    need(!scope.project && !(automatic && scope.singleHop), stale);
+    const requestKey = automatic
+      ? "receipt:" + p.key
+      : caller === "agent"
+        ? "agent:" + p.key
+        : p.key;
     const targetList = p.targets.map((t) => [t.edgeId, t.revision]);
     const fingerprint = hash(
       JSON.stringify([
@@ -782,7 +799,18 @@ export async function resolveLive(e: BotEngine, p: Resolution | Retry, signal: A
       : selectionFor(e.s, JSON.parse(jobFor(e.s, p.jobId).scope_json).delivery ?? "");
   const prepared = pick ? await prepareBinding(pick, signal) : undefined;
   need(!signal.aborted && !e.closing, stale);
-  return "id" in p ? commitResolution(e, p, prepared) : commitRetry(e, p, prepared);
+  if (!("id" in p)) return commitRetry(e, p, prepared);
+  const id = commitResolution(e, p, prepared);
+  // Keep blocked deliveries committed. Only the exact decision is a successful replay.
+  need(
+    e.s.get(
+      "SELECT 1 FROM form_deliveries WHERE id=? AND state=?",
+      id,
+      p.accept ? "accepted" : "declined",
+    ),
+    stale,
+  );
+  return id;
 }
 function commitResolution(
   e: BotEngine,
@@ -1376,6 +1404,7 @@ export function recordOutput(e: BotEngine, id: string, status: string) {
     isTrialRef(s, sourceCard(s, id)) ||
     !liveDelivery(s, j) ||
     JSON.parse(j.scope_json).formSource ||
+    JSON.parse(j.scope_json).singleHop ||
     !j.summary_md
   )
     return;

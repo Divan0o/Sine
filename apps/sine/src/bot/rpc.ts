@@ -254,7 +254,11 @@ export function botHandlers(
       "workbench.submitForm": (p) =>
         run("workbench.submitForm", (e, signal) => submitLive(e, p, signal)),
       "workbench.resolveForm": (p) =>
-        run("workbench.resolveForm", (e, signal) => resolveLive(e, p, signal)),
+        run(
+          "workbench.resolveForm",
+          (e, signal) => resolveLive(e, p, signal),
+          !p || Object.getOwnPropertyDescriptor(p, "accept")?.value !== false,
+        ),
       "workbench.retryForm": (p) =>
         run("workbench.retryForm", (e, signal) => resolveLive(e, p, signal)),
       "workbench.listRounds": (p) =>

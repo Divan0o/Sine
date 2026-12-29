@@ -42,6 +42,16 @@ function card(g: Grant, id: string) {
   g.bot(row.botId);
   return row;
 }
+// One confirmation covers one hop. Do not disclose successors to callers.
+function requireSingleHop(g: Grant, cardId: string) {
+  need(
+    !g.e.s.get(
+      "SELECT 1 FROM card_edges WHERE enabled=1 AND source_id=? AND auto_submit=1",
+      cardId,
+    ),
+    unavailable,
+  );
+}
 function edge(g: Grant, id: string, revision: number) {
   const row = g.e.s.get<Edge>(edges + " WHERE enabled=1 AND edge_id=?", id);
   need(row && row.revision === revision, stale);
@@ -291,23 +301,21 @@ export async function execute(g: Grant, name: string, input: unknown) {
             b.role === "standard",
           stale,
         );
-        need(
-          !s.get(
-            "SELECT 1 FROM card_edges WHERE enabled=1 AND source_id=? AND auto_submit=1",
-            row.id,
-          ),
-          unavailable,
-        );
+        requireSingleHop(g, row.id);
         const jobId = await g.withBudget(key, () =>
-          sendTurn(e, {
-            key,
-            botId: a.botId,
-            generation: b.auth_generation,
-            previous: "",
-            cardId: row.id,
-            cardVersion: a.cardVersion,
-            prompt: row.instruction || row.label,
-          }),
+          sendTurn(
+            e,
+            {
+              key,
+              botId: a.botId,
+              generation: b.auth_generation,
+              previous: "",
+              cardId: row.id,
+              cardVersion: a.cardVersion,
+              prompt: row.instruction || row.label,
+            },
+            "agent",
+          ),
         );
         g.roots.add(jobId);
         return { jobId };
@@ -428,6 +436,7 @@ export async function execute(g: Grant, name: string, input: unknown) {
           g.check("connect");
           if (setup.autoSubmit || setup.mode === "auto") g.check("run");
           if (setup.autoSubmit) g.check("result");
+          if (!remove) requireSingleHop(g, target.id);
         }
         checkAccess();
         if (!remove) preflightTrigger(s, source.id, target.id);
@@ -481,6 +490,7 @@ export async function execute(g: Grant, name: string, input: unknown) {
         if (a.includeResult) result(g, a.jobId);
         g.check("run");
         const target = card(g, r.targetId);
+        requireSingleHop(g, target.id);
         return g.request(
           "提交表单 · " + r.mode,
           who(j.bot_id) +
@@ -497,6 +507,7 @@ export async function execute(g: Grant, name: string, input: unknown) {
             g.check("connect");
             g.check("run");
             edge(g, a.edgeId, a.revision);
+            requireSingleHop(g, target.id);
             if (a.includeResult) result(g, a.jobId);
             return g.withBudget(key, () =>
               submitLive(
@@ -513,6 +524,7 @@ export async function execute(g: Grant, name: string, input: unknown) {
                   newWork: false,
                 },
                 g.abort.signal,
+                "agent",
               ),
             );
           },

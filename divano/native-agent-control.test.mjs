@@ -24,7 +24,7 @@ function setup(t, refresh = async () => {}) {
     return { peer, call, allow };
   };
   t.after(() => a.close());
-  return { f, e, manage, connect, ...connect() };
+  return { f, e, a, manage, connect, ...connect() };
 }
 NodeTest.test(
   "Agent connections release listeners on revoke, reset and repeated disconnect",
@@ -971,5 +971,150 @@ NodeTest.test(
       await NodeAssert.rejects(approval);
       NodeAssert.equal(e.s.get("SELECT count(*) n FROM bots").n, 1);
     }
+  },
+);
+
+NodeTest.test(
+  "closing a pending Agent enable aborts preparation and never releases a newer attempt",
+  async (t) => {
+    const { a, manage } = setup(t);
+    const attempts = [];
+    a.helper.prepare = (signal) => new Promise((_, reject) => attempts.push({ signal, reject }));
+    const enable = () => NodeAssert.rejects(manage("enable", { enabled: true }));
+    const first = enable();
+    const stop = () => manage("enable", { enabled: false });
+    NodeAssert.equal((await stop()).enabled, false);
+    NodeAssert.equal(attempts[0].signal.aborted, true);
+    const second = enable();
+    NodeAssert.equal(attempts.length, 2);
+    attempts[0].reject(new Error("cancelled"));
+    await first;
+    await enable();
+    NodeAssert.equal(attempts.length, 2);
+    NodeAssert.equal(attempts[1].signal.aborted, false);
+    await stop();
+    NodeAssert.equal(attempts[1].signal.aborted, true);
+    attempts[1].reject(new Error("cancelled"));
+    await second;
+  },
+);
+
+for (const when of ["existing", "pending", "after", "manual", "desktop"]) {
+  NodeTest.test(
+    "Agent delegation cannot silently extend past a confirmed hop: " + when,
+    async (t) => {
+      const { configureTrigger, routeViews, submitForm, flushForms } =
+        await import("../apps/sine/src/bot/forms.ts");
+      const { e, f, call, manage, allow } = setup(t);
+      const add = (slug) => {
+        const botId = e.configure({ ...settings, slug, name: slug });
+        e.routines.arm({ botId, generation: 1, enabled: true, queued_job_policy: "drain" });
+        return botId;
+      };
+      const b = add("second"),
+        c = add("third"),
+        jobId = f.run();
+      await approveLive(e, jobId);
+      const edgeId = configureTrigger(e, {
+        sourceId: jobId,
+        botId: b,
+        label: "second",
+        mode: "auto",
+        autoSubmit: false,
+      });
+      const sourceId = routeViews(e.s).find((r) => r.id === edgeId).targetId;
+      const extend = () =>
+        configureTrigger(e, {
+          sourceId,
+          botId: c,
+          label: "third",
+          mode: when === "manual" ? "manual" : "auto",
+          autoSubmit: true,
+        });
+      const form = {
+        key: NodeCrypto.randomUUID(),
+        jobId,
+        title: "核对",
+        goal: "仅核对",
+        checks: "",
+        constraints: "",
+        includeResult: false,
+      };
+      const job = (botId) => e.s.get("SELECT job_id,status FROM job_runs WHERE bot_id=?", botId);
+      await allow(["read", "run", "connect"], [f.botId, b]);
+      await NodeAssert.rejects(call("get_workspace", { botId: c }));
+      const send = () => call("submit_form", { ...form, edgeId, revision: 1 });
+      if (when === "existing") {
+        extend();
+        await NodeAssert.rejects(send());
+      } else {
+        if (when === "desktop") {
+          submitForm(e, { ...form, targets: [{ edgeId, revision: 1 }], newWork: false });
+        } else {
+          const { id } = await send();
+          if (when === "pending") extend();
+          const approve = () => manage("resolve", { id, approve: true });
+          if (when === "pending") await NodeAssert.rejects(approve());
+          else await approve();
+        }
+        if (when !== "pending") {
+          const next = extend();
+          const child = job(b).job_id;
+          await approveLive(e, child);
+          if (when === "desktop") {
+            NodeAssert.equal(job(c).status, "needs_approval");
+            return;
+          }
+          NodeAssert.equal(e.s.get("SELECT 1 FROM form_outbox WHERE job_id=?", child), undefined);
+          e.s.run("INSERT INTO form_outbox(job_id,edge_id,revision) VALUES(?,?,1)", child, next);
+          flushForms(e);
+          NodeAssert.equal(
+            e.s.get("SELECT state FROM form_outbox WHERE job_id=?", child).state,
+            "blocked",
+          );
+        }
+      }
+      NodeAssert.equal(job(c), undefined);
+      NodeAssert.equal(
+        e.s.get("SELECT 1 FROM form_submissions WHERE parent_id=?", job(b)?.job_id ?? ""),
+        undefined,
+      );
+      if (["existing", "pending"].includes(when)) NodeAssert.equal(job(b), undefined);
+    },
+  );
+}
+
+NodeTest.test(
+  "Agent-launched card stays single-hop after grant revocation and a late desktop edit",
+  async (t) => {
+    const { configureTrigger } = await import("../apps/sine/src/bot/forms.ts");
+    const { call, manage, allow, e, f } = setup(t);
+    const botId = f.botId;
+    const target = e.configure({ ...settings, name: "target", slug: "target" });
+    const id = await allow(["read", "draft", "run"]);
+    const { cardId } = await call("create_task", {
+      botId,
+      key: NodeCrypto.randomUUID(),
+      kind: "manual",
+      label: "示例",
+      instruction: "整理",
+    });
+    const { jobId } = await call("start_task", {
+      botId,
+      key: NodeCrypto.randomUUID(),
+      cardId,
+      cardVersion: 1,
+    });
+    await manage("revoke", { id });
+    configureTrigger(e, {
+      sourceId: cardId,
+      botId: target,
+      mode: "manual",
+      label: "人工",
+      autoSubmit: true,
+    });
+    await approveLive(e, jobId);
+    NodeAssert.equal(e.s.get("SELECT 1 FROM form_outbox WHERE job_id=?", jobId), undefined);
+    NodeAssert.equal(e.s.get("SELECT 1 FROM form_submissions WHERE parent_id=?", jobId), undefined);
   },
 );

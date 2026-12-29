@@ -377,6 +377,8 @@ NodeTest.test(
     const decision = { ticketId: NodeCrypto.randomUUID(), decision: "reject" };
     await call("approvals.decide", decision);
     NodeAssert.equal(refreshes, 0);
+    await call("workbench.resolveForm", { id: NodeCrypto.randomUUID(), accept: false });
+    NodeAssert.equal(refreshes, 0);
     for (const op of [
       "workbench.submitForm",
       "workbench.resolveForm",
