@@ -259,9 +259,9 @@ export class Grant {
         SELECT 1 FROM project_decisions WHERE key=? UNION ALL
         SELECT 1 FROM form_submissions WHERE request_key IN (?,?) LIMIT 1`,
         "turn:" + key,
+        key,
+        key,
         "agent:" + key,
-        key,
-        key,
       );
       if (!committed) this.budget++;
       throw error;

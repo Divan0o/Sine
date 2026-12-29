@@ -182,10 +182,26 @@ function worker(e, name) {
   e.routines.arm({ botId, generation: 1, enabled: true, queued_job_policy: "drain" });
   return botId;
 }
+// Model a lost reply after the transaction has committed. Lookup must keep
+// the reservation for both project keys and namespaced submission keys.
+async function checkCommittedBudget(a, connect, key) {
+  const { allow, call } = connect();
+  const id = await allow(["read", "run"]);
+  const grant = a.sessions.get(id);
+  const lost = new Error("reply lost");
+  await NodeAssert.rejects(
+    grant.withBudget(key, () => {
+      throw lost;
+    }),
+    (error) => error === lost,
+  );
+  NodeAssert.equal((await call("status")).remaining, 0);
+}
+
 NodeTest.test(
   "Agent project preview binds team, revision and goal before desktop and L3 consent",
   async (t) => {
-    const { e, f, allow, call, manage } = setup(t);
+    const { e, f, allow, call, manage, a, connect } = setup(t);
     e.configure({ ...settings, fanout: 7 }, f.botId, 1);
     const reviewerId = worker(e, "审阅"),
       author = worker(e, "开发");
@@ -220,6 +236,8 @@ NodeTest.test(
     NodeAssert.equal((await call("get_project", { root })).state, "planning");
     NodeAssert.equal(f.sent.length, 0);
     NodeAssert.equal(f.ticket().jobId, root);
+    const decision = e.s.get("SELECT key FROM project_decisions WHERE root=?", root);
+    await checkCommittedBudget(a, connect, decision.key);
     await NodeAssert.rejects(manage("resolve", { id, approve: true }));
     await NodeAssert.rejects(
       call("set_project_state", {
@@ -1005,7 +1023,7 @@ for (const when of ["existing", "pending", "after", "manual", "desktop"]) {
     async (t) => {
       const { configureTrigger, routeViews, submitForm, flushForms } =
         await import("../apps/sine/src/bot/forms.ts");
-      const { e, f, call, manage, allow } = setup(t);
+      const { e, f, call, manage, allow, a, connect } = setup(t);
       const add = (slug) => {
         const botId = e.configure({ ...settings, slug, name: slug });
         e.routines.arm({ botId, generation: 1, enabled: true, queued_job_policy: "drain" });
@@ -1060,6 +1078,13 @@ for (const when of ["existing", "pending", "after", "manual", "desktop"]) {
         if (when !== "pending") {
           const next = extend();
           const child = job(b).job_id;
+          const { request_key } = e.s.get(
+            "SELECT request_key FROM form_submissions WHERE parent_id=?",
+            jobId,
+          );
+          const prefix = when === "desktop" ? "" : "agent:";
+          NodeAssert.ok(request_key.startsWith(prefix));
+          await checkCommittedBudget(a, connect, request_key.slice(prefix.length));
           await approveLive(e, child);
           if (when === "desktop") {
             NodeAssert.equal(job(c).status, "needs_approval");
