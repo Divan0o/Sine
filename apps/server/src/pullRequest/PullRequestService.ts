@@ -2477,8 +2477,10 @@ const make = Effect.gen(function* () {
   });
   const previewUncached: PullRequestService["Service"]["preview"] = (input) =>
     requireProject(input).pipe(
-      Effect.flatMap((project) =>
-        (project.api.getChangeRequestPreview ?? project.api.getChangeRequest)({
+      Effect.flatMap((project) => {
+        const fetchPreview: NonNullable<typeof project.api.getChangeRequestPreview> =
+          project.api.getChangeRequestPreview ?? project.api.getChangeRequest;
+        return fetchPreview({
           cwd: project.project.workspaceRoot,
           repository: project.repository,
           host: project.host,
@@ -2492,8 +2494,8 @@ const make = Effect.gen(function* () {
               repository: project.repository,
             }),
           ),
-        ),
-      ),
+        );
+      }),
     );
 
   const activityUncached: PullRequestService["Service"]["activity"] = (input, mode) =>

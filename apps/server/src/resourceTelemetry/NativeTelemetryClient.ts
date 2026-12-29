@@ -677,13 +677,12 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
           next.delete(event.requestId);
           return [Option.fromUndefinedOr(deferred), next] as const;
         }).pipe(
-          Effect.flatMap(
-            Option.match({
+          Effect.flatMap((maybeDeferred) =>
+            Option.match(maybeDeferred, {
               onNone: () => Effect.void,
-              onSome: (deferred) => Deferred.succeed(deferred, event.processes),
+              onSome: (deferred) => Effect.asVoid(Deferred.succeed(deferred, event.processes)),
             }),
           ),
-          Effect.asVoid,
         );
       case "memoryPressure":
         return Ref.modify(pendingPressureLevels, (pending) => {
@@ -692,13 +691,12 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
           next.delete(event.requestId);
           return [Option.fromUndefinedOr(deferred), next] as const;
         }).pipe(
-          Effect.flatMap(
-            Option.match({
+          Effect.flatMap((maybeDeferred) =>
+            Option.match(maybeDeferred, {
               onNone: () => Effect.void,
-              onSome: (deferred) => Deferred.succeed(deferred, event.level),
+              onSome: (deferred) => Effect.asVoid(Deferred.succeed(deferred, event.level)),
             }),
           ),
-          Effect.asVoid,
         );
       case "historyChunk":
         return Effect.gen(function* () {
