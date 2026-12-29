@@ -4,9 +4,16 @@ import * as NodeCrypto from "node:crypto";
 import { withComputerFixture, mockCodexQuota, mockAgyQuota } from "./verify-adapters.mjs";
 import { root } from "./start.mjs";
 
-// Stand-in for the CLI's structured thread goal methods, scoped to one native thread.
-function goalReply({ method, id, params }, script, write) {
+// Simulate the CLI's thread subscriptions and structured goal methods.
+function threadReply({ method, id, params }, script, write) {
   const threadId = params?.threadId;
+  if (method === "thread/unsubscribe") {
+    // The adapter validates the status and waits for a separate close event.
+    const loaded = script.subscriptions?.delete(threadId);
+    write({ id, result: { status: loaded ? "unsubscribed" : "notLoaded" } });
+    if (loaded) write({ jsonrpc: "2.0", method: "thread/closed", params: { threadId } });
+    return true;
+  }
   const previous = script.goal?.threadId === threadId ? script.goal : null;
   if (method === "thread/goal/get") {
     write({ id, result: { goal: previous } });
@@ -89,11 +96,11 @@ export function providerFixtures(work, team = false, options = {}) {
     const peer = readFileSync(join(peers, "codexCollabMockPeer.mjs"), "utf8")
       .replace(
         'if (method === "thread/start") {',
-        'if (method === "thread/start") {script.rootThreadId = crypto.randomUUID();fixture.responses.threadStart.thread.id = script.rootThreadId;fixture.responses.threadStart.thread.sessionId = script.rootThreadId;',
+        'if (method === "thread/start") {script.rootThreadId = crypto.randomUUID();(script.subscriptions ??= new Set()).add(script.rootThreadId);fixture.responses.threadStart.thread.id = script.rootThreadId;fixture.responses.threadStart.thread.sessionId = script.rootThreadId;',
       )
       .replace(
         'if (method === "thread/resume") {',
-        'if (method === "thread/resume") {script.rootThreadId = message.params.threadId; fixture.responses.threadStart.thread.id=script.rootThreadId; fixture.responses.threadStart.thread.sessionId=script.rootThreadId;',
+        'if (method === "thread/resume") {script.rootThreadId = message.params.threadId;(script.subscriptions ??= new Set()).add(script.rootThreadId); fixture.responses.threadStart.thread.id=script.rootThreadId; fixture.responses.threadStart.thread.sessionId=script.rootThreadId;',
       )
       // Count turns across peer restarts when the UI resumes a stored conversation.
       .replace(
@@ -135,7 +142,7 @@ export function providerFixtures(work, team = false, options = {}) {
       .replace(
         'if (method === "thread/start") {',
         "if ((" +
-          goalReply.toString() +
+          threadReply.toString() +
           ')(message,script,write)) return; if (method === "thread/start") {',
       )
       .replace(
