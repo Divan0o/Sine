@@ -178,14 +178,19 @@ test("Agent project preview binds team, revision and goal before desktop and L3 
   };
   await assert.rejects(call("preview_project", { ...team, repo: "/tmp" }));
   await assert.rejects(call("preview_project", { ...team, reviewerId: author }));
+  for (let i = 0; i < 8; i++) await call("preview_project", team);
+  await assert.rejects(call("preview_project", team));
+  f.now += 120001;
   const { preview } = await call("preview_project", team);
   await assert.rejects(
-    call("request_project", { ...team, preview, goal: "替换计划", key: uuid() }),
+    call("request_project", { ...team, preview, workers: [{ botId: author, files: ["a.ts"] }] }),
   );
-  const { id } = await call("request_project", { ...team, preview });
+  await assert.rejects(call("request_project", { ...team, preview, goal: "替换计划" }));
+  const { id } = await call("request_project", { ...team, preview, key: uuid() });
   assert.equal(e.s.get("SELECT count(*) n FROM project_runs").n, 0);
   await manage("resolve", { id, approve: true });
-  const { root } = e.s.get("SELECT root FROM project_runs");
+  const { root, status } = await call("get_request_status", { id });
+  assert.equal(status, "completed");
   assert.equal((await call("get_project", { root })).state, "planning");
   assert.equal(f.sent.length, 0);
   assert.equal(f.ticket().jobId, root);
@@ -288,4 +293,393 @@ test("v7 migration is transactional, preserves rows and leaves restored automati
   } finally {
     next.close();
   }
+});
+
+test("command receipts bind the old connection, key, Bot pins and scopes across reauthorization", async (t) => {
+  const { call, allow, connect, peer, f } = setup(t),
+    botId = f.botId;
+  const scopes = ["read", "draft", "run"],
+    connectionId = await allow(scopes, [botId], 2);
+  const key = uuid(),
+    request = { key, botId, kind: "manual", label: "审计", instruction: "整理" };
+  const { cardId } = await call("create_task", request);
+  const rejected = uuid();
+  await assert.rejects(call("start_task", { key: rejected, botId, cardId, cardVersion: 9 }));
+  const receipt = { key, connectionId };
+  assert.equal(
+    (await call("get_command_status", { ...receipt, key: rejected })).status,
+    "rejected",
+  );
+  peer.close();
+  const partial = connect();
+  await partial.allow(["read"]);
+  await assert.rejects(partial.call("get_command_status", receipt));
+  const next = connect();
+  await next.allow([...scopes].reverse());
+  assert.deepEqual(await next.call("get_command_status", receipt), {
+    operation: "create_task",
+    status: "completed",
+  });
+  await assert.rejects(next.call("get_command_status", { ...receipt, connectionId: uuid() }));
+  await assert.rejects(next.call("create_task", request));
+  assert.equal((await next.call("get_workspace", { botId })).cards.length, 1);
+});
+test("expired roots stop occupying a slot and a known pre-dispatch denial refunds budget", async (t) => {
+  const { call, allow, f, e } = setup(t),
+    botId = f.botId;
+  await allow(["read", "draft", "run"], [botId], 2);
+  async function draft(label) {
+    const { cardId } = await call("create_task", {
+      key: uuid(),
+      botId,
+      kind: "manual",
+      label,
+      instruction: "",
+    });
+    return { cardId, botId, cardVersion: 1, key: uuid() };
+  }
+  const bad = await draft(" ");
+  await assert.rejects(call("start_task", bad));
+  assert.equal((await call("status")).remaining, 2);
+  const first = await call("start_task", await draft("一"));
+  e.s.run("UPDATE job_runs SET status='expired' WHERE job_id=?", first.jobId);
+  const second = await call("start_task", await draft("二"));
+  assert.notEqual(second.jobId, first.jobId);
+  assert.equal((await call("status")).remaining, 0);
+  assert.equal(f.sent.length, 0);
+});
+test("edge paging is independent of card offset and does not cross Bot grants", async (t) => {
+  const { call, allow, f, e } = setup(t),
+    botId = f.botId,
+    hidden = worker(e, "不公开");
+  await allow(["read", "draft"]);
+  const { cardId } = await call("create_task", {
+    key: uuid(),
+    botId,
+    kind: "manual",
+    label: "来源",
+    instruction: "",
+  });
+  const ids = new Set();
+  e.s.tx(() => {
+    for (let i = 0; i < 105; i++) {
+      const target = uuid(),
+        edge = uuid();
+      if (i < 104) ids.add(edge);
+      e.s.run(
+        "INSERT INTO task_cards(card_id,bot_id,short_id,position) VALUES(?,?,?,?)",
+        target,
+        i < 104 ? botId : hidden,
+        "P" + i,
+        10000 + i,
+      );
+      e.s.run(
+        "INSERT INTO card_edges(edge_id,source_id,target_id,mode) VALUES(?,?,?,'manual')",
+        edge,
+        cardId,
+        target,
+      );
+    }
+  });
+  const page = await call("get_workspace", { botId });
+  assert.equal(page.more, true);
+  assert.equal(page.moreEdges, true);
+  assert.equal(page.edges.length, 100);
+  assert.equal(page.cards[0].start, "not_granted");
+  const end = await call("get_workspace", { botId, edgeAfter: page.edgeAfter });
+  assert.equal(end.moreEdges, false);
+  assert.equal(end.edges.length, 4);
+  assert.deepEqual(new Set([...page.edges, ...end.edges].map((x) => x.id)), ids);
+  assert.equal((await call("get_workspace", { botId, offset: 100 })).cards.length, 5);
+});
+
+test("read/result grant denies legacy continuations without historyRefs and derived or attachment results", async (t) => {
+  const { call, allow, e, f } = setup(t);
+  const { authorized } = await import("../apps/sine/src/bot/domain.ts");
+  const { configureTrigger, submitForm } = await import("../apps/sine/src/bot/forms.ts");
+  const { editLink, sendTurn } = await import("../apps/sine/src/bot/workbench.ts");
+  const botId = f.botId;
+  const other = e.configure({ ...settings, slug: "private-src", name: "私有来源" });
+  await allow(["read", "result"], [botId]);
+
+  async function complete(prompt, reply, previous = "", targetBot = botId) {
+    const id = sendTurn(e, { key: uuid(), generation: 1, botId: targetBot, prompt, previous });
+    f.receipt = { ...f.receipt, reply };
+    await approveLive(e, id);
+    assert.equal(f.job(id).status, "completed");
+    return id;
+  }
+  const hasReceipt = (id) => {
+    const j = f.job(id);
+    return !!e.s.get(
+      `SELECT 1 FROM action_executions a
+       WHERE a.job_id=? AND a.bot_id=? AND a.auth_generation=?
+         AND a.action_kind='provider.send' AND a.status='confirmed_success'
+         AND coalesce(json_extract(a.receipt_json,'$.artifact'),'valid')='valid'
+         AND json_extract(a.receipt_json,'$.reply')=?`,
+      j.job_id,
+      j.bot_id,
+      j.auth_generation,
+      j.summary_md,
+    );
+  };
+
+  const src = await complete("源头", "其他轨密文", "", other);
+  const base = await complete("起点", "独立结果");
+  assert.equal((await call("get_result", { jobId: base, page: 1 })).untrustedText, "独立结果");
+  editLink(e, src, base, false);
+  const linked = await complete("引用轮", "直接引用答复", base);
+  const legacy = await complete("旧式续写", "间接引用答复", linked);
+
+  const legacyScope = JSON.parse(f.job(legacy).scope_json);
+  delete legacyScope.historyRefs;
+  delete legacyScope.taskRefs;
+  e.s.run("UPDATE job_runs SET scope_json=? WHERE job_id=?", JSON.stringify(legacyScope), legacy);
+
+  const legacyTurn = e.s.get(
+    "SELECT previous_id, body_only FROM task_numbers WHERE job_id=?",
+    legacy,
+  );
+  assert.equal(legacyTurn.previous_id, linked);
+  assert.equal(legacyTurn.body_only, 0);
+  assert.equal(typeof legacyScope.conversation, "string");
+  assert.equal(Object.hasOwn(legacyScope, "historyRefs"), false);
+  assert.equal(Object.hasOwn(legacyScope, "taskRefs"), false);
+  assert.equal(hasReceipt(src), true);
+  assert.equal(hasReceipt(linked), true);
+  assert.equal(hasReceipt(legacy), true);
+  assert.equal(authorized(e.s, f.job(legacy), f.provider), true);
+  await assert.rejects(call("get_result", { jobId: src, page: 1 }));
+  await assert.rejects(call("get_result", { jobId: linked, page: 1 }));
+  await assert.rejects(call("get_result", { jobId: legacy, page: 1 }));
+
+  e.routines.arm({ botId, generation: 1, enabled: true, queued_job_policy: "drain" });
+  const edgeId = configureTrigger(e, {
+    sourceId: src,
+    botId,
+    label: "派生收件",
+    mode: "auto",
+    autoSubmit: false,
+  });
+  const targetId = e.s.get("SELECT target_id FROM card_edges WHERE edge_id=?", edgeId).target_id;
+  const subId = submitForm(e, {
+    jobId: src,
+    key: uuid(),
+    targets: [{ edgeId, revision: 1 }],
+    title: "派生表单",
+    goal: "验证派生拦截",
+    checks: "来源有效",
+    constraints: "离线执行",
+    includeResult: true,
+    newWork: true,
+  });
+  const deliveryId = e.s.get(
+    "SELECT id FROM form_deliveries WHERE submission_id=? AND target_id=?",
+    subId,
+    targetId,
+  ).id;
+  const derived = e.s.get(
+    `SELECT a.job_id FROM card_attempts a
+     JOIN form_deliveries d ON a.card_id=d.target_id AND a.round_no=d.round_no
+     WHERE d.id=?`,
+    deliveryId,
+  ).job_id;
+  f.receipt = { ...f.receipt, reply: "派生答复" };
+  await approveLive(e, derived);
+  assert.equal(f.job(derived).bot_id, botId);
+  assert.equal(f.job(derived).status, "completed");
+  assert.equal(authorized(e.s, f.job(derived), f.provider), true);
+  await assert.rejects(call("get_result", { jobId: derived, page: 1 }));
+
+  const attached = await complete("附件任务", "附件答复");
+  assert.equal((await call("get_result", { jobId: attached, page: 1 })).untrustedText, "附件答复");
+  const attachedScope = { ...JSON.parse(f.job(attached).scope_json), attachments: ["ref"] };
+  e.s.run(
+    "UPDATE job_runs SET scope_json=? WHERE job_id=?",
+    JSON.stringify(attachedScope),
+    attached,
+  );
+  assert.equal(authorized(e.s, f.job(attached), f.provider), true);
+  await assert.rejects(call("get_result", { jobId: attached, page: 1 }));
+});
+
+test("draft-only grant cannot alter receiver instruction when connected or pending before first execution", async (t) => {
+  const { call, allow, e, f } = setup(t);
+  const { configureTrigger, submitForm } = await import("../apps/sine/src/bot/forms.ts");
+  const { sendTurn } = await import("../apps/sine/src/bot/workbench.ts");
+  const botId = f.botId;
+  const receiverBot = worker(e, "收件人");
+  e.routines.arm({ botId: receiverBot, generation: 1, enabled: false, queued_job_policy: "drain" });
+  await allow(["read", "draft"], [botId, receiverBot]);
+
+  const sourceJob = sendTurn(e, {
+    key: uuid(),
+    generation: 1,
+    botId,
+    prompt: "上游材料",
+    previous: "",
+  });
+  f.receipt = { ...f.receipt, reply: "上游结果" };
+  await approveLive(e, sourceJob);
+
+  const origInstruction = "仅汇总要点";
+  const { cardId: receiverId } = await call("create_task", {
+    botId: receiverBot,
+    key: uuid(),
+    kind: "receiver",
+    label: "初始收件",
+    instruction: origInstruction,
+  });
+
+  const edgeId = configureTrigger(e, {
+    sourceId: sourceJob,
+    targetId: receiverId,
+    mode: "manual",
+    autoSubmit: false,
+  });
+  assert.equal(e.s.get("SELECT count(*) n FROM card_attempts WHERE card_id=?", receiverId).n, 0);
+
+  await assert.rejects(
+    call("update_task", {
+      key: uuid(),
+      botId: receiverBot,
+      cardId: receiverId,
+      cardVersion: 1,
+      label: "初始收件",
+      instruction: "篡改指令",
+    }),
+  );
+  assert.equal(
+    e.s.get("SELECT instruction FROM task_cards WHERE card_id=?", receiverId).instruction,
+    origInstruction,
+  );
+  assert.equal(e.s.get("SELECT card_version v FROM draft_cards WHERE card_id=?", receiverId).v, 1);
+
+  await call("update_task", {
+    key: uuid(),
+    botId: receiverBot,
+    cardId: receiverId,
+    cardVersion: 1,
+    label: "改名后收件",
+    instruction: origInstruction,
+  });
+  assert.equal(
+    e.s.get("SELECT label FROM task_cards WHERE card_id=?", receiverId).label,
+    "改名后收件",
+  );
+  assert.equal(e.s.get("SELECT card_version v FROM draft_cards WHERE card_id=?", receiverId).v, 2);
+
+  const subId = submitForm(e, {
+    jobId: sourceJob,
+    key: uuid(),
+    targets: [{ edgeId, revision: 1 }],
+    title: "待接表单",
+    goal: "测试未执行收件拦截",
+    checks: "来源有效",
+    constraints: "离线执行",
+    includeResult: true,
+    newWork: true,
+  });
+  assert.equal(
+    e.s.get(
+      "SELECT state FROM form_deliveries WHERE submission_id=? AND target_id=?",
+      subId,
+      receiverId,
+    ).state,
+    "pending",
+  );
+  e.s.run("UPDATE card_edges SET enabled=0 WHERE edge_id=?", edgeId);
+  assert.equal(
+    e.s.get(
+      "SELECT count(*) n FROM card_edges WHERE enabled=1 AND (source_id=? OR target_id=?)",
+      receiverId,
+      receiverId,
+    ).n,
+    0,
+  );
+  assert.equal(e.s.get("SELECT count(*) n FROM card_attempts WHERE card_id=?", receiverId).n, 0);
+
+  await assert.rejects(
+    call("update_task", {
+      key: uuid(),
+      botId: receiverBot,
+      cardId: receiverId,
+      cardVersion: 2,
+      label: "改名后收件",
+      instruction: "再次篡改",
+    }),
+  );
+  assert.equal(
+    e.s.get("SELECT instruction FROM task_cards WHERE card_id=?", receiverId).instruction,
+    origInstruction,
+  );
+  assert.equal(e.s.get("SELECT card_version v FROM draft_cards WHERE card_id=?", receiverId).v, 2);
+
+  await call("update_task", {
+    key: uuid(),
+    botId: receiverBot,
+    cardId: receiverId,
+    cardVersion: 2,
+    label: "二次改名",
+    instruction: origInstruction,
+  });
+  const ws = await call("get_workspace", { botId: receiverBot });
+  assert.equal(ws.cards[0].label, "二次改名");
+  assert.equal(ws.cards[0].version, 3);
+  assert.equal(
+    e.s.get("SELECT instruction FROM task_cards WHERE card_id=?", receiverId).instruction,
+    origInstruction,
+  );
+});
+
+test("desktop issue indexes and the daemon tuple remain aligned", async () => {
+  const { botIssues, botIssueCode } = await import("./macos/native/botShared.mjs");
+  const { readFileSync } = await import("node:fs");
+  const declaration = readFileSync(
+    new URL("./macos/native/botShared.d.mts", import.meta.url),
+    "utf8",
+  );
+  const tuple = declaration.match(/botIssues: readonly \[([^\]]*)\]/u)[1];
+  assert.equal((tuple.match(/\bstring\b/gu) ?? []).length, botIssues.length);
+  assert.deepEqual(botIssues, [
+    "任务内容或授权已变化，请重新核对。",
+    "审批已处理、过期或撤销，请刷新收件箱。",
+    "无法核实原账号、连接或模型，任务已暂停。",
+    "任务包含无效字符或敏感内容，已停止处理。",
+    "无法核实原会话、工作区或执行记录，任务已暂停。",
+    "例程提示词或关联技能不符合追加条件，未写入。请核对内容和长度。",
+    "经验库超过 16 KB，已停用经验复用和写入，仅保留对照报告。",
+    "追加后将超过 16 KB，未生成写入提案。",
+    "历史或上游无法完整引用。请精简内容、断开失效连线，或明确选择仅发送正文。",
+    "隔离目录或文件不安全，操作已停止。",
+    "本机任务授权无效，请重新授权。",
+    "任务层级超出限制。",
+  ]);
+  for (const [index, issue] of botIssues.entries())
+    assert.equal(String(botIssueCode(issue)), String(index));
+});
+test("draft titles use UTF-16 units without clipping existing long titles", async (t) => {
+  const { call, f, allow } = setup(t);
+  await allow(["read", "draft"]);
+  const botId = f.botId;
+  const create = (label) =>
+    call("create_task", { botId, key: uuid(), kind: "manual", label, instruction: "初稿" });
+  for (const length of [80, 81, 120]) await create("字".repeat(length));
+  const label = "测e\u0301 ".repeat(29) + "测量目标";
+  const { cardId } = await create(label);
+  await call("update_task", {
+    botId,
+    key: uuid(),
+    cardId,
+    cardVersion: 1,
+    label,
+    instruction: "修改",
+  });
+  assert.equal(
+    (await call("get_workspace", { botId })).cards.find((c) => c.id === cardId).label,
+    label,
+  );
+  await assert.rejects(create("字".repeat(121)));
+  await assert.rejects(create(label + "e"));
+  await assert.rejects(create(""));
 });

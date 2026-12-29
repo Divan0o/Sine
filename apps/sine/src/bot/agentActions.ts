@@ -1,12 +1,11 @@
 import { cancellation } from "./cancelPreview.ts";
-import { jobFor, authorized } from "./domain.ts";
+import { jobFor, independentResult } from "./domain.ts";
 import { createCard, updateCard, type CreateCardInput } from "./draftCards.ts";
 import { createBot, renameBot, sendTurn } from "./workbench.ts";
 import { configureTrigger, submitLive } from "./forms.ts";
-import { hash, invalid, need, stale, unavailable } from "./guards.ts";
-import { sourceStatusSql } from "./harnessInput.ts";
+import { canonical, hash, invalid, need, stale, unavailable } from "./guards.ts";
 import { mobileText } from "../remote/projection.ts";
-import { canonical, Grant, publicName, uuid } from "./agentGrant.ts";
+import { Grant, publicName, uuid } from "./agentGrant.ts";
 
 type Card = {
   id: string;
@@ -51,26 +50,8 @@ function job(g: Grant, id: string) {
 }
 function result(g: Grant, id: string) {
   g.check("result");
-  const j = job(g, id),
-    scope = JSON.parse(j.scope_json);
-  // Never export derived summaries, even if the destination alone is in scope.
-  need(
-    j.root_job_id === id &&
-      !j.parent_job_id &&
-      !scope.formSource &&
-      !scope.submission &&
-      !scope.historyRefs?.length &&
-      !scope.taskRefs?.length &&
-      !scope.delivery &&
-      !scope.project &&
-      !scope.harness &&
-      authorized(g.e.s, j, g.e.provider) &&
-      g.e.s.get<{ status: string }>(
-        `SELECT ${sourceStatusSql} status FROM job_runs j WHERE j.job_id=?`,
-        id,
-      )?.status === "available",
-    unavailable,
-  );
+  const j = job(g, id);
+  need(independentResult(g.e.s, j, g.e.provider), unavailable);
   return mobileText(j.summary_md, 65536, true);
 }
 function project(g: Grant, root: string) {
@@ -95,6 +76,8 @@ type Params = CreateCardInput & {
   cardId: string;
   cardVersion: number;
   offset?: number;
+  edgeAfter?: string;
+  connectionId: string;
   page: number;
   id: string;
   cursor?: string;
@@ -140,12 +123,16 @@ export async function execute(g: Grant, name: string, input: unknown) {
         }),
       };
     case "get_workspace": {
-      g.bot(a.botId);
+      const selectedBot = g.bot(a.botId);
       const rows = s.all<
-        Omit<Card, "instruction"> & { jobId: string | null; status: string | null }
+        Omit<Card, "instruction"> & {
+          jobId: string | null;
+          status: string | null;
+          automatic: number;
+        }
       >(
         cardFields +
-          ",j.job_id jobId,j.status" +
+          ",j.job_id jobId,j.status, EXISTS(SELECT 1 FROM card_edges x WHERE x.source_id=c.card_id AND x.enabled=1 AND x.auto_submit=1) automatic" +
           cardTables +
           `
     LEFT JOIN job_runs j ON j.job_id=(SELECT job_id FROM card_attempts x WHERE x.card_id=c.card_id
@@ -160,16 +147,36 @@ export async function execute(g: Grant, name: string, input: unknown) {
             edges +
               ` WHERE enabled=1 AND source_id IN (SELECT value FROM json_each(?))
      AND target_id IN (SELECT card_id FROM task_cards WHERE bot_id IN (SELECT value FROM json_each(?)))
-     ORDER BY edge_id LIMIT 101`,
+     AND edge_id>? ORDER BY edge_id LIMIT 101`,
             JSON.stringify(page.map((r) => r.id)),
             JSON.stringify([...g.pins.keys()]),
+            a.edgeAfter ?? "",
           )
         : [];
       return {
-        cards: page.map(({ label, ...rest }) => ({ ...rest, label: publicName(label) })),
+        cards: page.map(({ label, automatic, ...rest }) => ({
+          ...rest,
+          label: publicName(label),
+          start: !g.permissions.has("run")
+            ? "not_granted"
+            : selectedBot.status !== "active"
+              ? "inactive"
+              : rest.kind !== "manual" || selectedBot.role !== "standard"
+                ? "not_manual"
+                : rest.rounds || rest.jobId
+                  ? "already_started"
+                  : !g.budget
+                    ? "budget_exhausted"
+                    : automatic
+                      ? "automatic_route"
+                      : "requestable",
+        })),
         more: rows.length > 50,
         edges: routes.slice(0, 100),
         moreEdges: routes.length > 100,
+        ...(routes.length > 100 ? { edgeAfter: routes[99]!.id } : {}),
+        scopes: [...g.permissions],
+        remaining: g.budget,
       };
     }
     case "get_task": {
@@ -187,16 +194,21 @@ export async function execute(g: Grant, name: string, input: unknown) {
     }
     case "wait_for_changes":
       return g.wait(a.cursor);
+    case "get_command_status":
+      return g.receipt(a.connectionId, a.key);
     case "get_request_status": {
       const r = g.requests.get(a.id);
       need(r, unavailable);
       g.pending(r);
+      if (r.root && r.state === "completed")
+        return { status: r.state, root: project(g, r.root).root };
       return { status: r.state };
     }
     case "get_project":
       return project(g, a.root);
     case "preview_project": {
       g.check("project");
+      for (const [id, prior] of g.previews) if (prior.expires <= e.clock()) g.previews.delete(id);
       need(g.previews.size < 8 && !g.writing, unavailable);
       const team = { ...a, repo: g.repo, auto: false };
       for (const id of [a.botId, a.reviewerId, ...a.workers.map((w) => w.botId)]) g.bot(id);
@@ -212,7 +224,7 @@ export async function execute(g: Grant, name: string, input: unknown) {
         g.check("project");
         need(typeof p !== "string", stale);
         g.previews.set(preview, {
-          signature: hash(canonical(team)),
+          signature: hash(canonical({ ...team, key: undefined })),
           pin: p.pin,
           expires: e.clock() + 120000,
         });
@@ -260,7 +272,7 @@ export async function execute(g: Grant, name: string, input: unknown) {
           );
         }
         const p = { ...a, key, generation: b.auth_generation };
-        return { cardId: name === "create_task" ? createCard(e, p) : updateCard(e, p) };
+        return { cardId: name === "create_task" ? createCard(e, p) : updateCard(e, p, "agent") };
       }
       case "start_task": {
         const b = g.bot(a.botId),
@@ -280,16 +292,17 @@ export async function execute(g: Grant, name: string, input: unknown) {
           ),
           unavailable,
         );
-        g.reserve();
-        const jobId = sendTurn(e, {
-          key,
-          botId: a.botId,
-          generation: b.auth_generation,
-          previous: "",
-          cardId: row.id,
-          cardVersion: a.cardVersion,
-          prompt: row.instruction || row.label,
-        });
+        const jobId = await g.withBudget(key, () =>
+          sendTurn(e, {
+            key,
+            botId: a.botId,
+            generation: b.auth_generation,
+            previous: "",
+            cardId: row.id,
+            cardVersion: a.cardVersion,
+            prompt: row.instruction || row.label,
+          }),
+        );
         g.roots.add(jobId);
         return { jobId };
       }
@@ -449,21 +462,22 @@ export async function execute(g: Grant, name: string, input: unknown) {
             g.check("run");
             edge(g, a.edgeId, a.revision);
             if (a.includeResult) result(g, a.jobId);
-            g.reserve();
-            return submitLive(
-              e,
-              {
-                key,
-                jobId: a.jobId,
-                targets: [{ edgeId: a.edgeId, revision: a.revision }],
-                title: a.title,
-                goal: a.goal,
-                checks: a.checks,
-                constraints: a.constraints,
-                includeResult: a.includeResult,
-                newWork: false,
-              },
-              g.abort.signal,
+            return g.withBudget(key, () =>
+              submitLive(
+                e,
+                {
+                  key,
+                  jobId: a.jobId,
+                  targets: [{ edgeId: a.edgeId, revision: a.revision }],
+                  title: a.title,
+                  goal: a.goal,
+                  checks: a.checks,
+                  constraints: a.constraints,
+                  includeResult: a.includeResult,
+                  newWork: false,
+                },
+                g.abort.signal,
+              ),
             );
           },
         );
@@ -472,7 +486,12 @@ export async function execute(g: Grant, name: string, input: unknown) {
         const { preview, ...body } = a,
           p = g.previews.get(preview),
           team = { ...body, repo: g.repo, auto: false };
-        need(p && p.expires > e.clock() && p.signature === hash(canonical(team)), stale);
+        need(
+          p &&
+            p.expires > e.clock() &&
+            p.signature === hash(canonical({ ...team, key: undefined })),
+          stale,
+        );
         g.previews.delete(preview);
         return g.request(
           "发起项目 · 逐次审批外发",
@@ -480,13 +499,12 @@ export async function execute(g: Grant, name: string, input: unknown) {
           async () => {
             g.check("project");
             need(p.expires > e.clock(), stale);
-            g.reserve();
-            const root = await e.coordinator.request(
-              { ...team, key: preview, expected: p.pin },
-              g.abort.signal,
+            const root = await g.withBudget(preview, () =>
+              e.coordinator.request({ ...team, key: preview, expected: p.pin }, g.abort.signal),
             );
             need(typeof root === "string", stale);
             g.roots.add(root);
+            return { projectRoot: root };
           },
         );
       }
@@ -498,12 +516,13 @@ export async function execute(g: Grant, name: string, input: unknown) {
           choice = repair ? "repair" : a.choice;
         return g.request("项目变更 · " + choice, a.root + " · 版本 " + row.revision, () => {
           need(project(g, a.root).revision === row.revision, stale);
-          if (repair) g.reserve();
-          return e.coordinator.decide(
-            repair ? "resolve" : "state",
-            { key, choice, root: a.root, revision: a.revision },
-            g.abort.signal,
-          );
+          const decide = () =>
+            e.coordinator.decide(
+              repair ? "resolve" : "state",
+              { key, choice, root: a.root, revision: a.revision },
+              g.abort.signal,
+            );
+          return repair ? g.withBudget(key, decide) : decide();
         });
       }
       default:

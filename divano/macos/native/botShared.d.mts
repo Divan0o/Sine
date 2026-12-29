@@ -20,6 +20,8 @@ export const botIssues: readonly [
   string,
   string,
   string,
+  string,
+  string,
 ];
 export function botText(value: unknown, max?: number, multiline?: boolean): string;
 export function harnessText(value: unknown, max?: number): string;

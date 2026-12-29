@@ -88,6 +88,8 @@ const transitions = {
   expired: [],
 } as const;
 export type Status = keyof typeof transitions;
+export const terminalStatus = (status: string) =>
+  Object.hasOwn(transitions, status) && transitions[status as Status].length === 0;
 export const botFor = (s: BotStore, id: string) => {
   const b = s.get<Bot>("SELECT * FROM bots WHERE bot_id=?", id);
   need(b, invalid);
@@ -495,6 +497,40 @@ function authorizedJob(s: BotStore, j: Job, provider: Provider, ctx: AuthContext
     ctx.visited.delete(j.job_id);
   }
 }
+// Workbench results are a separate disclosure. A valid provider binding alone
+// cannot authorize exporting history or attachments to a different principal.
+export function independentResult(s: BotStore, j: Job, provider: Provider) {
+  if (j.root_job_id !== j.job_id || j.parent_job_id || j.status !== "completed") return false;
+  const scope: unknown = JSON.parse(j.scope_json);
+  if (!isPlainRecord(scope) || !authorized(s, j, provider) || !hasReceiptEvidence(s, j))
+    return false;
+  if (
+    [
+      "formSource",
+      "submission",
+      "historyRefs",
+      "taskRefs",
+      "delivery",
+      "project",
+      "harness",
+      "attachments",
+      "verificationOf",
+      "workerPatch",
+    ].some((k) => Object.hasOwn(scope, k))
+  )
+    return false;
+  const turn = s.get<{ previous_id: string | null; body_only: number }>(
+    "SELECT previous_id,body_only FROM task_numbers WHERE job_id=?",
+    j.job_id,
+  );
+  if (!turn || s.get("SELECT 1 FROM job_attachments WHERE job_id=? LIMIT 1", j.job_id))
+    return false;
+  if (turn.previous_id || Object.hasOwn(scope, "conversation")) {
+    return !!turn.previous_id && turn.body_only === 1 && typeof scope.conversation === "string";
+  }
+  return true;
+}
+
 export function authorized(s: BotStore, j: Job, provider: Provider, onRevoked?: () => void) {
   return authorizedJob(s, j, provider, {
     onRevoked,

@@ -1,8 +1,9 @@
 import { NodeCrypto, NodeFS } from "./platform.ts";
 import type { BotEngine } from "./orchestrator.ts";
-import { editableBot, botFor, sameBinding, type Bot } from "./domain.ts";
+import { editableBot, botFor, sameBinding, terminalStatus, type Bot } from "./domain.ts";
 import {
   localError,
+  canonical,
   exact,
   hash,
   invalid,
@@ -32,23 +33,13 @@ export function publicName(text: string) {
     return "已隐藏";
   }
 }
-export function canonical(v: unknown): string {
-  return JSON.stringify(v, (_, x) =>
-    x && typeof x === "object" && !Array.isArray(x)
-      ? Object.fromEntries(
-          Object.keys(x)
-            .sort()
-            .map((k) => [k, x[k]]),
-        )
-      : x,
-  );
-}
 export type Confirmation = {
   id: string;
   title: string;
   detail: string;
   expires: number;
   state: string;
+  root?: string;
   perform?: (() => Promise<unknown> | unknown) | undefined;
 };
 export class Grant {
@@ -210,9 +201,38 @@ export class Grant {
     need(this.pins.has(id), unavailable);
     return botFor(this.e.s, id);
   }
+  private actor(id: string) {
+    const pins = [...this.pins.keys()].sort().map((key) => {
+      const bot = this.pins.get(key)!;
+      return [
+        key,
+        bot.auth_generation,
+        bot.role,
+        bot.account_stamp,
+        bot.connection_stamp,
+        bot.provider_id,
+        bot.model_id,
+      ];
+    });
+    return hash(canonical([id, pins, [...this.permissions].sort(), this.repo, this.repoPin]));
+  }
+  receipt(connectionId: string, key: string) {
+    this.check();
+    if (this.repo) this.check("project");
+    const row = this.e.s.get<{ operation: string; state: string }>(
+      "SELECT operation,state FROM agent_commands WHERE actor=? AND request_hash=?",
+      this.actor(connectionId),
+      hash(key),
+    );
+    need(row, unavailable);
+    return {
+      operation: row.operation,
+      status: row.state === "claimed" ? "needs_verification" : row.state,
+    };
+  }
   charge(bytes: number) {
+    need(this.bytes + bytes <= 2 * 1024 * 1024, unavailable);
     this.bytes += bytes;
-    need(this.bytes <= 2 * 1024 * 1024, unavailable);
   }
   reserve() {
     this.check();
@@ -221,11 +241,29 @@ export class Grant {
         "SELECT status FROM job_runs WHERE job_id=?",
         id,
       );
-      if (row && ["completed", "cancelled", "failed", "rejected"].includes(row.status))
-        this.roots.delete(id);
+      if (row && terminalStatus(row.status)) this.roots.delete(id);
     }
     need(this.budget > 0 && this.roots.size < Math.min(3, this.pins.size), unavailable);
     this.budget--;
+  }
+  async withBudget<T>(key: string, work: () => T | Promise<T>): Promise<T> {
+    this.reserve();
+    try {
+      return await work();
+    } catch (error) {
+      // Every launch is persisted before dispatch. Only a verified absence
+      // of all corresponding receipts permits returning the reservation.
+      const committed = this.e.s.get(
+        `SELECT 1 FROM job_runs WHERE idempotency_key=? UNION ALL
+        SELECT 1 FROM project_decisions WHERE key=? UNION ALL
+        SELECT 1 FROM form_submissions WHERE request_key=? LIMIT 1`,
+        "turn:" + key,
+        key,
+        key,
+      );
+      if (!committed) this.budget++;
+      throw error;
+    }
   }
   request(title: string, detail: string, perform: NonNullable<Confirmation["perform"]>) {
     need(this.requests.size < 32 && detail.length <= 2000, unavailable);
@@ -260,7 +298,14 @@ export class Grant {
     r.state = "processing";
     this.writing = true;
     try {
-      await perform();
+      const result = await perform();
+      if (
+        result &&
+        typeof result === "object" &&
+        "projectRoot" in result &&
+        typeof result.projectRoot === "string"
+      )
+        r.root = result.projectRoot;
       r.state = "completed";
     } catch (error) {
       r.state = "expired";
@@ -278,20 +323,22 @@ export class Grant {
       need(old.fingerprint === fingerprint, invalid);
       return old.result;
     }
-    need(!this.writing && this.claims < 128, unavailable);
+    // Leave enough room to acknowledge the command before a possible side effect.
+    need(!this.writing && this.claims < 128 && this.bytes <= 2 * 1024 * 1024 - 60000, unavailable);
     // A client key cannot alias a native command. A lost reply is never permission to resend.
     const { s } = this.e;
     need(
       s.run(
         "INSERT OR IGNORE INTO agent_commands VALUES(?,?,?,?,'claimed',?)",
         request,
-        hash(this.id),
+        this.actor(this.id),
         op,
         fingerprint,
         this.e.clock(),
       ) === 1,
       stale,
     );
+    const before = s.get<{ n: number }>("SELECT total_changes() n")?.n;
     this.claims++;
     this.writing = true;
     try {
@@ -299,6 +346,14 @@ export class Grant {
       this.commands.set(request, { fingerprint, result });
       s.run("UPDATE agent_commands SET state='completed' WHERE request_hash=?", request);
       return result;
+    } catch (error) {
+      // Unknown outcomes retain their claim. Never run an old key again.
+      if (before !== undefined && before === s.get<{ n: number }>("SELECT total_changes() n")?.n)
+        s.run(
+          "UPDATE agent_commands SET state='rejected' WHERE request_hash=? AND state='claimed'",
+          request,
+        );
+      throw error;
     } finally {
       this.writing = false;
     }

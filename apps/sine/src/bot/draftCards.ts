@@ -132,7 +132,11 @@ export function createCard(e: BotEngine, p: CreateCardInput): string {
   });
 }
 
-export function updateCard(e: BotEngine, p: UpdateCardInput): string {
+export function updateCard(
+  e: BotEngine,
+  p: UpdateCardInput,
+  actor: "desktop" | "agent" = "desktop",
+): string {
   const { s } = e;
   need(
     protocolUUID(p.botId) &&
@@ -166,6 +170,22 @@ export function updateCard(e: BotEngine, p: UpdateCardInput): string {
     need(row && row.bot_id === p.botId, invalid);
     need(!isProjectCard(s, p.cardId), invalid);
     need(row.card_version === p.cardVersion, stale);
+    if (actor === "agent") {
+      need(!s.get("SELECT 1 FROM card_attempts WHERE card_id=? LIMIT 1", p.cardId), stale);
+      if (row.instruction !== instruction) {
+        need(
+          !s.get(
+            `SELECT 1 FROM card_edges WHERE enabled=1 AND (source_id=? OR target_id=?)
+          UNION ALL SELECT 1 FROM form_deliveries WHERE target_id=? AND state IN ('pending','accepted')
+          LIMIT 1`,
+            p.cardId,
+            p.cardId,
+            p.cardId,
+          ),
+          stale,
+        );
+      }
+    }
 
     if (row.label === label && row.instruction === instruction) {
       return p.cardId;
