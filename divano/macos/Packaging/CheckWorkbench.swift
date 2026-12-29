@@ -306,8 +306,9 @@ private final class CheckWorkbench: NSObject {
       window.orderFrontRegardless()
       pump(until: Date().addingTimeInterval(0.5))
     } else {
-      window.setContentSize(NSSize(width: 1125, height: 740))
-      host.frame = NSRect(origin: .zero, size: NSSize(width: 1125, height: 740))
+      // Use the configured window geometry for offscreen and onscreen tests alike.
+      let size = window.contentLayoutRect.size
+      host.frame = NSRect(origin: .zero, size: size)
       window.contentView = host
       host.layoutSubtreeIfNeeded()
       CATransaction.flush()
@@ -420,6 +421,7 @@ private final class CheckWorkbench: NSObject {
     var result: DeskObject = [
       "scenario": scenario, "mode": foreground ? "foreground" : "background",
       "visibleFrames": foreground, "offscreenTiming": !foreground,
+      "width": window.contentLayoutRect.width, "textScale": model.scale,
       "activationPolicy": NSApp.activationPolicy().rawValue,
       "jobs": jobs, "bots": count,
       "inboxJobs": recent ? min(32, jobs) : jobs, "trackPageReads": trackPageReads, "routes": bots.routes.count,
@@ -462,6 +464,9 @@ private final class CheckWorkbench: NSObject {
     if !backgroundIsolated() {
       misses += 1
       exceeded.append("backgroundIsolation")
+    }
+    if args.contains("--narrow") && (window.contentLayoutRect.width != 820 || window.contentView?.bounds.width != 820) {
+      exceeded.append("narrowGeometry")
     }
     result["misses"] = misses
     result["summary"] = summary
