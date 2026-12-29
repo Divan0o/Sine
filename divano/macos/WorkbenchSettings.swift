@@ -49,14 +49,56 @@ struct SettingsLayer: View {
     let page = bots.settingsPage
     let visible = page != nil
     if visible || keepGeneral {
-      WorkbenchSettings(model: model, bots: bots)
-        .opacity(visible ? 1 : 0)
-        .allowsHitTesting(visible)
+      SettingsSurface(model:model,bots:bots,visible:visible)
+        .frame(maxWidth:.infinity,maxHeight:.infinity)
         .accessibilityHidden(!visible)
         .onChange(of: page, initial:true) { _, destination in
           if let destination { keepGeneral = destination == SettingsCategory.general.rawValue }
         }
     }
+  }
+}
+
+// A single opaque hit target covers the lanes, including gaps between controls.
+// A hidden cached page must never receive a mouse, key or accessibility event.
+struct SettingsSurface: NSViewRepresentable {
+  let model:SineSession
+  let bots:BotSlice
+  let visible:Bool
+
+  final class Container: NSView {
+    let page:NSHostingView<WorkbenchSettings>
+    init(page:WorkbenchSettings) {
+      self.page = NSHostingView(rootView:page)
+      super.init(frame:.zero)
+      self.page.sizingOptions = []
+      self.page.autoresizingMask = [.width,.height]
+      self.page.frame = bounds
+      addSubview(self.page)
+    }
+    required init?(coder:NSCoder) { nil }
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if !page.isHidden { resignCoveredEditor(showing:true) }
+    }
+    func resignCoveredEditor(showing:Bool) {
+      guard let window, let responder = window.firstResponder as? NSView,
+        responder.window === window, responder.isDescendant(of:self) != showing else { return }
+      window.makeFirstResponder(nil)
+    }
+    override func hitTest(_ point:NSPoint) -> NSView? {
+      guard !page.isHidden, !isHidden, frame.contains(point) else { return nil }
+      return super.hitTest(point) ?? self
+    }
+  }
+
+  func makeNSView(context:Context) -> Container {
+    Container(page: WorkbenchSettings(model:model,bots:bots))
+  }
+  func updateNSView(_ container:Container, context:Context) {
+    guard container.page.isHidden == visible else { return }
+    container.resignCoveredEditor(showing:visible)
+    container.page.isHidden = !visible
   }
 }
 
@@ -119,9 +161,13 @@ struct WorkbenchSettings: View {
             .frame(maxWidth: 780, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear {
+        .task(id: bots.settingsNavigation.jump) {
           let target = bots.settingsNavigation.section
-          if page == .security && !target.isEmpty { reader.scrollTo(target, anchor:.top) }
+          guard page == .security, !target.isEmpty else { return }
+          await Task.yield()
+          guard !Task.isCancelled, activePage == .security,
+            bots.settingsNavigation.section == target else { return }
+          reader.scrollTo(target, anchor:.top)
         }
       }
     }
@@ -754,6 +800,18 @@ private struct SkillsKnowledgeSection: View {
   }
 }
 
+#if SINE_CHECKS
+struct SecuritySectionProbe: NSViewRepresentable {
+  let name:String
+  func makeNSView(context:Context) -> NSView {
+    let view = NSView()
+    view.identifier = .init("security-" + name)
+    return view
+  }
+  func updateNSView(_ view:NSView,context:Context) {}
+}
+#endif
+
 private struct SecuritySettingsSection: View {
   @ObservedObject var model: SineSession
   @ObservedObject var bots: BotSlice
@@ -761,7 +819,13 @@ private struct SecuritySettingsSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       RemoteApprovalControl(model: model, remote: bots.remote).id("remote")
+        #if SINE_CHECKS
+        .background(SecuritySectionProbe(name:"remote").frame(height:2),alignment:.top)
+        #endif
       AgentControlSection(model: model, bots: bots, management: bots.management).id("agent")
+        #if SINE_CHECKS
+        .background(SecuritySectionProbe(name:"agent").frame(height:2),alignment:.top)
+        #endif
 
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 10) {
@@ -780,6 +844,9 @@ private struct SecuritySettingsSection: View {
           }
           Spacer()
           ResidentControl(model:model, bots:bots).id("resident")
+        #if SINE_CHECKS
+        .background(SecuritySectionProbe(name:"resident").frame(height:2),alignment:.top)
+        #endif
             .buttonStyle(QuietButton(hot: true))
             .disabled(!model.online || bots.busy)
         }

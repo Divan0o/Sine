@@ -221,9 +221,10 @@ private struct StudioWorkspace: View {
       let visibleTracks = tracks
       let activeVisible = visible && !bots.settingsNavigation.isOpen && !bots.projectsOpen
       let _ = reorder.configure(
-        canReorder: canReorderBots,
+        canReorder: canReorderBots && !bots.settingsNavigation.isOpen && !bots.projectsOpen,
         orderIds: botOrderIds,
         tint: NSColor(StudioInk.accent),
+        onStale: { [weak bots = bots] in bots?.staleMenu() },
         onCommit: { ids in
           bots.reorderTracks(model, ids, expected: botOrderIds)
         },
@@ -468,7 +469,9 @@ private struct WorkbenchCover: ViewModifier {
     let settings = bots.settingsNavigation.isOpen
     let hidden = project || settings
     content
-      .allowsHitTesting(!hidden)
+      // SettingsSurface intercepts the entire window. Toggling hit testing on
+      // every native lane per visit accumulates AppKit dependency observers.
+      .allowsHitTesting(!project)
       .accessibilityHidden(hidden)
       .overlayPreferenceValue(GearAnchor.self) { anchor in
         if project {
@@ -477,7 +480,7 @@ private struct WorkbenchCover: ViewModifier {
             .background(Ink.page)
         } else {
           SettingsLayer(model: model, bots: bots)
-          if !settings, let anchor {
+          if let anchor {
             WorkbenchMenuOverlay(controller: bots.gear, anchor: anchor, scale: scale)
           }
         }
@@ -524,6 +527,7 @@ private struct GearAnchor: PreferenceKey {
   private var monitor: Any?
   #if SINE_CHECKS
     static var monitors = 0
+    private(set) var choices = 0
   #endif
 
   func toggle(in window: NSWindow?, bots: BotSlice) {
@@ -554,6 +558,9 @@ private struct GearAnchor: PreferenceKey {
 
   func choose(_ index: Int) {
     guard isOpen, let owner, Self.items.indices.contains(index) else { return }
+    #if SINE_CHECKS
+      choices += 1
+    #endif
     let destination = Self.items[index]
     dismiss()
     owner.settingsNavigation.section = destination.section
@@ -581,8 +588,8 @@ private struct WorkbenchMenuOverlay: View {
   let scale: CGFloat
 
   var body: some View {
-    if controller.isOpen {
-      GeometryReader { proxy in
+    let open = controller.isOpen
+    GeometryReader { proxy in
         let button = proxy[anchor]
         let width = min(228 * scale, max(1,proxy.size.width - 16))
         let row = 30 * scale
@@ -608,15 +615,17 @@ private struct WorkbenchMenuOverlay: View {
         .offset(x: max(8,min(proxy.size.width - width - 8,button.maxX - width)),
                 y: up ? button.minY - h - 4 : button.maxY + 4)
       }
-      .onReceive(NotificationCenter.default.publisher(
-        for: NSWindow.didResignKeyNotification, object: controller.window
-      )) { _ in controller.dismiss() }
-      .onReceive(NotificationCenter.default.publisher(
-        for: NSWindow.willCloseNotification, object: controller.window
-      )) { _ in controller.dismiss() }
+      .opacity(open ? 1 : 0)
+      .allowsHitTesting(open)
+      .accessibilityHidden(!open)
+      .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)) { note in
+        if let window = note.object as? NSWindow, window === controller.window { controller.dismiss() }
+      }
+      .onReceive(NotificationCenter.default.publisher(for:NSWindow.willCloseNotification)) { note in
+        if let window = note.object as? NSWindow, window === controller.window { controller.dismiss() }
+      }
       .onDisappear { controller.dismiss() }
       .transaction { $0.animation = nil }
-    }
   }
 
   private func entries(_ row: CGFloat) -> some View {

@@ -173,6 +173,7 @@ extension Workbench {
     guard canNavigate else { return }
     session.botSlice.gear.dismiss()
     reveal()
+    session.botSlice.settingsPage = nil
     session.botSlice.creating = true
   }
   @objc func settings() {

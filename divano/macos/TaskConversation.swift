@@ -1878,7 +1878,7 @@ struct TrackRename: View {
   private func saveRename() {
     let trimmed = name.trimmed
     guard BotChoice.validName(trimmed), !bots.botBusy(bot.id), model.online else { return }
-    guard let live = bots.currentTrack(bot), live["name"] == bot["name"] else { return }
+    guard let live = bots.currentTrack(bot), live["name"] == bot["name"] else { bots.staleMenu(); return }
     bots.send(model, "workbench.rename", ["botId": bot.id, "name": trimmed])
     rename = false
   }

@@ -294,35 +294,42 @@ private struct TrackHead: View, Equatable {
       Label(CardDraftChoice.creationTitle(bot), systemImage:"plus.square")
     }
     .disabled(!CardDraftChoice.isEligibleBot(bot))
+    .accessibilityIdentifier("card.create")
     .help(CardDraftChoice.creationHint(bot))
     if CardDraftChoice.isDisabledProvider(bot) {
-      Button("历史与清理…") { bots.settingsPage = "历史记录" }
+      Button("历史与清理…") { bots.settingsPage = "历史记录" }.accessibilityIdentifier("track.history")
     } else {
       Button("重命名…") {
         guard let live = bots.currentTrack(bot) else { return }
         draftName = live["name"]
         rename = true
       }
-      Button("Bot 设置…", action: configure)
+      .accessibilityIdentifier("track.rename")
+      Button("Bot 设置…", action: configure).accessibilityIdentifier("track.configure")
     }
     Divider()
     Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
       if bots.currentTrack(bot) != nil { solo = solo == bot.id ? "" : bot.id }
     }
+    .accessibilityIdentifier("track.solo")
     Button { move(-1) } label: { Label("上移", systemImage:"arrow.up") }
+      .accessibilityIdentifier("track.up")
       .disabled(!canReorderBots || botOrderIds.first == bot.id)
+      .help(!canReorderBots ? "当前视图无法排序" : botOrderIds.first == bot.id ? "已在首位" : "上移")
     Button { move(1) } label: { Label("下移", systemImage:"arrow.down") }
+      .accessibilityIdentifier("track.down")
       .disabled(!canReorderBots || botOrderIds.last == bot.id)
+      .help(!canReorderBots ? "当前视图无法排序" : botOrderIds.last == bot.id ? "已在末位" : "下移")
     if !CardDraftChoice.isDisabledProvider(bot) {
       Button(paused ? "恢复" : "暂停") {
         if let live = bots.currentTrack(bot) { bots.setTrack(model, live, paused ? "active" : "paused") }
-      }
+      }.accessibilityIdentifier("track.status")
     }
     if !bot.isRemoved {
       Divider()
       Button("从工作台删除，保留历史和文件…", role: .destructive) {
         if bots.currentTrack(bot) != nil { confirmingRemoval = true }
-      }
+      }.accessibilityIdentifier("track.remove")
     }
   }
 
@@ -442,9 +449,15 @@ struct WorkbenchClick: NSViewRepresentable {
   func makeNSView(context: Context) -> HitArea { HitArea() }
   func updateNSView(_ view: HitArea, context: Context) {
     view.key = key
+    #if SINE_CHECKS
+      if key == WorkbenchMenuController.items.first?.id { HitArea.firstOption = view }
+    #endif
     view.select = select
   }
   final class HitArea: NSView {
+    #if SINE_CHECKS
+      static weak var firstOption: HitArea?
+    #endif
     var key = ""
     var select: ((Int) -> Void)?
     private var pressed: String?
