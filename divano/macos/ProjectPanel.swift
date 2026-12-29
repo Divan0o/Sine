@@ -29,7 +29,6 @@ struct ProjectPanel: View {
   @SineState private var section = ProjectSection.progress
   @SineState private var older = false
   @SineState private var expanded = Set<String>()
-  @SineState private var anchor: String?
 
   var body: some View {
     GeometryReader { box in
@@ -38,6 +37,7 @@ struct ProjectPanel: View {
         HStack {
           if mode == .compact {
             Button(browse ? "返回项目" : "项目列表") { browse.toggle() }
+              .accessibilityIdentifier("project.browse")
           } else {
             Label("项目协作", systemImage: "square.stack.3d.up").font(.headline)
           }
@@ -54,9 +54,15 @@ struct ProjectPanel: View {
           }.keyboardShortcut(bots.projectsOpen ? .cancelAction : nil).accessibilityIdentifier(
             "closeProjectPanel")
         }
-        if !bots.issue.isEmpty || !bots.projectSync.isEmpty {
+        if !bots.submittedProject.isEmpty {
+          Button("查看已提交项目 · " + bots.submittedProject.prefix(8)) {
+            select(bots.submittedProject)
+          }.disabled(!model.online)
+        }
+        let syncing = bots.projectSync[bots.projectRoot] != nil
+        if syncing || (!bots.issue.isEmpty && bots.issue != "已提交，页面同步中。") {
           HStack {
-            Text(verbatim: bots.projectSync.isEmpty ? bots.issue : "已提交，页面同步中。").foregroundStyle(
+            Text(verbatim: syncing ? "已提交，页面同步中。" : bots.issue).foregroundStyle(
               Ink.warning
             ).lineLimit(2)
             Button("重新同步") { bots.send(model, "refresh") }.disabled(!model.online)
@@ -74,11 +80,14 @@ struct ProjectPanel: View {
               width: mode == .compact ? nil : min(246, max(204, box.size.width * 0.2)))
           }
           if mode != .compact { Divider() }
-          if mode != .compact || !browse {
-            ProjectWorkspace(
-              model: model, bots: bots, wide: mode == .full,
-              section: $section, older: $older, expanded: $expanded, anchor: $anchor)
-          }
+          let obscured = mode == .compact && browse
+          ProjectWorkspace(
+            model: model, bots: bots,
+            layout: .init(wide: mode == .full, scale: model.scale, online: model.online),
+            obscured: obscured,
+            section: $section, older: $older, expanded: $expanded)
+            .frame(width: obscured ? 0 : nil)
+            .clipped().allowsHitTesting(!obscured).accessibilityHidden(obscured)
         }
       }
       .padding(.horizontal, 16).padding(.vertical, 12)
@@ -99,7 +108,6 @@ struct ProjectPanel: View {
         section = .progress
         older = false
         expanded.removeAll()
-        anchor = nil
       }
     }
   }
@@ -134,6 +142,26 @@ struct ProjectPanel: View {
   }
 }
 
+/// Task card, edge and execution IDs belong to distinct namespaces.
+enum ProjectLocation: Equatable {
+  case edge(String), card(String), job(String)
+
+  func resolve(_ rows: [SineItem]) -> SineItem? {
+    let field: String, id: String
+    switch self {
+    case .edge(let value): (field, id) = ("edgeId", value)
+    case .card(let value): (field, id) = ("cardId", value)
+    case .job(let value): (field, id) = ("job", value)
+    }
+    guard !id.isEmpty else { return nil }
+    // The detail query is newest round first. Prefer the original execution
+    // over a later reference to it, and a live edge over a replaced attempt.
+    let matches = rows.filter { $0[field] == id }
+    if field == "job" { return matches.first { $0["status"] != "reused" } ?? matches.first }
+    return matches.first { $0["status"] != "superseded" } ?? matches.first
+  }
+}
+
 enum ProjectAction {
   static func title(_ action: String) -> String? {
     [
@@ -156,37 +184,45 @@ extension SineItem {
 struct ProjectWorkspace: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
-  let wide: Bool
+  let layout: ProjectEditor.Layout
+  private var wide: Bool { layout.wide }
+  let obscured: Bool
   @Binding var section: ProjectSection
   @Binding var older: Bool
   @Binding var expanded: Set<String>
-  @Binding var anchor: String?
   @SineState private var cancel: SineItem?
   @SineState private var hasEdited = false
-  @SineState private var focused = false
+  @SineState private var focusedVisit: UInt64?
   @SineState private var staleConfirmation = false
 
   // Keep the editor attached after the first visit. Removing and recreating
   // AppKit text inputs also installs new text-suggestion observers every time.
   var body: some View {
     let p = bots.projectDetail
-    let editing = bots.projectsOpen && bots.projectRoot.isEmpty
-    let loaded = bots.projectsOpen && !editing && p.id == bots.projectRoot
+    let editing = bots.projectsOpen && bots.projectRoot.isEmpty && !obscured
+    let loaded = bots.projectsOpen && !bots.projectRoot.isEmpty && p.id == bots.projectRoot
     let rows = loaded ? p.items("rows") : []
-    let ready = loaded && bots.canActOnProject(p) && model.online
+    let ready = loaded && bots.canActOnProject(p) && layout.online
     ZStack(alignment: .topLeading) {
       HStack(alignment: .top, spacing: 12) {
-        ScrollView {
-          if loaded {
-            details(p, rows, ready)
-          } else if !editing && bots.projectsOpen {
-            if !bots.projectReadError.isEmpty || !bots.projectIsReading {
-              syncHint
-            } else {
-              ProgressView("正在读取项目…")
+        ScrollViewReader { reader in
+          ScrollView {
+            if loaded {
+              details(p, rows, ready)
+            } else if !bots.projectRoot.isEmpty && bots.projectsOpen {
+              if !bots.projectReadError.isEmpty || !bots.projectIsReading {
+                syncHint
+              } else {
+                ProgressView("正在读取项目…")
+              }
             }
           }
-        }.scrollPosition(id: $anchor, anchor: .top)
+          .onChange(of: focusedVisit) { _, visit in
+            if let visit, visit == bots.projectVisit, let row = bots.projectFocus?.resolve(rows) {
+              reader.scrollTo(row.projectStepID, anchor: .top)
+            }
+          }
+        }
         if wide {
           Divider()
           ScrollView {
@@ -196,8 +232,8 @@ struct ProjectWorkspace: View {
       }.buttonStyle(QuietButton()).accessibilityHidden(editing)
       if editing || hasEdited {
         WorkbenchSurface(
-          page: ProjectEditor(model: model, bots: bots, wide: wide),
-          visible: editing, layout: wide ? 1 : 0
+          page: ProjectEditor(model: model, bots: bots, layout: layout, draft: bots.projectDraft),
+          visible: editing, layout: layout
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityHidden(!editing)
@@ -208,7 +244,7 @@ struct ProjectWorkspace: View {
     .onChange(of: bots.projectRoot) { _, _ in
       cancel = nil
       staleConfirmation = false
-      focused = false
+      if bots.projectFocus == nil { focusedVisit = nil }
     }
     .confirmationDialog(
       "取消整个项目？",
@@ -236,6 +272,9 @@ struct ProjectWorkspace: View {
       Text(verbatim: (p.flag("paused") ? "已暂停 · " : "") + p["stage"] + " · 第 \(p.count("round")) 轮")
         .fontWeight(.semibold)
       if !ready || staleConfirmation { syncHint }
+      if let focus = bots.projectFocus, focus.resolve(rows) == nil, !bots.projectIsReading {
+        Text("该步骤不在当前结果中，请核对原任务或往轮记录。").foregroundStyle(Ink.sub)
+      }
       if !wide { side(p, rows, ready) }
       HStack(spacing: 4) {
         ForEach(ProjectSection.allCases, id: \.rawValue) { tab in
@@ -268,6 +307,7 @@ struct ProjectWorkspace: View {
           VStack(alignment: .leading, spacing: 6) {
             Text(
               verbatim: "第 \(note.count("round")) 轮 · " + note["issue"] + " · " + note["severity"]
+                + (note["owner"].isEmpty ? "" : " · 执行 " + note["owner"])
             ).fontWeight(.medium)
             Text(verbatim: note["finding"]).textSelection(.enabled)
           }.frame(maxWidth: .infinity, alignment: .leading).card()
@@ -281,15 +321,14 @@ struct ProjectWorkspace: View {
         if deliveries.isEmpty { Text("还没有可查看的交付结果。").foregroundStyle(Ink.sub) }
         ForEach(deliveries, id: \.projectStepID) { row in step(row, p, ready, output: true) }
       }
-    }.scrollTargetLayout().padding(10).frame(maxWidth: .infinity, alignment: .leading)
-      .onAppear {
-        guard !focused, !bots.projectFocus.isEmpty,
-          let step = rows.first(where: { $0["job"] == bots.projectFocus })
+    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+      .onChange(of: bots.projectIsReading ? nil : bots.projectVisit, initial: true) { _, visit in
+        guard let visit, visit != focusedVisit, let step = bots.projectFocus?.resolve(rows)
         else { return }
-        focused = true
+        focusedVisit = visit
+        section = .progress
         older = step.count("round") != p.count("round")
         expanded.insert(step.projectStepID)
-        anchor = step.projectStepID
       }
   }
 
@@ -297,7 +336,7 @@ struct ProjectWorkspace: View {
     let rows = p.items("rows")
     let scope = Set(rows.map { $0["job"] }.filter { !$0.isEmpty }).union([p.id])
     let count = bots.tickets.filter { scope.contains($0["jobId"]) }.count
-    let origin = rows.first { $0["job"] == bots.projectFocus }.map(role) ?? "项目详情"
+    let origin = bots.projectFocus?.resolve(rows).map(role) ?? "项目详情"
     return
       "从\(origin)发起，取消「\(p["goal"])」第 \(p.count("round")) 轮及全部关联任务和连线。当前可见 \(scope.count) 项任务、\(count) 张待审批单，还包含其他关联任务。未执行的许可将撤销，已发出的动作无法撤回，结果不确定时仍需核对。"
   }
@@ -423,6 +462,6 @@ struct ProjectWorkspace: View {
 
 extension SineItem {
   fileprivate var findingID: String {
-    String(count("round")) + "/" + self["issue"] + "/" + self["finding"]
+    String(count("round")) + "/" + self["issue"]
   }
 }

@@ -300,19 +300,34 @@ struct TaskCollaboration: View {
         }
       }
       pendingRequests
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          switch tab {
-          case .triggers:
-            triggersTab
-          case .submit:
-            submitTab
-          case .inbox:
-            inboxTab
+      ScrollViewReader { proxy in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 14) {
+            switch tab {
+            case .triggers:
+              triggersTab
+            case .submit:
+              submitTab
+            case .inbox:
+              inboxTab
+            }
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(16)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
+        .task {
+          guard let anchor = bots.wireAnchor else { return }
+          bots.wireAnchor = nil
+          guard bots.collaborationRoutes.byID[anchor] != nil else {
+            notice = "原连线已不可用，请核对当前列表。"
+            return
+          }
+          tab = .triggers
+          if !displayedRoutes.contains(where: { $0.id == anchor }) { showAllRoutes = true }
+          await Task.yield()
+          guard !Task.isCancelled, bots.collaborationOpen, tab == .triggers else { return }
+          proxy.scrollTo(anchor, anchor: .center)
+        }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1099,7 +1114,7 @@ struct TaskCollaboration: View {
             .foregroundStyle(Ink.sub)
           Spacer(minLength: 4)
           Button("打开项目…") {
-            bots.openProject(model, root: route["projectId"],anchor:route["targetJobId"])
+            bots.openProject(model, root: route["projectId"], anchor: route.id, step: .edge(route.id))
           }
           .buttonStyle(QuietButton(pad: 5))
         } else if isRemoved {
@@ -2721,7 +2736,12 @@ private struct CollabTaskPicker: View {
     let fresh: Bool
     var id: String { bucket + "/" + slot }
     @MainActor var label: String {
-      let action = bucket == decisionBucket ? slot.split(separator:".").last.map(String.init) : nil
+      let parts = slot.split(separator: ".")
+      if bucket == decisionBucket, parts.count == 5, parts[1] == "delivery" {
+        let title = parts.last == "accept" ? "接收投递" : "拒绝投递"
+        return "\(title) · 项目 \(parts[2]) · 表单 \(parts[3].prefix(8))"
+      }
+      let action = bucket == decisionBucket ? parts.last.map(String.init) : nil
       let title = action.flatMap(ProjectAction.title) ?? names[bucket] ?? "请求"
       return title + " · " + String(slot.prefix(12))
     }
@@ -2770,9 +2790,16 @@ private struct CollabTaskPicker: View {
     cache.reset()
     return Entry(bucket:bucket,slot:slot,key:key,fresh:true)
   }
+  // Keep the persisted v1 encoding exactly the same across previews and retries.
+  static func fingerprint(_ fields: DeskObject) -> String? {
+    guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return nil }
+    return fingerprint(bytes)
+  }
+  static func fingerprint(_ bytes: Data) -> String {
+    Data(SHA256.hash(data: bytes)).base64EncodedString()
+  }
   static func reserveReceiver(_ fields: DeskObject) -> Entry? {
-    guard let bytes = try? JSONSerialization.data(withJSONObject:fields,options:[.sortedKeys]) else { return nil }
-    let slot = Data(SHA256.hash(data:bytes)).base64EncodedString()
+    guard let slot = fingerprint(fields) else { return nil }
     return reserve(bucket:receiverBucket,slot:slot)
   }
 }
@@ -2808,7 +2835,6 @@ struct PendingCollabRequests: View {
           guard canWrite else { return }
           entry.finish(committed:true)
           bots.invalidateProjectPreview()
-
         }
         Button("取消",role:.cancel) {}
       } message: { entry in Text(verbatim:entry.label + " · 清除后重复提交可能造成重复任务。") }

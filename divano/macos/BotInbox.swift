@@ -22,6 +22,21 @@ import SwiftUI
   }
 }
 
+// The same fine-grained observation as settings. A detail receipt should
+// invalidate the project view, never rebuild every track and conversation.
+@MainActor @Observable private final class ProjectNavigation {
+  var visit: UInt64 = 0
+  var reading: String?
+  var projectsOpen = false
+  var projectRoot = ""
+  var projectDetail = SineItem()
+  var submittedProject = ""
+  var projectFocus: ProjectLocation?
+  var projectReadError = ""
+  var projectSync = [String:FormOperation]()
+  var projectPreview = SineItem()
+}
+
 // Only small, request-scoped metadata survives a panel switch. No draft text or attachment bytes.
 @MainActor @Observable final class FormOperation {
   enum State { case sending, rejected, unknown, syncing, saved, changed, preview }
@@ -240,21 +255,49 @@ import SwiftUI
   var projectNeeds: [SineItem] {
     projects.filter { !$0.flag("paused") && ($0.count("waiting") > 0 || ["confirming","attention","changes","reissue"].contains($0["state"])) }
   }
-  @Published var projectsOpen = false
-  @Published private(set) var projectRoot = ""
-  @Published private(set) var projectDetail = SineItem()
-  private var projectRequest: (digest: SHA256.Digest, key: String)?
+  private let projectPage = ProjectNavigation()
+  var projectsOpen: Bool {
+    get { projectPage.projectsOpen }
+    set { projectPage.projectsOpen = newValue }
+  }
+  private(set) var projectRoot: String {
+    get { projectPage.projectRoot }
+    set { projectPage.projectRoot = newValue }
+  }
+  private(set) var projectDetail: SineItem {
+    get { projectPage.projectDetail }
+    set { projectPage.projectDetail = newValue }
+  }
+  private var projectRequest: (digest: String, key: String)?
   private var detailRetry = 0
   private var draftEpoch: UInt64 = 0
-  private var visit: UInt64 = 0
+  private var visit: UInt64 {
+    get { projectPage.visit }
+    set { projectPage.visit = newValue }
+  }
   private var detailStream = ""
   private var lastProject = ""
-  private var projectLaunch: (source:String, root:String, anchor:String, token:UInt64)?
+  private(set) var submittedProject: String {
+    get { projectPage.submittedProject }
+    set { projectPage.submittedProject = newValue }
+  }
+  private var projectLaunch: (source:String, root:String, anchor:String, step:ProjectLocation?, token:UInt64)?
   private var projectReturn: (source:String, anchor:String)?
   @Published var inboxAnchor: String?
-  @Published private(set) var projectFocus = ""
-  @Published private(set) var projectReadError = ""
-  @Published private(set) var projectSync = [String:FormOperation]()
+  var wireAnchor: String?
+  private(set) var projectFocus: ProjectLocation? {
+    get { projectPage.projectFocus }
+    set { projectPage.projectFocus = newValue }
+  }
+  var projectVisit: UInt64 { visit }
+  private(set) var projectReadError: String {
+    get { projectPage.projectReadError }
+    set { projectPage.projectReadError = newValue }
+  }
+  private(set) var projectSync: [String:FormOperation] {
+    get { projectPage.projectSync }
+    set { projectPage.projectSync = newValue }
+  }
   lazy var projectDraft = ProjectDraft(self)
 
   var creatingProject: Bool { pending("workbench.startProject") }
@@ -262,15 +305,13 @@ import SwiftUI
     var projectReadCount: Int { reads.values.filter { $0.method == "workbench.getProject" }.count }
   #endif
   var projectIsReading: Bool {
-    !projectRoot.isEmpty && reads.values.contains {
-      $0.method == "workbench.getProject" && ($0.fields["root"] as? String) == projectRoot
-    }
+    !projectRoot.isEmpty && projectPage.reading == projectRoot
   }
   var pendingProjectEntries: [CollabKeyStore.Entry] {
     CollabKeyStore.entries.filter { $0.bucket == CollabKeyStore.projectBucket || $0.bucket == CollabKeyStore.decisionBucket }
   }
   private func decisionPrefix(_ root:String) -> String {
-    projectSlot(SHA256.hash(data: Data(root.utf8))) + "."
+    CollabKeyStore.fingerprint(Data(root.utf8)) + "."
   }
   func hasUnresolvedDecision(_ root:String) -> Bool {
     let prefix = decisionPrefix(root)
@@ -307,22 +348,29 @@ import SwiftUI
   func resolveProjectDelivery(_ model:SineSession, detail:SineItem, delivery:String, accept:Bool) {
     guard canActOnProject(detail), !detail.flag("paused"), !delivery.isEmpty,
       projectDetail.items("rows").contains(where: { $0["delivery"] == delivery }) else { return }
+    // A delivery is already idempotent server-side. Reserve its decision locally
+    // until a matching receipt and projection, or explicit manual reconciliation.
+    let slot = decisionPrefix(detail.id) + "delivery." + String(detail.id.prefix(8)) + "."
+      + CollabKeyStore.fingerprint(Data(delivery.utf8)) + (accept ? ".accept" : ".decline")
+    guard let entry = CollabKeyStore.reserve(bucket: CollabKeyStore.decisionBucket, slot: String(slot)), entry.fresh else {
+      issue = "请先核对已有项目决定。"
+      return
+    }
     let fields:DeskObject = ["id":delivery, "accept":accept]
-    send(model, "workbench.resolveForm", fields, form:FormOperation(fields,inspect:visit), project:detail.id)
+    send(model, "workbench.resolveForm", fields, form:FormOperation(fields,inspect:visit,reservation:entry), project:detail.id)
   }
   func invalidateProjectPreview() {
     draftEpoch &+= 1
     projectRequest = nil
     if !projectPreview["pin"].isEmpty { projectPreview = SineItem() }
   }
-  private func projectSlot(_ digest: SHA256.Digest) -> String {
-    Data(digest).base64EncodedString()
+  private(set) var projectPreview: SineItem {
+    get { projectPage.projectPreview }
+    set { projectPage.projectPreview = newValue }
   }
-  @Published private(set) var projectPreview = SineItem()
   func preflight(for fields: DeskObject) -> SineItem? {
     guard !projectPreview["pin"].isEmpty,
-      let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
-      projectRequest?.digest == SHA256.hash(data: bytes)
+      let digest = CollabKeyStore.fingerprint(fields), projectRequest?.digest == digest
     else { return nil }
     return projectPreview
   }
@@ -331,16 +379,17 @@ import SwiftUI
     openProject(model,root:id)
   }
 
-  func openProject(_ model: SineSession, root: String = "", anchor: String = "") {
-    guard !model.isAuthorizingOrConfirming, !model.app.pendingTerminate else { return }
-    gear.dismiss()
+  func openProject(_ model: SineSession, root: String = "", anchor: String = "", step: ProjectLocation? = nil) {
+    guard !model.isAuthorizingOrConfirming, !model.app.pendingTerminate,
+          !editingWorkbench, projectLaunch == nil else { return }
     let source = model.panel?.id ?? (collaborationOpen ? "wires" : "")
     guard source.isEmpty || ["botInbox","botJobs","wires"].contains(source) else { return }
+    leaveSettings()
     visit &+= 1
-    let focus = anchor.isEmpty ? target : anchor
+    let focus = step ?? (anchor.isEmpty || anchor == root ? nil : ProjectLocation.job(anchor))
     if projectsOpen && root == projectRoot { reads = reads.filter { $0.value.method != "workbench.getProject" } }
     if !source.isEmpty {
-      projectLaunch = (source,root,focus,visit)
+      projectLaunch = (source,root,anchor,focus,visit)
       if source == "wires" { collaborationOpen = false }
       else {
         model.closePanel()
@@ -349,21 +398,22 @@ import SwiftUI
       return
     }
     projectReturn = nil
-    enterProject(model,root:root,anchor:focus)
+    enterProject(model,root:root,step:focus)
   }
 
   func panelDismissed(_ model:SineSession, wires:Bool = false) {
     guard let pending = projectLaunch, (pending.source == "wires") == wires else { return }
     projectLaunch = nil
-    guard pending.token == visit, model.panel == nil, !collaborationOpen,
+    guard pending.token == visit, model.panel == nil, !collaborationOpen, !editingWorkbench,
+          !settingsNavigation.isOpen,
           !model.isAuthorizingOrConfirming, !model.app.pendingTerminate else { return }
     projectReturn = (pending.source,pending.anchor)
-    enterProject(model,root:pending.root,anchor:pending.anchor)
+    enterProject(model,root:pending.root,step:pending.step)
   }
-  private func enterProject(_ model:SineSession,root:String,anchor:String) {
-    projectsOpen = true
+  private func enterProject(_ model:SineSession,root:String,step:ProjectLocation?) {
+    if !projectsOpen { projectsOpen = true }
     showProject(model,root:root)
-    projectFocus = anchor
+    projectFocus = step
   }
   func closeProject(_ model:SineSession) {
     let origin = projectReturn
@@ -373,8 +423,10 @@ import SwiftUI
     projectsOpen = false
     clearProject(projectRoot)
     guard let origin, model.panel == nil else { return }
-    if origin.source == "wires" { collaborationOpen = true }
-    else {
+    if origin.source == "wires" {
+      wireAnchor = origin.anchor
+      collaborationOpen = true
+    } else {
       inboxAnchor = origin.anchor
       model.showBotReader(origin.source)
     }
@@ -382,10 +434,11 @@ import SwiftUI
   func showProject(_ model: SineSession, root: String, retry: Bool = false) {
     if !retry { detailRetry = 0 }
     if root.isEmpty { projectDraft.begin(selectedBot) }
+    else if submittedProject == root { submittedProject = "" }
     projectReadError = !root.isEmpty && projectSync[root] != nil ? "已提交，页面同步中。" : ""
     if root != projectRoot {
       visit &+= 1
-      projectFocus = ""
+      projectFocus = nil
       reads = reads.filter { $0.value.method != "workbench.getProject" }
       projectRoot = root
       projectDetail = SineItem()
@@ -402,7 +455,7 @@ import SwiftUI
     guard projectRoot == root && !projectsOpen else { return }
     reads = reads.filter { $0.value.method != "workbench.getProject" }
     projectRoot = ""
-    projectFocus = ""
+    projectFocus = nil
     projectReadError = ""
     detailRetry = 0
     projectDetail = SineItem()
@@ -461,6 +514,14 @@ import SwiftUI
   let layout = WorkbenchLayout()
   let composer = WorkbenchDrafts()
   @Published var browser = TrackBrowser() { didSet { trackVersion &+= 1 } }
+  // Panel commands and the gear must agree on who owns the window.
+  var editingWorkbench: Bool { creating || cardCreatorOpen || editingCard != nil }
+  var presentingEditor: Bool { collaborationOpen || editingWorkbench || projectLaunch != nil }
+  var navigationBlocked: Bool { projectsOpen || presentingEditor }
+  func leaveSettings() {
+    gear.dismiss()
+    if settingsNavigation.isOpen { settingsPage = nil }
+  }
   let settingsNavigation = WorkbenchSettingsNavigation()
   let gear = WorkbenchMenuController()
   var settingsPage: String? {
@@ -577,6 +638,7 @@ import SwiftUI
     let project: CollabKeyStore.Entry?
     let projectRoot: String
     let draftEpoch, visit: UInt64
+    let submittedSequence: UInt64?
     let method: String, owner: String, resource: String
     let draft: SentDraft?
     let uploadKey: String
@@ -623,7 +685,13 @@ import SwiftUI
     var projectStream = ""
     var projectVisit: UInt64 = 0
   }
-  private var reads = [String: Read]()
+  private var reads = [String: Read]() {
+    didSet {
+      guard projectPage.reading != nil || !projectRoot.isEmpty else { return }
+      let root = reads.values.first { $0.method == "workbench.getProject" }?.fields["root"] as? String
+      if projectPage.reading != root { projectPage.reading = root }
+    }
+  }
   private var selection = 0
   private var notified = [String:String]()
   private var lastUnfinished = 0
@@ -1047,7 +1115,10 @@ import SwiftUI
               projectReadError = "已提交，页面同步中。"
             } else {
               projectReadError = data["issue"]
-              projectDetail = SineItem()
+              // Drop potentially unauthorized data when no live listing attests this root.
+              if detailStream != projectionStream || !projects.contains(where: { $0.id == projectRoot }) {
+                projectDetail = SineItem()
+              }
             }
             return
           }
@@ -1473,7 +1544,7 @@ import SwiftUI
       formEdgeRevision = 0
       formRouteAction = .inspect
       formInspectSeq &+= 1
-      openProject(model, root: projectId, anchor:targetId)
+      openProject(model, root: projectId, anchor:edgeId, step:.edge(edgeId))
     case .reference:
       projectsOpen = false
       if action == .remove {
@@ -1565,14 +1636,20 @@ import SwiftUI
     if let op = write.form, op.state == .syncing {
       projectSync[data.id] = op
     } else if write.form?.state == .saved { write.project?.finish(committed:true) }
-    if sameDraft {
-      invalidateProjectPreview()
-      projectDraft.reset()
-    }
-    if write.visit == visit && projectsOpen && projectRoot.isEmpty && sameDraft {
+    // A reset or an authorization change expires the pin, not the submitted
+    // content. A truly newer draft must survive even if its text is identical.
+    let submitted = write.submittedSequence == projectDraft.sequence
+      && write.project?.slot == CollabKeyStore.fingerprint(projectDraft.fields.payload)
+    if submitted { projectDraft.reset() }
+    else if sameDraft && projectRequest?.key == write.project?.key { invalidateProjectPreview() }
+    if write.visit == visit && projectsOpen && projectRoot.isEmpty && submitted {
       showProject(model,root:data.id)
+    } else if projectRoot != data.id {
+      submittedProject = data.id
     }
-    if !loaded || write.form?.state == .syncing { issue = "已提交，页面同步中。" }
+    if projectRoot == data.id && (!loaded || write.form?.state == .syncing) {
+      issue = "已提交，页面同步中。"
+    }
   }
   func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil, form: FormOperation? = nil, project: String = "") {
     let read = ["workbench.getProject","workbench.previewImage","workbench.listRounds","jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
@@ -1605,12 +1682,12 @@ import SwiftUI
       roundGeneration = roundsGeneration
     }
     if operation == "workbench.startProject" {
-      guard let bytes = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
-      let digest = SHA256.hash(data: bytes)
+      guard let digest = CollabKeyStore.fingerprint(fields) else { return }
       let bucket = CollabKeyStore.projectBucket
-      let slot = projectSlot(digest)
+      let slot = digest
       let pendingKey = CollabKeyStore.load(bucket: bucket, slot: slot)
-      if let ready = preflight(for: fields), let request = projectRequest {
+      if let request = projectRequest, request.digest == digest, !projectPreview["pin"].isEmpty {
+        let ready = projectPreview
         guard pendingKey == nil else {
           invalidateProjectPreview()
           issue = "上次申请结果待核对，不能重复提交。"
@@ -1662,7 +1739,7 @@ import SwiftUI
       reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection, generation: roundGeneration, projectStream: projectionStream, projectVisit:visit)
     } else {
       if operation == "workbench.preferences" && !preferenceIssue.isEmpty { preferenceIssue = "" }
-      writes[id] = Write(form: receipt, project:projectEntry, projectRoot:fields["root"] as? String ?? project, draftEpoch:draftEpoch, visit:visit, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
+      writes[id] = Write(form: receipt, project:projectEntry, projectRoot:fields["root"] as? String ?? project, draftEpoch:draftEpoch, visit:visit, submittedSequence:projectEntry == nil ? nil : projectDraft.sequence, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
       if !issue.isEmpty { issue = "" }
     }
     body["method"] = operation

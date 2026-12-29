@@ -65,10 +65,10 @@ struct WorkbenchSurface<Page: View>: NSViewRepresentable {
   // Page inputs are stable session objects. The hosted page observes its own changes.
   let page: Page
   let visible:Bool
-  var layout = 0
+  var layout: ProjectEditor.Layout?
 
   final class Container: NSView {
-    var layout = 0
+    var layout: ProjectEditor.Layout?
     let page:NSHostingView<Page>
     init(page:Page) {
       self.page = NSHostingView(rootView:page)
