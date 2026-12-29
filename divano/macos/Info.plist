@@ -10,7 +10,7 @@
     <key>CFBundleIconFile</key><string>Desk.icns</string>
     <key>CFBundleShortVersionString</key><string>0.15.9</string>
     <key>CFBundleVersion</key><string>34</string>
-    <key>DivanoPreviousVersion</key><string>0.15.7</string>
+    <key>DivanoPreviousVersion</key><string>0.15.8</string>
     <key>NSDocumentsFolderUsageDescription</key><string>在本机搜索和预览你选择的知识库。你开启归档后，Sine 只在 raw/inbox/Sine 下新增对话笔记。</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
