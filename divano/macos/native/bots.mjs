@@ -359,7 +359,15 @@ function urgentControl(a) {
   );
 }
 
+const formMethods = new Set([
+  "workbench.configureTrigger",
+  "workbench.submitForm",
+  "workbench.resolveForm",
+  "workbench.retryForm",
+]);
 class Inbox {
+  projectionId = uuid();
+  projectionSeq = 0;
   controlGeneration = 0;
   reads = new BotReads(localError(messages.unavailable));
   invalidateReads() {
@@ -454,6 +462,8 @@ class Inbox {
         "blockedCount",
       ]),
       reset: replace,
+      projectionId: this.projectionId,
+      projectionSeq: ++this.projectionSeq,
       routes: (snapshot.routes ?? []).map((r) =>
         pick(r, [
           "id",
@@ -1024,6 +1034,8 @@ class Inbox {
         throw localError(messages[0]);
     }
     const result = await this.c.rpc.request(a.method, payload);
+    if (formMethods.has(a.method) && result?.ok === false)
+      return { rejected: knownMessage(messages, result.issue) };
     need(result?.ok === true, knownMessage(messages, result?.issue));
     if (a.method === "workbench.manage") {
       const data = JSON.parse(result.id);
@@ -1363,6 +1375,7 @@ export async function handleBot(c, a) {
     return;
   }
   let id, issue;
+  const form = formMethods.has(a.method) ? { writeState: "unknown" } : undefined;
   try {
     need(inbox && !c.waitingForHello, messages.unavailable);
     if (a.method === "refresh") {
@@ -1379,6 +1392,13 @@ export async function handleBot(c, a) {
       );
       id = await inbox.reads.run(key, () => inbox.act(a), { priority });
     } else id = await inbox.write(a);
+    if (form) {
+      if (id?.rejected) {
+        form.writeState = "rejected";
+        issue = id.rejected;
+        id = undefined;
+      } else if (isUUID(id)) form.writeState = "committed";
+    }
   } catch (error) {
     issue = safeIssue(error);
   }
@@ -1393,7 +1413,15 @@ export async function handleBot(c, a) {
   ) {
     try {
       // A snapshot already in flight could predate the commit.
-      await inbox.queue(() => inbox.snapshot());
+      await inbox.queue(async () => {
+        // Reserve a floor even on read failure. The old snapshot cannot prove this write.
+        if (form)
+          Object.assign(form, {
+            projectionId: inbox.projectionId,
+            projectionSeq: inbox.projectionSeq + 1,
+          });
+        await inbox.snapshot();
+      });
     } catch (error) {
       issue ??= safeIssue(error);
     }
@@ -1401,6 +1429,7 @@ export async function handleBot(c, a) {
   if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
+    ...form,
     ...(id?.management ||
     id?.preflight ||
     id?.project ||

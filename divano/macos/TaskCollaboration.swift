@@ -15,14 +15,6 @@ struct TaskCollaboration: View {
     var id: String { rawValue }
   }
 
-  private enum PendingOp: Equatable {
-    case none
-    case trigger
-    case submit
-    case retry
-    case resolve
-  }
-
   private enum InboxFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case pending = "待接收"
@@ -34,9 +26,10 @@ struct TaskCollaboration: View {
 
   private struct TriggerConfirm: Identifiable {
     let id = UUID()
-    let payload: DeskObject
-    let summary: String
+    var payload: DeskObject
+    var summary: String
     let isRemove: Bool
+    var stopped = 0
   }
 
   private struct ResolveConfirm: Identifiable {
@@ -111,12 +104,9 @@ struct TaskCollaboration: View {
   @SineState private var referenceRemoveConfirm: ReferenceRemoveConfirm?
   @SineState private var copiedReceipt = false
 
-  // Idempotency key tracking
-  @SineState private var pendingOp: PendingOp = .none
-  @SineState private var activeSubmitSlot = ""
-  @SineState private var activeRetrySlot = ""
-  @SineState private var receiptBaseline = ""
-  @SineState private var awaitingPostReceiptSync = false
+  @SineState private var operation: FormOperation?
+  @SineState private var pendingConfirmation: TriggerConfirm?
+  @SineState private var notice = ""
 
   private var availableBots: [SineItem] {
     bots.tracks(solo: "")
@@ -199,7 +189,7 @@ struct TaskCollaboration: View {
   }
 
   private var selectedEdges: [SineItem] {
-    sourceRoutes.filter { selectedEdgeIds.contains($0.id) }
+    sourceRoutes.filter { selectedEdgeIds.contains($0.id) }.sorted { $0.id < $1.id }
   }
 
   private var pendingInboxCount: Int {
@@ -265,6 +255,7 @@ struct TaskCollaboration: View {
     guard onlineReady, !bots.busy, !sourceCardId.isEmpty, !isSourceRetired else { return false }
     if !editingEdgeId.isEmpty {
       guard let editing = bots.routes.first(where: { $0.id == editingEdgeId }),
+        editing.count("revision") == editingRevision,
         BotSlice.routeKind(editing) == .trigger,
         bots.canEditTriggerRoute(editing)
       else { return false }
@@ -278,12 +269,6 @@ struct TaskCollaboration: View {
       guard let route = referenceToUpgrade, !route["sourceJobId"].isEmpty, !route["targetJobId"].isEmpty else { return false }
     }
     return !targetCardId.isEmpty && targetCardId != sourceCardId
-  }
-
-  private var routeVersions: String {
-    bots.routes.map {
-      "\($0.id)@\($0.count("revision")):\($0["status"]):\($0["mode"]):\($0["projectId"]):\(($0.count("autoSubmit") == 1 || $0.flag("autoSubmit")) ? "1" : "0")"
-    }.joined(separator: ",")
   }
 
   private var canSubmitForm: Bool {
@@ -345,12 +330,7 @@ struct TaskCollaboration: View {
         selectedEdgeIds.insert(first.id)
       }
     }
-    .onChange(of: bots.formReceiptSeq) { _, _ in
-      handleReceiptChange(bots.formReceipt, method: bots.formReceiptMethod)
-    }
-    .onChange(of: routeVersions) { _, _ in
-      handleRoutesChanged()
-    }
+    .onChange(of: operation?.state) { _, _ in handleOperation() }
     .onChange(of: bots.formRows.map(\.roundRowKey)) { _, _ in
       seedExpandedRoundsIfNeeded()
     }
@@ -375,10 +355,10 @@ struct TaskCollaboration: View {
       presenting: triggerConfirm
     ) { item in
       Button(
-        item.isRemove ? "确认移除" : "确认保存",
-        role: item.isRemove ? .destructive : nil
+        item.stopped > 0 ? (item.isRemove ? "断开" : "保存") + "并停止 \(item.stopped) 项任务" : (item.isRemove ? "确认移除" : "确认保存"),
+        role: item.isRemove || item.stopped > 0 ? .destructive : nil
       ) {
-        sendTrigger(item.payload, isRemove: item.isRemove)
+        sendTrigger(item.payload)
       }
       Button("取消", role: .cancel) {}
     } message: { item in
@@ -549,18 +529,26 @@ struct TaskCollaboration: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(Ink.warning.opacity(0.08))
     }
-    if !bots.formReceipt.isEmpty {
+    if !notice.isEmpty {
+      HStack {
+        Text(verbatim: notice)
+        if operation?.state == .unknown || operation?.state == .syncing {
+          Button("重新核对") { bots.send(model, "refresh") }
+        }
+      }.padding(.horizontal,14).padding(.vertical,6)
+    }
+    if let operation, operation.state == .saved, !operation.result.isEmpty {
       HStack(spacing: 8) {
         Image(systemName: "checkmark.circle.fill")
           .foregroundStyle(StudioInk.accent)
-        Text(verbatim: "回执：" + bots.formReceipt)
+        Text(verbatim: "回执：" + operation.result)
           .font(StudioInk.label)
           .textSelection(.enabled)
           .lineLimit(1)
           .truncationMode(.middle)
         Spacer(minLength: 4)
         Button {
-          copyToPasteboard(bots.formReceipt)
+          copyToPasteboard(operation.result)
           copiedReceipt = true
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedReceipt = false }
         } label: {
@@ -597,6 +585,12 @@ struct TaskCollaboration: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Ink.sub)
             }
+            if let live = bots.routes.first(where: { $0.id == editingEdgeId && BotSlice.routeKind($0) == .trigger }) {
+              if live.count("revision") != editingRevision {
+                Text("连线已变更，已保留当前编辑。").foregroundStyle(Ink.warning)
+                Button("载入最新版本，放弃当前编辑") { loadRouteForEdit(live) }
+              }
+            } else { Text("连线已撤销或暂不可用。").foregroundStyle(Ink.warning) }
             Text("编辑原边已锁定两端；如需改接其他目标，请移除原边后新建替换连线。")
               .font(.system(size: 11))
               .foregroundStyle(Ink.sub)
@@ -809,22 +803,22 @@ struct TaskCollaboration: View {
     if !editingEdgeId.isEmpty {
       Button("移除连线…") {
         let payload = buildTriggerPayload(mode: "remove")
-        triggerConfirm = TriggerConfirm(
+        review(TriggerConfirm(
           payload: payload,
           summary: "将移除边 \(shortIdTail(editingEdgeId))（rev \(editingRevision)），后续不会再沿此连线投递。",
           isRemove: true
-        )
+        ))
       }
       .buttonStyle(QuietButton(pad: 10))
       .disabled(!onlineReady || bots.busy)
     }
     Button {
       let payload = buildTriggerPayload(mode: triggerMode)
-      triggerConfirm = TriggerConfirm(
+      review(TriggerConfirm(
         payload: payload,
         summary: triggerConfirmSummary(),
         isRemove: false
-      )
+      ))
     } label: {
       Text(editingEdgeId.isEmpty ? "保存触发连线" : "更新连线设置")
     }
@@ -1025,7 +1019,7 @@ struct TaskCollaboration: View {
             .buttonStyle(QuietButton(hot: editingEdgeId == live.id, pad: 7))
             .disabled(!onlineReady || bots.busy || !canEdit)
             Button("断开…") {
-              triggerConfirm = makeRemoveConfirm(for: live)
+              review(makeRemoveConfirm(for: live))
             }
             .buttonStyle(QuietButton(pad: 7))
             .disabled(!onlineReady || bots.busy)
@@ -1148,7 +1142,7 @@ struct TaskCollaboration: View {
           .buttonStyle(QuietButton(pad: 5))
           .disabled(!canEdit)
           Button("移除…") {
-            triggerConfirm = makeRemoveConfirm(for: route)
+            review(makeRemoveConfirm(for: route))
           }
           .buttonStyle(QuietButton(pad: 5))
           .disabled(!onlineReady || bots.busy)
@@ -1368,7 +1362,7 @@ struct TaskCollaboration: View {
             submitForm()
           } label: {
             HStack(spacing: 6) {
-              if bots.busy && pendingOp == .submit {
+              if bots.busy && operation?.state == .sending {
                 ProgressView().controlSize(.small)
               }
               Text(persistedSubmitKey != nil ? "使用原幂等键重提" : "提交协作表单")
@@ -1482,7 +1476,6 @@ struct TaskCollaboration: View {
 
   private var refreshRoundsButton: some View {
     Button {
-      syncEditingRevision(allowResetIfRemoved: true)
       loadRounds(cardId: inspectCardId, offset: 0)
     } label: {
       Label("刷新", systemImage: "arrow.clockwise")
@@ -1912,6 +1905,10 @@ struct TaskCollaboration: View {
   }
 
   private func syncExternalInspect() {
+    operation = nil
+    notice = ""
+    pendingConfirmation = nil
+    triggerConfirm = nil
     syncExternalPrefill()
     guard !bots.formEdgeId.isEmpty else {
       resetTriggerEditor()
@@ -1947,7 +1944,7 @@ struct TaskCollaboration: View {
             targetShort: exactRoute["targetShort"]
           )
         } else if kind == .trigger {
-          triggerConfirm = makeRemoveConfirm(for: exactRoute)
+          review(makeRemoveConfirm(for: exactRoute))
         }
       }
     case .inspect:
@@ -2027,8 +2024,10 @@ struct TaskCollaboration: View {
 
   private func loadRouteForEdit(_ route: SineItem) {
     guard BotSlice.routeKind(route) == .trigger, bots.canEditTriggerRoute(route) else { return }
+    guard let revision = TrackBrowser.strictInt(route.raw["revision"]), revision > 0 else { return }
+    pendingConfirmation = nil
     editingEdgeId = route.id
-    editingRevision = route.count("revision")
+    editingRevision = revision
     sourceCardId = route["sourceId"]
     targetCardId = route["targetId"]
     targetBotId = route["targetBot"]
@@ -2041,6 +2040,7 @@ struct TaskCollaboration: View {
   }
 
   private func resetTriggerEditor() {
+    pendingConfirmation = nil
     editingEdgeId = ""
     editingRevision = 0
     edgeLabel = ""
@@ -2099,14 +2099,9 @@ struct TaskCollaboration: View {
     return parts.joined(separator: "\n")
   }
 
-  private func sendTrigger(_ payload: DeskObject, isRemove: Bool) {
+  private func sendTrigger(_ payload: DeskObject) {
     guard onlineReady, !bots.busy else { return }
-    pendingOp = .trigger
-    receiptBaseline = bots.formReceipt
-    bots.send(model, "workbench.configureTrigger", payload)
-    if isRemove && !editingEdgeId.isEmpty {
-      resetTriggerEditor()
-    }
+    perform("workbench.configureTrigger", payload)
   }
 
   @ViewBuilder private var materialFields: some View {
@@ -2154,10 +2149,7 @@ struct TaskCollaboration: View {
       includeResult: includeResult,
       newWork: allowNewWork
     )
-    let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot)
-    activeSubmitSlot = slot
-    pendingOp = .submit
-    receiptBaseline = bots.formReceipt
+    guard let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot) else { notice = "待核对请求已满，请先核对之前的提交。"; return }
 
     let targetItems: [DeskObject] = selectedEdges.map { edge in
       ["edgeId": edge.id, "revision": edge.count("revision")]
@@ -2176,32 +2168,29 @@ struct TaskCollaboration: View {
     if let project {
       fields["selection"] = ["repo": project.path, "base": projectBase.trimmed.lowercased(), "allowed": allowedPaths] as DeskObject
     }
-    bots.send(model, "workbench.submitForm", fields)
+    perform("workbench.submitForm", fields, slot: slot)
   }
 
   private func sendVerification(_ row: SineItem, edge: SineItem) {
     guard !row["proofJobId"].isEmpty, bots.formRoundsCardId == inspectCardId,
           edge["sourceId"] == inspectCardId, edge["mode"] == "manual" else { return }
-    let slot = row["proofJobId"] + "/" + edge.id + "/" + edge["revision"]
-    let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot)
-    activeSubmitSlot = slot
-    pendingOp = .submit
-    receiptBaseline = bots.formReceipt
-    bots.send(model,"workbench.submitForm",[
+    guard let revision = TrackBrowser.strictInt(edge.raw["revision"]), revision > 0 else { return }
+    let legacy = row["proofJobId"] + "/" + edge.id + "/"
+    let slot = CollabKeyStore.load(bucket: CollabKeyStore.submitBucket, slot: legacy) != nil ? legacy : legacy + String(revision)
+    guard let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.submitBucket, slot: slot) else { notice = "待核对请求已满，请先核对之前的提交。"; return }
+    perform("workbench.submitForm",[
       "key": key, "jobId":row["jobId"], "proofJobId":row["proofJobId"],
       "targets":[["edgeId":edge.id,"revision":edge.count("revision")] as DeskObject],
       "title":"同版复验","goal":"在独立副本中复验获准补丁。","checks":"","constraints":"",
       "includeResult":false,"newWork":false
-    ])
+    ], slot: slot)
   }
 
   private func sendResolve(id: String, accept: Bool) {
     guard onlineReady, !bots.busy, !id.isEmpty,
       bots.formRows.contains(where: { $0.id == id && $0["state"] == "pending" })
     else { return }
-    pendingOp = .resolve
-    receiptBaseline = bots.formReceipt
-    bots.send(model, "workbench.resolveForm", [
+    perform("workbench.resolveForm", [
       "id": id,
       "accept": accept,
     ])
@@ -2214,14 +2203,11 @@ struct TaskCollaboration: View {
         $0["jobId"] == jobId && isRowRetryable($0, effectiveStatus: effectiveRowStatus($0), latestAttempts: latestMap)
       })
     else { return }
-    let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.retryBucket, slot: jobId)
-    activeRetrySlot = jobId
-    pendingOp = .retry
-    receiptBaseline = bots.formReceipt
-    bots.send(model, "workbench.retryForm", [
+    guard let key = CollabKeyStore.getOrCreate(bucket: CollabKeyStore.retryBucket, slot: jobId) else { notice = "待核对请求已满，请先核对之前的提交。"; return }
+    perform("workbench.retryForm", [
       "jobId": jobId,
       "key": key,
-    ])
+    ], slot: jobId)
   }
 
   private func loadRounds(cardId: String, offset: Int) {
@@ -2229,49 +2215,61 @@ struct TaskCollaboration: View {
     bots.loadRounds(model, cardId: cardId, offset: max(0, offset))
   }
 
-  private func handleReceiptChange(_ newReceipt: String, method: String) {
-    switch pendingOp {
-    case .submit:
-      CollabKeyStore.clear(bucket: CollabKeyStore.submitBucket, slot: activeSubmitSlot)
-      activeSubmitSlot = ""
-    case .retry:
-      CollabKeyStore.clear(bucket: CollabKeyStore.retryBucket, slot: activeRetrySlot)
-      activeRetrySlot = ""
-    default:
-      break
-    }
-    pendingOp = .none
-    receiptBaseline = newReceipt
-    awaitingPostReceiptSync = true
-    syncEditingRevision(allowResetIfRemoved: true)
-    if !inspectCardId.isEmpty {
-      if ["workbench.submitForm", "workbench.resolveForm", "workbench.retryForm"].contains(method) || tab == .inbox {
-        loadRounds(cardId: inspectCardId, offset: 0)
-      }
-    }
-  }
-
-  private func handleRoutesChanged() {
-    syncEditingRevision(allowResetIfRemoved: true, onlyIfAwaiting: !awaitingPostReceiptSync)
-    if awaitingPostReceiptSync {
-      awaitingPostReceiptSync = false
-      if !inspectCardId.isEmpty && tab == .inbox {
-        loadRounds(cardId: inspectCardId, offset: 0)
-      }
-    }
-  }
-
-  private func syncEditingRevision(allowResetIfRemoved: Bool, onlyIfAwaiting: Bool = false) {
-    guard !editingEdgeId.isEmpty else { return }
-    guard let latest = bots.routes.first(where: { $0.id == editingEdgeId }),
-      BotSlice.routeKind(latest) == .trigger
-    else {
-      if allowResetIfRemoved { resetTriggerEditor() }
+  private func review(_ item: TriggerConfirm) {
+    guard !bots.busy, onlineReady else { return }
+    guard item.payload["edgeId"] != nil else { triggerConfirm = item; return }
+    let keys = ["sourceId","targetId","mode","autoSubmit","edgeId","revision"]
+    let input = item.payload.filter { keys.contains($0.key) }
+    guard input.count == keys.count,
+          let bytes = try? JSONSerialization.data(withJSONObject: input),
+          let data = String(data: bytes, encoding: .utf8) else {
+      notice = "连线信息不完整，请刷新后重试。"
       return
     }
-    if !onlyIfAwaiting {
-      let nextRev = latest.count("revision")
-      if editingRevision != nextRev { editingRevision = nextRev }
+    pendingConfirmation = item
+    perform("workbench.manage", ["managementOp":"previewTriggerChange","data":data])
+  }
+
+  private func perform(_ method: String, _ fields: DeskObject, slot: String = "") {
+    guard operation?.state != .sending else { return }
+    let op = FormOperation(fields, inspect: bots.formInspectSeq, slot: slot)
+    notice = ""
+    operation = op
+    bots.send(model, method, fields, form: op)
+    if op.state == .rejected { notice = "本次请求未发送，请刷新连接并核对。" }
+  }
+
+  private func handleOperation() {
+    guard let op = operation, op.inspect == bots.formInspectSeq else { return }
+    switch op.state {
+    case .preview:
+      guard var confirm = pendingConfirmation else { return }
+      pendingConfirmation = nil
+      let impact = op.impact
+      confirm.payload["expectedImpact"] = impact["digest"]
+      let stopped = impact.count("jobs")
+      confirm.stopped = stopped
+      confirm.summary += "\n撤回 \(impact.count("pending")) 份投递，停止 \(stopped) 项任务，撤销 \(impact.count("tickets")) 张审批，阻止 \(impact.count("outputs")) 项待发结果。已完成记录保留。"
+      if impact.count("unknown") > 0 {
+        confirm.summary += "\n有 \(impact.count("unknown")) 项正在执行的操作将转为待核对，不会自动重发。"
+      }
+      triggerConfirm = confirm
+    case .saved:
+      notice = "已保存并同步。"
+      if !op.mode.isEmpty, editingEdgeId == op.edge, editingRevision == op.revision {
+        if op.mode == "remove" { resetTriggerEditor() }
+        else if let route = bots.routes.first(where: { $0.id == op.result }),
+                op.source == sourceCardId, op.mode == triggerMode, autoSubmit == op.automatic,
+                (op.target.isEmpty ? op.targetBot == targetBotId : op.target == targetCardId) {
+          loadRouteForEdit(route)
+        }
+      }
+      if !inspectCardId.isEmpty && (op.mode.isEmpty || tab == .inbox) { loadRounds(cardId: inspectCardId, offset: 0) }
+    case .rejected: notice = "操作未完成，请核对最新配置后重试。"
+    case .changed: notice = "配置又有更新，请查看最新版本。"
+    case .unknown: notice = "结果待核对，请先刷新检查。没有自动重发。"
+    case .syncing: notice = "已保存，正在同步。请勿重复提交。"
+    case .sending: break
     }
   }
 
@@ -2672,10 +2670,11 @@ enum CollabKeyStore {
     return value
   }
 
-  static func getOrCreate(bucket: String, slot: String) -> String {
+  static func getOrCreate(bucket: String, slot: String) -> String? {
     if let existing = load(bucket: bucket, slot: slot) {
       return existing
     }
+    guard (UserDefaults.standard.dictionary(forKey: bucket)?.count ?? 0) < 128 else { return nil }
     let fresh = UUID().uuidString.lowercased()
     save(bucket: bucket, slot: slot, key: fresh)
     return fresh

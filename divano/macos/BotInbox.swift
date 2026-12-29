@@ -11,6 +11,76 @@ import SwiftUI
   var page: String?
 }
 
+// Only small, request-scoped metadata survives a panel switch. No draft text or attachment bytes.
+@MainActor @Observable final class FormOperation {
+  enum State { case sending, rejected, unknown, syncing, saved, changed, preview }
+  let id = UUID().uuidString.lowercased()
+  let inspect: UInt64
+  let edge, source, target, targetBot, mode, slot, key: String
+  let revision: Int
+  let automatic: Bool
+  var state: State = .sending
+  var result = ""
+  var impact = SineItem()
+  private var stream = ""
+  private var floor = 0
+
+  init(_ fields: DeskObject, inspect: UInt64, slot: String = "") {
+    let item = SineItem(fields)
+    self.inspect = inspect
+    self.slot = slot
+    key = item["key"]
+    edge = item["edgeId"]
+    revision = item.count("revision")
+    source = item["sourceId"]
+    target = item["targetId"]
+    targetBot = item["botId"]
+    mode = item["mode"]
+    automatic = item.flag("autoSubmit")
+  }
+
+  func finish(_ data: SineItem, method: String) {
+    guard state == .sending, data["requestId"] == id else { return }
+    if method == "workbench.manage" {
+      impact = data.child("management")
+      state = data["issue"].isEmpty && !impact["digest"].isEmpty ? .preview : .rejected
+      return
+    }
+    result = data.id
+    guard data["writeState"] == "committed", !result.isEmpty else {
+      state = data["writeState"] == "rejected" ? .rejected : .unknown
+      return
+    }
+    if !slot.isEmpty, !key.isEmpty {
+      let bucket = method == "workbench.retryForm" ? CollabKeyStore.retryBucket : CollabKeyStore.submitBucket
+      if CollabKeyStore.load(bucket: bucket, slot: slot) == key {
+        CollabKeyStore.clear(bucket: bucket, slot: slot)
+      }
+    }
+    stream = data["projectionId"]
+    floor = data.count("projectionSeq")
+    guard !stream.isEmpty && floor > 0 else { state = .unknown; return }
+    state = .syncing
+  }
+
+  func reconcile(stream: String, sequence: Int, routes: [SineItem]) {
+    guard state == .syncing, !stream.isEmpty, sequence > 0,
+      self.stream != stream || sequence >= floor else { return }
+    guard !mode.isEmpty else { state = .saved; return }
+    guard edge.isEmpty || result == edge else { state = .changed; return }
+    let current = routes.first { $0.id == result && BotSlice.routeKind($0) == .trigger }
+    if mode == "remove" {
+      state = current == nil ? .saved : .changed
+      return
+    }
+    guard let row = current, TrackBrowser.strictInt(row.raw["revision"]) == revision + 1,
+          row["sourceId"] == source, row["mode"] == mode,
+          (target.isEmpty ? row["targetBot"] == targetBot : row["targetId"] == target),
+          (row.rawBool("autoSubmit") || TrackBrowser.strictInt(row.raw["autoSubmit"]) == 1) == automatic else { state = .changed; return }
+    state = .saved
+  }
+}
+
 @MainActor final class BotSlice: ObservableObject {
   // Both readers observe exactly one replacement per cursor, including on disconnect.
   let remote = RemotePairing()
@@ -65,8 +135,6 @@ import SwiftUI
   @Published var ticketImage: SineItem?
   @Published var formMore = false
   @Published var formReceipt = ""
-  @Published private(set) var formReceiptMethod = ""
-  @Published private(set) var formReceiptSeq: UInt64 = 0
   @Published private(set) var formRoundsCardId = ""
   @Published private(set) var formRoundsLoading = false
   private var roundsGeneration: UInt64 = 0
@@ -312,7 +380,17 @@ import SwiftUI
       self.cardVersion = cardVersion
     }
   }
+  private var projectionStream = ""
+  private var projectionSequence = 0
+  private var syncingForms = [FormOperation]()
+  private func reconcileForms() {
+    for op in syncingForms {
+      op.reconcile(stream: projectionStream, sequence: projectionSequence, routes: routes)
+    }
+    syncingForms.removeAll { $0.state != .syncing }
+  }
   private struct Write {
+    let form: FormOperation?
     let method: String, owner: String, resource: String
     let draft: SentDraft?
     let uploadKey: String
@@ -724,6 +802,8 @@ import SwiftUI
     clearReader()
     if comparing { comparing = false }
     clearTrials()
+    for write in writes.values { write.form?.state = .unknown }
+    projectionStream = ""
     writes.removeAll()
     if !preferenceIssue.isEmpty { preferenceIssue = "" }
     if !cardCreatorIssue.isEmpty { cardCreatorIssue = "" }
@@ -795,6 +875,13 @@ import SwiftUI
         if method == "workbench.search" { acceptSearch(data, fields: read.fields); return }
       } else {
         writes[id] = nil
+        if let form = write?.form {
+          form.finish(data, method: method)
+          if form.state == .syncing {
+            syncingForms.append(form)
+            reconcileForms()
+          }
+        }
         let failure = data["issue"]
         if method == "workbench.preferences" { preferenceIssue = failure }
         if method == "workbench.move" { loadTrack(model, requestOwner) }
@@ -842,8 +929,6 @@ import SwiftUI
       }
       if ["workbench.configureTrigger","workbench.submitForm","workbench.resolveForm","workbench.retryForm"].contains(method) {
         formReceipt = data.id
-        formReceiptMethod = method
-        formReceiptSeq &+= 1
         if method == "workbench.configureTrigger",let r = routes.first(where: { $0.id == data.id }) {
           loadTrack(model,r["targetBot"])
         }
@@ -1003,7 +1088,9 @@ import SwiftUI
       clearTrials()
     }
     if !data["issue"].isEmpty {
-      writes.removeAll()
+      // A failed post-commit snapshot may precede a definitive write receipt.
+      projectionStream = ""
+      writes = writes.filter { $0.value.form != nil }
       browser.reset()
       clearProjection()
       issue = data["issue"]
@@ -1022,6 +1109,9 @@ import SwiftUI
       bots: data.items("bots"), routines: data.items("routines"), skills: data.items("skills"),
       handoffs: data.items("handoffs"), trials: data.items("trials"), projects: data.items("projects"),
       blockedCount: data.count("blockedCount"), resident: data.flag("resident"), residentRepair: data.flag("residentRepair"))
+    projectionStream = data["projectionId"]
+    projectionSequence = data.count("projectionSeq")
+    if !syncingForms.isEmpty { reconcileForms() }
     if !projectRoot.isEmpty, let current = projects.first(where: { $0.id == projectRoot }),
        current.count("revision") > projectDetail.count("revision"),
        !reads.values.contains(where: { $0.method == "workbench.getProject" }) {
@@ -1185,7 +1275,7 @@ import SwiftUI
       || jobs.first(where: { $0.id == jobId })?["status"] == "needs_verification"
     model.showBotReader(needsInbox ? "botInbox" : "botJobs")
   }
-  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil) {
+  func send(_ model: SineSession, _ operation: String, _ fields: DeskObject = [:], draft: SentDraft? = nil, form: FormOperation? = nil) {
     let read = ["workbench.getProject","workbench.previewImage","workbench.listRounds","jobs.get","jobs.list","workbench.info","workbench.track","workbench.history","workbench.search",
       "harness.getTrial","harness.listTrials","skills.extractFromJob"].contains(operation)
     let resource = resource(operation, fields, draft)
@@ -1193,10 +1283,11 @@ import SwiftUI
     func rejectUpload() {
       if !upload.isEmpty { composer.failActiveStaging(key: upload, message: "连接暂不可用，请恢复后重试。") }
     }
-    guard (read || !pending(resource)), model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
+    guard (read || !pending(resource)), (form == nil || syncingForms.count < 32), model.online, !model.isAwaitingReconnectState, !model.app.pendingTerminate,
       !model.isAuthorizingOrConfirming else {
       if operation == "workbench.listRounds" && formRoundsLoading { formRoundsLoading = false }
       rejectUpload()
+      form?.state = .rejected
       return
     }
     var body = fields
@@ -1254,14 +1345,14 @@ import SwiftUI
       reading = "page"
       blockedOnly = fields["blocked"] as? Bool == true
     }
-    let id = UUID().uuidString.lowercased()
+    let id = form?.id ?? UUID().uuidString.lowercased()
     let owner = fields["botId"] as? String ?? fields["jobId"] as? String ?? fields["cardId"] as? String ?? ""
     if read {
       reads = reads.filter { $0.value.method != operation || (operation == "workbench.track" && $0.value.owner != owner) }
       reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection, generation: roundGeneration)
     } else {
       if operation == "workbench.preferences" && !preferenceIssue.isEmpty { preferenceIssue = "" }
-      writes[id] = Write(method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
+      writes[id] = Write(form: form, method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
       if !issue.isEmpty { issue = "" }
     }
     body["method"] = operation
@@ -1275,6 +1366,7 @@ import SwiftUI
         clearRead(operation, fields: fields)
       } else {
         writes[id] = nil
+        form?.state = .rejected
         rejectUpload()
       }
     }

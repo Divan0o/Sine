@@ -929,3 +929,70 @@ NodeTest.test(
     }
   },
 );
+
+NodeTest.test(
+  "trigger commits wait for their own projection and survive post-write read failure",
+  async () => {
+    const uuid = NodeCrypto.randomUUID,
+      epoch = uuid(),
+      id = uuid();
+    const events = [],
+      snapshots = [];
+    let response = "ok",
+      snaps = 0;
+    const c = {
+      extra: new Set(),
+      emit(name, value) {
+        if (name === "botResult") events.push(value);
+        if (name === "botInbox") snapshots.push(value);
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe() {
+          return () => {};
+        },
+        async request(method) {
+          if (method === "jobs.getTrackSnapshot") {
+            if (response === "read-error") throw new Error("/private/never-expose");
+            return { daemon_epoch: epoch, cursor_seq: ++snaps, data: { tickets: [] } };
+          }
+          NodeAssert.equal(method, "workbench.configureTrigger");
+          if (response === "unknown") throw new Error("/private/never-expose");
+          return response === "deny" ? { ok: false, issue: 1 } : { ok: true, id };
+        },
+      },
+    };
+    await openBots(c);
+    try {
+      for (const state of ["ok", "read-error", "deny", "unknown"]) {
+        response = state;
+        const requestId = uuid(),
+          before = snapshots.findLast((v) => v.projectionId);
+        await handleBot(c, {
+          method: "workbench.configureTrigger",
+          requestId,
+          sourceId: uuid(),
+          mode: "manual",
+          targetId: uuid(),
+        });
+        const event = events.at(-1);
+        NodeAssert.equal(event.requestId, requestId);
+        NodeAssert.equal(
+          event.writeState,
+          state === "deny" ? "rejected" : state === "unknown" ? "unknown" : "committed",
+        );
+        NodeAssert.equal(event.projectionId, before.projectionId);
+        NodeAssert.equal(event.projectionSeq, before.projectionSeq + 1);
+        if (state === "ok") NodeAssert.equal(event.projectionSeq, snapshots.at(-1).projectionSeq);
+        if (state === "read-error") {
+          NodeAssert.equal(event.id, id);
+          NodeAssert.ok(event.issue);
+          NodeAssert.ok(snapshots.at(-1).issue);
+        }
+        NodeAssert.doesNotMatch(JSON.stringify(event), /never-expose/);
+      }
+    } finally {
+      for (const dispose of c.extra) dispose();
+    }
+  },
+);

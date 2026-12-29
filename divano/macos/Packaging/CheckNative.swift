@@ -6745,7 +6745,33 @@ import SwiftUI
     window.contentView = nil
     print("PASS Bot filter, pause, trigger policy, gate comparison, locked L3, shared Needs You and artifact routing")
   }
+  static func checkWriteReceipts() {
+    let fields: DeskObject = ["edgeId":"a","sourceId":"s","targetId":"t","mode":"auto","revision":4,"autoSubmit":true]
+    let route = SineItem(["id":"a","sourceId":"s","targetId":"t","mode":"auto","revision":5,"autoSubmit":1])
+    let op = FormOperation(fields, inspect: 1)
+    let method = "workbench.configureTrigger"
+    op.finish(SineItem(["requestId":"other","writeState":"rejected"]), method: method)
+    precondition(op.state == .sending)
+    op.finish(SineItem(["id":"a","requestId":op.id,"writeState":"committed","issue":"同步失败","projectionId":"p","projectionSeq":3]), method:method)
+    op.reconcile(stream:"p",sequence:2,routes:[route])
+    precondition(op.state == .syncing)
+    op.reconcile(stream:"p",sequence:3,routes:[route])
+    precondition(op.state == .saved)
+    op.finish(SineItem(["requestId":op.id,"writeState":"rejected"]), method:method)
+    precondition(op.state == .saved)
+    let changed = FormOperation(fields, inspect: 2)
+    changed.finish(SineItem(["id":"a","requestId":changed.id,"writeState":"committed","projectionId":"p","projectionSeq":6]), method:method)
+    changed.reconcile(stream:"new",sequence:1,routes:[])
+    precondition(changed.state == .changed)
+    for state in ["rejected","unknown"] {
+      let pending = FormOperation(fields, inspect: 3)
+      pending.finish(SineItem(["requestId":pending.id,"writeState":state]), method:method)
+      precondition(pending.state == (state == "rejected" ? .rejected : .unknown))
+    }
+    print("PASS request-specific form receipts, cursor ordering and reconnect")
+  }
   static func main() throws {
+    checkWriteReceipts()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let host = Workbench()
