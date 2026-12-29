@@ -4,13 +4,18 @@
 #   cardBin=$(swift build --package-path divano/macos/Cards --scratch-path "$scratch/cards" -c release --show-bin-path)
 #   zsh divano/macos/Packaging/check-workbench.zsh divano/macos "$cardBin" "$scratch/bench"
 #   for size in 24 500 5000; do "$scratch/bench/run" "$size" > "$scratch/$size.jsonl"; done
-#   "$scratch/bench/run" 24 --recent --focus   # switch between two in-process windows
+#   "$scratch/bench/run" 24 --foreground --recent --focus   # switch between two in-process windows
 #   "$scratch/bench/run" 5000 --recent --strict --only rapid collapsed dense
-#   "$scratch/bench/run" 500 --idle
+#   "$scratch/bench/run" 500 --simulate-idle --wires  # notification replay only
+#   "$scratch/bench/run" 500 --foreground --idle
 #   "$scratch/bench/run" 500 --cold  # 100 launches, first click per launch
 # To compare the old UI, supply the original divano/macos as argument one and use
-# --baseline when running. Keep the desktop unobstructed. --smoke uses 4 trials
+# --foreground --baseline when running. Offscreen is the default. Its times
+# measure event-to-layout only; display cadence, focus, paint and visible idle
+# require explicit --foreground and an unobstructed desktop. --smoke uses 4 trials
 # or one second per idle state. --only task bot ... limits scenarios.
+# --only settingsPage measures page presentation directly for older revisions
+# that require a visible popover. Always test the candidate with settings and rapid.
 # --recent projects the 32 most recent jobs and serves per-track pages. Default
 # injects all rows at once to stress the view. Missing controls, dropped clicks or
 # wrong content fail the run. With --only, rapid checks quick settings clicks,
