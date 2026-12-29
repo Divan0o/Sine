@@ -221,3 +221,21 @@ export function project(f, seed) {
     read: () => NodeFS.readFileSync(NodePath.join(repo, "answer.txt"), "utf8"),
   };
 }
+
+// Exercise the desktop handler layer with a disposable store. Resolve Effect in
+// the daemon's package so the host and workspace do not need separate versions.
+export async function botRpcFixture(engine, onRefresh) {
+  const { sdkRequire } = await import("./macos/Packaging/bundle-agent.mjs");
+  const sdk = sdkRequire(NodePath.resolve(import.meta.dirname, ".."));
+  const Effect = await import(sdk.resolve("effect/Effect"));
+  const { SineBotRpcGroup } = await import("../packages/contracts/src/sineBot.ts");
+  const { botHandlers } = await import("../apps/sine/src/bot/rpc.ts");
+  const refresh = Effect.sync(onRefresh);
+  return (method, input, session, local) =>
+    Effect.runPromise(
+      SineBotRpcGroup.accessHandler(method).pipe(
+        Effect.flatMap((handle) => handle(input, {})),
+        Effect.provide(botHandlers({ engine, refresh }, session, local)),
+      ),
+    );
+}

@@ -779,8 +779,62 @@ async function verifyStartup(hasCodex, hasAgy) {
         mode: "auto",
         autoSubmit: false,
       });
-      const route = inbox().routes.find((r) => r.id === routeId);
+      let route = inbox().routes.find((r) => r.id === routeId);
       const cardId = route.targetId;
+      const samples = [],
+        previews = [];
+      const cycles = process.env.SINE_TRIGGER_BENCH === "1" ? 100 : 2;
+      const peerFile = join(home, "peer.mjs");
+      for (const available of [true, false]) {
+        if (!available) NodeFS.renameSync(peerFile, peerFile + ".unavailable");
+        try {
+          samples.length = previews.length = 0;
+          for (let i = 0; i < cycles; i++) {
+            const input = {
+              sourceId: jobId,
+              targetId: cardId,
+              edgeId: routeId,
+              mode: i % 2 === 0 ? "manual" : "auto",
+              autoSubmit: false,
+              revision: route.revision,
+            };
+            const start = performance.now();
+            const { management } = await botResult("workbench.manage", {
+              managementOp: "previewTriggerChange",
+              data: JSON.stringify(input),
+            });
+            assert.match(management.digest, /^[a-f0-9]{64}$/);
+            assert.equal(management.jobs, 0);
+            const confirmed = performance.now();
+            previews.push(confirmed - start);
+            const saved = await botResult("workbench.configureTrigger", {
+              ...input,
+              expectedImpact: management.digest,
+            });
+            const snapshot = inbox();
+            assert.equal(saved.writeState, "committed");
+            assert.equal(saved.id, routeId);
+            assert.equal(saved.projectionId, snapshot.projectionId);
+            assert(snapshot.projectionSeq >= saved.projectionSeq);
+            route = snapshot.routes.find((r) => r.id === routeId);
+            assert.equal(route.revision, input.revision + 1);
+            assert.equal(route.mode, input.mode);
+            samples.push(performance.now() - confirmed);
+          }
+          const sorted = samples.toSorted((a, b) => a - b);
+          const p95 = sorted[Math.ceil(cycles * 0.95) - 1];
+          console.log(
+            "PASS isolated trigger projection",
+            JSON.stringify({ available, cycles, p95, previews, samples }),
+          );
+          if (cycles === 100) {
+            assert(p95 <= 150);
+            assert(sorted.at(-1) <= 500);
+          }
+        } finally {
+          if (!available) NodeFS.renameSync(peerFile + ".unavailable", peerFile);
+        }
+      }
       const waitingCard = (await botResult("workbench.track", { botId: workerId })).track.jobs[0];
       assert.equal(waitingCard.id, cardId);
       assert.equal(waitingCard.status, "waiting");

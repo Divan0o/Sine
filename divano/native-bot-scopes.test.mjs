@@ -340,25 +340,15 @@ NodeTest.test(
 NodeTest.test(
   "real bot RPC checks the desktop scope before choosing live provider discovery",
   async (t) => {
-    const { sdkRequire } = await import("./macos/Packaging/bundle-agent.mjs");
-    const sdk = sdkRequire(NodePath.resolve(here, ".."));
-    const Effect = await import(sdk.resolve("effect/Effect"));
-    const { SineBotRpcGroup } = await import("../packages/contracts/src/sineBot.ts");
-    const { botHandlers } = await import("../apps/sine/src/bot/rpc.ts");
-    const { fixture, settings } = await import("./bot-fixture.mjs");
+    const { fixture, settings, botRpcFixture } = await import("./bot-fixture.mjs");
     const f = fixture(t);
     const engine = f.engine();
     const sourceId = f.run();
     const botId = engine.configure({ ...settings, name: "接收", slug: "receive" });
     let refreshes = 0;
-    const service = { engine, refresh: Effect.sync(() => ++refreshes) };
+    const dispatch = await botRpcFixture(engine, () => ++refreshes);
     const call = (method, input, scopes = fullDesktopScopes, local = true) =>
-      Effect.runPromise(
-        SineBotRpcGroup.accessHandler(method).pipe(
-          Effect.flatMap((handle) => handle(input, {})),
-          Effect.provide(botHandlers(service, desktopSession(scopes), local)),
-        ),
-      );
+      dispatch(method, input, desktopSession(scopes), local);
     const setup = { sourceId, botId, label: "接收卡", mode: "manual", autoSubmit: false };
     const method = "workbench.configureTrigger";
     NodeAssert.equal((await call(method, setup, baseScopes)).ok, false);

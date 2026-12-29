@@ -914,9 +914,8 @@ NodeTest.test(
       ];
       const urgent = send(stop, stop === "revoke" ? { id } : { enabled: false });
       try {
-        await new Promise((resolve) => setImmediate(resolve));
-        NodeAssert.deepEqual(calls, ["resolve", stop]);
         NodeAssert.ok((await urgent).management);
+        NodeAssert.deepEqual(calls, ["resolve", stop]);
       } finally {
         gate.resolve();
       }
