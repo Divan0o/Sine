@@ -73,7 +73,7 @@ NodeTest.test(
     for (let turn = 0; turn < 2; turn++) {
       const s = new BotStore(home);
       try {
-        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 7);
+        NodeAssert.equal(s.get("PRAGMA user_version").user_version, 8);
         NodeAssert.equal(s.get("PRAGMA foreign_keys").foreign_keys, 1);
         NodeAssert.deepEqual(s.all("PRAGMA foreign_key_check"), []);
         NodeAssert.equal(s.get("SELECT evo_enabled FROM bots").evo_enabled, 0);
@@ -100,13 +100,13 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "empty v7 initializes all dependencies and directly dispatches a manual job",
+  "empty v8 initializes all dependencies and directly dispatches a manual job",
   async (t) => {
     const f = fixture(t),
       e = f.engine(),
       s = e.s;
     const before = s.get("PRAGMA user_version");
-    NodeAssert.equal(before.user_version, 7);
+    NodeAssert.equal(before.user_version, 8);
     for (const [p, n] of Object.entries({
       foreign_keys: 1,
       busy_timeout: 4000,
@@ -123,6 +123,7 @@ NodeTest.test(
         .map((x) => x.name),
       [
         "action_executions",
+        "agent_commands","card_creations","cleanup_items","cleanup_locks","cleanup_plans","cleanup_receipt_tombstones","draft_cards","removed_bots",
         "approval_tickets",
         "bot_creations",
         "bot_folders",
@@ -156,7 +157,7 @@ NodeTest.test(
         "task_order",
         "task_order_revisions",
         "workbench_settings",
-      ],
+      ].sort(),
     );
     NodeAssert.equal(NodeFS.statSync(s.root).mode & 0o777, 0o700);
     NodeAssert.equal(

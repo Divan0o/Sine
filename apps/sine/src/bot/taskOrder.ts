@@ -73,6 +73,8 @@ export type TrackCardView = Omit<JobViewItem, "status"> & {
   roundNo: string;
   instruction: string;
   cardRevision: string;
+  cardKind?: string | undefined;
+  cardVersion?: string | undefined;
 };
 
 type CardRow = {
@@ -84,6 +86,8 @@ type CardRow = {
   next_round: number;
   short_id: string;
   position: number;
+  card_kind: string | null;
+  card_version: number | null;
   latest_job_id: string | null;
   round_no: number | null;
   root_job_id: string | null;
@@ -106,6 +110,8 @@ const cardSelect = `
     c.next_round,
     c.short_id,
     c.position,
+    d.kind AS card_kind,
+    d.card_version AS card_version,
     a.job_id AS latest_job_id,
     a.round_no AS round_no,
     j.root_job_id AS root_job_id,
@@ -123,6 +129,7 @@ const cardSelect = `
     b.updated_at AS bot_updated_at
   FROM task_cards c
   JOIN bots b ON b.bot_id = c.bot_id
+  LEFT JOIN draft_cards d ON d.card_id = c.card_id
   LEFT JOIN card_attempts a ON a.job_id = (
     SELECT la.job_id
     FROM card_attempts la
@@ -153,11 +160,50 @@ const leaderPredicate = `
   )
 `;
 
-function isHarness(row: Pick<CardRow, "has_harness">): boolean {
+type MoveCardRow = {
+  card_id: string;
+  position: number;
+  latest_job_id: string | null;
+  root_job_id: string | null;
+  has_harness: number;
+  role: string | null;
+};
+
+const moveCardSelect = `
+  SELECT
+    c.card_id,
+    c.position,
+    a.job_id AS latest_job_id,
+    j.root_job_id AS root_job_id,
+    CASE
+      WHEN j.job_id IS NOT NULL
+        AND json_type(j.scope_json, '$.harness') IS NOT NULL
+        AND json_type(j.scope_json, '$.harness') != 'null'
+      THEN 1 ELSE 0
+    END AS has_harness,
+    CASE
+      WHEN j.job_id IS NOT NULL
+        AND json_type(j.scope_json, '$.harness') IS NOT NULL
+        AND json_type(j.scope_json, '$.harness') != 'null'
+      THEN json_extract(j.scope_json, '$.role')
+      ELSE NULL
+    END AS role
+  FROM task_cards c
+  LEFT JOIN card_attempts a ON a.job_id = (
+    SELECT la.job_id
+    FROM card_attempts la
+    WHERE la.card_id = c.card_id
+    ORDER BY la.round_no DESC, la.attempt_no DESC
+    LIMIT 1
+  )
+  LEFT JOIN job_runs j ON j.job_id = a.job_id
+`;
+
+function isHarness(row: Pick<MoveCardRow, "has_harness">): boolean {
   return row.has_harness === 1;
 }
 
-function isHarnessChild(row: CardRow): boolean {
+function isHarnessChild(row: MoveCardRow): boolean {
   return (
     isHarness(row) &&
     row.latest_job_id !== null &&
@@ -173,14 +219,15 @@ function readRevision(s: BotStore, botId: string): number {
 }
 
 function resolveCard(s: BotStore, botId: string, id: string): CardRow {
-  let row = s.get<CardRow>(`${cardSelect} WHERE c.card_id = ?`, id);
+  const select = cardSelect;
+  let row = s.get<CardRow>(`${select} WHERE c.card_id = ?`, id);
   if (!row) {
     const attempt = s.get<{ card_id: string }>(
       "SELECT card_id FROM card_attempts WHERE job_id = ?",
       id,
     );
     if (attempt) {
-      row = s.get<CardRow>(`${cardSelect} WHERE c.card_id = ?`, attempt.card_id);
+      row = s.get<CardRow>(`${select} WHERE c.card_id = ?`, attempt.card_id);
     }
   }
   need(row && row.bot_id === botId, stale);
@@ -246,44 +293,77 @@ function emptyCardView(row: CardRow): TrackCardView {
     roundNo: "",
     instruction: row.instruction,
     cardRevision: String(row.card_revision),
+    ...(row.card_kind !== null ? { cardKind: row.card_kind } : {}),
+    ...(row.card_version !== null ? { cardVersion: String(row.card_version) } : {}),
   } as unknown as TrackCardView;
 }
 
-function syncTaskOrder(s: BotStore, botId: string, orderedCards: readonly CardRow[]): void {
+function resolveCardIdForBot(s: BotStore, botId: string, id: string): string | undefined {
+  const direct = s.get<{ card_id: string }>(
+    "SELECT card_id FROM task_cards WHERE card_id = ? AND bot_id = ?",
+    id,
+    botId,
+  );
+  if (direct) return direct.card_id;
+  const attempt = s.get<{ card_id: string }>(
+    `SELECT a.card_id
+     FROM card_attempts a
+     JOIN task_cards c ON c.card_id = a.card_id
+     WHERE a.job_id = ? AND c.bot_id = ?`,
+    id,
+    botId,
+  );
+  return attempt?.card_id;
+}
+
+function syncTaskOrder(s: BotStore, botId: string, orderedCards: readonly MoveCardRow[]): void {
   const orderRows = s.all<{ job_id: string; position: number }>(
     "SELECT job_id, position FROM task_order WHERE bot_id = ? ORDER BY position ASC, job_id ASC",
     botId,
   );
   if (orderRows.length <= 1) return;
 
-  const jobsByCard = new Map<string, string[]>();
-  const boundOrderJobs = s.all<{
-    job_id: string;
-    card_id: string;
-    round_no: number;
-    attempt_no: number;
-  }>(
-    `SELECT a.job_id, a.card_id, a.round_no, a.attempt_no
-     FROM card_attempts a
-     JOIN task_order o ON o.job_id = a.job_id
-     WHERE o.bot_id = ?
-     ORDER BY a.round_no ASC, a.attempt_no ASC, a.job_id ASC`,
+  const posByJobId = new Map(orderRows.map((r) => [r.job_id, r.position]));
+  const hasIndirect = s.get(
+    `SELECT 1 FROM task_order o
+     LEFT JOIN card_attempts a ON a.job_id = o.job_id
+     WHERE o.bot_id = ? AND (a.job_id IS NULL OR a.card_id != o.job_id)
+     LIMIT 1`,
     botId,
   );
-  for (const row of boundOrderJobs) {
-    const list = jobsByCard.get(row.card_id);
-    if (list) list.push(row.job_id);
-    else jobsByCard.set(row.card_id, [row.job_id]);
-  }
 
   const orderedJobIds: string[] = [];
-  for (const card of orderedCards) {
-    const list = jobsByCard.get(card.card_id);
-    if (list) orderedJobIds.push(...list);
+  if (!hasIndirect) {
+    for (const card of orderedCards) {
+      if (posByJobId.has(card.card_id)) orderedJobIds.push(card.card_id);
+    }
+  } else {
+    const jobsByCard = new Map<string, string[]>();
+    const boundOrderJobs = s.all<{
+      job_id: string;
+      card_id: string;
+      round_no: number;
+      attempt_no: number;
+    }>(
+      `SELECT a.job_id, a.card_id, a.round_no, a.attempt_no
+       FROM card_attempts a
+       JOIN task_order o ON o.job_id = a.job_id
+       WHERE o.bot_id = ?
+       ORDER BY a.round_no ASC, a.attempt_no ASC, a.job_id ASC`,
+      botId,
+    );
+    for (const row of boundOrderJobs) {
+      const list = jobsByCard.get(row.card_id);
+      if (list) list.push(row.job_id);
+      else jobsByCard.set(row.card_id, [row.job_id]);
+    }
+    for (const card of orderedCards) {
+      const list = jobsByCard.get(card.card_id);
+      if (list) orderedJobIds.push(...list);
+    }
   }
   if (orderedJobIds.length !== orderRows.length) return;
 
-  const posByJobId = new Map(orderRows.map((r) => [r.job_id, r.position]));
   const changed = orderedJobIds
     .map((jobId, idx) => ({
       jobId,
@@ -294,7 +374,7 @@ function syncTaskOrder(s: BotStore, botId: string, orderedCards: readonly CardRo
 
   if (changed.length === 0) return;
 
-  const minPos = orderRows.reduce((min, r) => (r.position < min ? r.position : min), 0);
+  const minPos = orderRows[0]!.position < 0 ? orderRows[0]!.position : 0;
   changed.forEach((item, idx) => {
     s.run(
       "UPDATE task_order SET position = ? WHERE job_id = ? AND bot_id = ?",
@@ -324,31 +404,15 @@ export function moveTask(e: BotEngine, p: MoveTaskInput): { revision: number } {
     const currentRevision = readRevision(s, p.botId);
     need(currentRevision === p.revision, stale);
 
-    const rows = s.all<CardRow>(
-      `${cardSelect} WHERE c.bot_id = ? ORDER BY c.position ASC, c.card_id ASC`,
-      p.botId,
-    );
-    const byId = new Map<string, CardRow>(rows.map((r) => [r.card_id, r]));
-
-    const cardIdByJobId = new Map<string, string>();
-    for (const row of s.all<{ job_id: string; card_id: string }>(
-      `SELECT a.job_id, a.card_id
-       FROM card_attempts a
-       JOIN task_cards c ON c.card_id = a.card_id
-       WHERE c.bot_id = ?`,
-      p.botId,
-    )) {
-      cardIdByJobId.set(row.job_id, row.card_id);
-    }
-
-    const targetCardId = byId.has(p.jobId) ? p.jobId : cardIdByJobId.get(p.jobId);
-    const target = targetCardId ? byId.get(targetCardId) : undefined;
-    need(target, invalid);
-    need(!isHarnessChild(target), invalid);
+    const targetCardId = resolveCardIdForBot(s, p.botId, p.jobId);
+    need(targetCardId, invalid);
+    const targetRow = s.get<MoveCardRow>(`${moveCardSelect} WHERE c.card_id = ?`, targetCardId);
+    need(targetRow, invalid);
+    need(!isHarnessChild(targetRow), invalid);
 
     let beforeCardId: string | null = null;
     if (p.beforeId !== null) {
-      beforeCardId = byId.has(p.beforeId) ? p.beforeId : (cardIdByJobId.get(p.beforeId) ?? null);
+      beforeCardId = resolveCardIdForBot(s, p.botId, p.beforeId) ?? null;
       if (!beforeCardId) {
         const other =
           s.get<{ bot_id: string }>("SELECT bot_id FROM task_cards WHERE card_id=?", p.beforeId) ??
@@ -356,11 +420,16 @@ export function moveTask(e: BotEngine, p: MoveTaskInput): { revision: number } {
         need(!other, invalid);
         need(beforeCardId, stale);
       }
-      need(beforeCardId !== target.card_id, invalid);
-      const before = byId.get(beforeCardId);
-      need(before, stale);
-      need(!isHarnessChild(before), invalid);
+      need(beforeCardId !== targetCardId, invalid);
+      const beforeRow = s.get<MoveCardRow>(`${moveCardSelect} WHERE c.card_id = ?`, beforeCardId);
+      need(beforeRow, stale);
+      need(!isHarnessChild(beforeRow), invalid);
     }
+
+    const rows = s.all<MoveCardRow>(
+      `${moveCardSelect} WHERE c.bot_id = ? ORDER BY c.position ASC, c.card_id ASC`,
+      p.botId,
+    );
 
     const rootCardIdByRootJobId = new Map<string, string>();
     for (const row of rows) {
@@ -369,9 +438,9 @@ export function moveTask(e: BotEngine, p: MoveTaskInput): { revision: number } {
       }
     }
 
-    const groups: Array<{ key: string; members: CardRow[] }> = [];
-    const groupByKey = new Map<string, { key: string; members: CardRow[] }>();
-    const deferredChildren: Array<{ row: CardRow; rootCardId: string }> = [];
+    const groups: Array<{ key: string; members: MoveCardRow[] }> = [];
+    const groupByKey = new Map<string, { key: string; members: MoveCardRow[] }>();
+    const deferredChildren: Array<{ row: MoveCardRow; rootCardId: string }> = [];
 
     for (const row of rows) {
       const rootCardId =
@@ -398,7 +467,7 @@ export function moveTask(e: BotEngine, p: MoveTaskInput): { revision: number } {
       }
     }
 
-    const fromIdx = groups.findIndex((g) => g.key === target.card_id);
+    const fromIdx = groups.findIndex((g) => g.key === targetCardId);
     need(fromIdx >= 0, invalid);
     const [moving] = groups.splice(fromIdx, 1);
     need(moving, invalid);
@@ -424,7 +493,7 @@ export function moveTask(e: BotEngine, p: MoveTaskInput): { revision: number } {
       .filter((item) => item.oldPos !== item.newPos);
 
     if (changed.length > 0) {
-      const minPos = rows.reduce((min, r) => (r.position < min ? r.position : min), 0);
+      const minPos = rows[0]!.position < 0 ? rows[0]!.position : 0;
       changed.forEach((item, idx) => {
         s.run(
           "UPDATE task_cards SET position=? WHERE card_id=? AND bot_id=?",
@@ -486,8 +555,9 @@ export function trackPage(
     args.push(anchor.position, anchor.position, anchor.card_id);
   }
 
+  const select = cardSelect;
   const leaders = s.all<CardRow>(
-    `${cardSelect} WHERE ${where.join(" AND ")} ORDER BY c.position ASC, c.card_id ASC LIMIT ?`,
+    `${select} WHERE ${where.join(" AND ")} ORDER BY c.position ASC, c.card_id ASC LIMIT ?`,
     ...args,
     limit + 1,
   );
@@ -502,7 +572,7 @@ export function trackPage(
   const childrenByRootJobId = new Map<string, CardRow[]>();
   if (harnessRootJobIds.length > 0) {
     const children = s.all<CardRow>(
-      `${cardSelect}
+      `${select}
        WHERE c.bot_id = ?
          AND j.job_id IS NOT NULL
          AND json_type(j.scope_json, '$.harness') IS NOT NULL
@@ -581,6 +651,8 @@ export function trackPage(
         roundNo: row.round_no === null ? "" : String(row.round_no),
         instruction: row.instruction,
         cardRevision: String(row.card_revision),
+        ...(row.card_kind !== null ? { cardKind: row.card_kind } : {}),
+        ...(row.card_version !== null ? { cardVersion: String(row.card_version) } : {}),
       },
     ];
   });

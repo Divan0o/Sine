@@ -1,3 +1,5 @@
+import { cleanupSchema } from "./retiredCleanup.ts";
+import { draftSchema } from "./draftCards.ts";
 import { attachmentSchema } from "./attachments.ts";
 import { migrateCards } from "./cards.ts";
 import { evidenceSchema } from "./deliveryEvidence.ts";
@@ -68,7 +70,8 @@ export class BotStore {
             version === 4 ||
             version === 5 ||
             version === 6 ||
-            version === 7,
+            version === 7 ||
+            version === 8,
           "任务库版本不兼容，已停止写入。",
         );
         if (!this.get("SELECT 1 FROM pragma_table_info('job_runs') WHERE name='scope_json'"))
@@ -111,6 +114,24 @@ export class BotStore {
           db.exec(migrationV7);
           need(!this.get("PRAGMA foreign_key_check"), invalid);
           db.exec("PRAGMA user_version=7");
+        }
+        if (version < 8) {
+          db.exec(cleanupSchema);
+          db.exec(draftSchema);
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS agent_commands (
+              request_hash TEXT PRIMARY KEY CHECK(length(request_hash)=64),
+              actor TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('claimed','completed','rejected')),
+              created_at INTEGER NOT NULL
+            );
+            UPDATE bots SET auto_trigger_enabled=0,evo_enabled=0
+              WHERE status='archived' AND (auto_trigger_enabled<>0 OR evo_enabled<>0);
+            UPDATE bot_routines SET enabled=0,paused_reason='revoked'
+              WHERE enabled<>0 AND bot_id IN (SELECT bot_id FROM bots WHERE status='archived');
+          `);
+          need(!this.get("PRAGMA foreign_key_check"), invalid);
+          db.exec("PRAGMA user_version=8");
         }
         const epoch = db
           .prepare("SELECT daemon_epoch FROM daemon_events ORDER BY seq DESC LIMIT 1")
