@@ -37,7 +37,7 @@ enum AgentScope: String, CaseIterable, Identifiable {
     case .run: return "可发起任务启动请求，模型外发仍须经过 L3 审批。"
     case .manage: return "可调整名称、排序、外观和暂停状态；恢复自动化仍须人工确认。"
     case .create: return "单独授权：仅从允许模板创建新 Bot，来源与模型创建后锁定。"
-    case .connect: return "可配置授权范围内的任务连线或提交授权表单。"
+    case .connect: return "可配置授权范围内的连线或提交表单。断开连线若会停止任务，还需取消权限和本机确认。"
     case .project: return "复用项目预览与发起流程；代码项目仅限下方选定的单一仓库目录。"
     case .cancel: return "仅限取消已授权范围内的任务。"
     }
@@ -90,6 +90,8 @@ enum AgentScope: String, CaseIterable, Identifiable {
   @Published private(set) var sessions = [SineItem]()
   @Published private(set) var requests = [SineItem]()
   @Published private(set) var agentBusy = false
+  @Published private(set) var urgentControl = ""
+  @Published private(set) var enabling = false
   @Published private(set) var agentIssue = ""
   @Published private(set) var agentNotice = ""
   @Published private(set) var allowConfirmed = ""
@@ -119,6 +121,8 @@ enum AgentScope: String, CaseIterable, Identifiable {
     sessions = []
     requests = []
     agentBusy = false
+    urgentControl = ""
+    enabling = false
     agentIssue = ""
     agentNotice = ""
     allowConfirmed = ""
@@ -209,7 +213,9 @@ enum AgentScope: String, CaseIterable, Identifiable {
     generation: Int = 0
   ) -> Bool {
     let group = op.group
-    guard !isGroupBusy(group) else { return false }
+    let stopping = op == .enable && (fields["enabled"] as? Bool) == false
+    let urgent = stopping || op == .revoke
+    guard !isGroupBusy(group) || (urgent && (urgentControl.isEmpty || (stopping && urgentControl != "stop"))) else { return false }
     guard canSend(model) else {
       setIssue("当前连接不可用或正在等待确认，请稍后重试。", for: group)
       return false
@@ -219,6 +225,13 @@ enum AgentScope: String, CaseIterable, Identifiable {
       return false
     }
     let requestId = UUID().uuidString.lowercased()
+    if urgent {
+      // The new authoritative status supersedes any queued approval, allow or enable response.
+      pending = pending.filter { $0.value.op.group != .agent }
+      lastSentAllowRequestId = ""
+      urgentControl = stopping ? "stop" : botId
+    }
+    if group == .agent { enabling = op == .enable && !stopping }
     pending[requestId] = Pending(op: op, botId: botId, generation: generation)
     if op == .allow {
       lastSentAllowRequestId = requestId
@@ -240,6 +253,7 @@ enum AgentScope: String, CaseIterable, Identifiable {
     ]
     if !model.send("bot", body) {
       pending.removeValue(forKey: requestId)
+      if group == .agent { urgentControl = ""; enabling = false }
       if op == .allow && lastSentAllowRequestId == requestId {
         lastSentAllowRequestId = ""
       }
@@ -256,6 +270,7 @@ enum AgentScope: String, CaseIterable, Identifiable {
       return false
     }
     let group = entry.op.group
+    if group == .agent { urgentControl = ""; enabling = false }
     setBusy(pending.values.contains { $0.op.group == group }, for: group)
 
     let failure = data["issue"]
@@ -383,7 +398,7 @@ enum AgentScope: String, CaseIterable, Identifiable {
       agentIssue = "该连接已不在当前列表中，请刷新状态。"
       return
     }
-    _ = send(model, op: .revoke, fields: ["id": id])
+    _ = send(model, op: .revoke, fields: ["id": id], botId: id)
   }
 
   func resolveRequest(_ model: SineSession, id: String, approve: Bool) {
@@ -702,8 +717,14 @@ struct AgentControlSection: View {
       )
       .labelsHidden()
       .toggleStyle(.switch)
-      .disabled(!model.online || !management.loaded || management.agentBusy)
+      .disabled(!model.online || !management.loaded || management.urgentControl == "stop" ||
+        (!management.enabled && management.agentBusy))
       .accessibilityLabel("启用 Agent 控制")
+      if management.enabling {
+        Button("停止开启") { management.setEnabled(model, false) }
+      } else if management.urgentControl == "stop" {
+        Text("正在关闭…")
+      }
     }
   }
 
@@ -905,11 +926,11 @@ struct AgentControlSection: View {
             .buttonStyle(QuietButton(hot: true))
             .disabled(management.agentBusy)
           }
-          Button("吊销…", role: .destructive) {
+          Button(management.urgentControl == session.id ? "正在吊销…" : "吊销…", role: .destructive) {
             revokeTarget = session
           }
           .buttonStyle(QuietButton())
-          .disabled(!model.online || management.agentBusy)
+          .disabled(!model.online || !management.urgentControl.isEmpty)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)

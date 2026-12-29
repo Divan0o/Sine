@@ -342,7 +342,25 @@ const historical = new Set([
   "harness.listTrials",
   "harness.getTrial",
 ]);
+const agentOperations = new Set(["status", "enable", "allow", "resolve", "revoke"]);
+function urgentControl(a) {
+  if (typeof a.data !== "string" || a.data.length > 8192) return false;
+  const input = JSON.parse(a.data);
+  if (
+    !input ||
+    Array.isArray(input) ||
+    typeof input !== "object" ||
+    Object.keys(input).length !== 1
+  )
+    return false;
+  return (
+    (a.managementOp === "revoke" && isUUID(input.id)) ||
+    (a.managementOp === "enable" && input.enabled === false)
+  );
+}
+
 class Inbox {
+  controlGeneration = 0;
   reads = new BotReads(localError(messages.unavailable));
   invalidateReads() {
     this.reads.close();
@@ -540,6 +558,25 @@ class Inbox {
   }
   pending = new Set();
   async write(a) {
+    if (a.method === "workbench.manage" && agentOperations.has(a.managementOp)) {
+      // A stop must reach the grant's AbortSignal even while a decision is awaiting discovery.
+      const urgent = urgentControl(a);
+      if (urgent) this.controlGeneration++;
+      const generation = this.controlGeneration;
+      const current = () =>
+        need(
+          !this.c.closed && !this.c.waitingForHello && generation === this.controlGeneration,
+          messages[0],
+        );
+      const result = urgent
+        ? await this.act(a)
+        : await this.queue(() => {
+            current();
+            return this.act(a);
+          }, false);
+      current();
+      return result;
+    }
     // Keep metadata mutations ordered. A slow turn must not keep the
     // projection queue or a different job's approval/cancellation waiting.
     const job =
@@ -1073,6 +1110,7 @@ export function openBots(c) {
   const inbox = new Inbox(c);
   connections.set(c, inbox);
   c.extra.add(() => {
+    inbox.controlGeneration++;
     inbox.stop?.();
     inbox.stopPreview?.();
     inbox.stop = undefined;

@@ -855,3 +855,77 @@ NodeTest.test(
     );
   },
 );
+
+NodeTest.test(
+  "only exact Agent revoke or disable preempt a waiting decision and invalidate queued grants",
+  async () => {
+    const uuid = NodeCrypto.randomUUID;
+    for (const stop of ["revoke", "enable"]) {
+      const id = uuid(),
+        epoch = uuid(),
+        calls = [],
+        events = new Map();
+      const entered = Promise.withResolvers(),
+        gate = Promise.withResolvers();
+      const c = {
+        extra: new Set(),
+        emit: (name, value) => {
+          if (name === "botResult") events.set(value.requestId, value);
+        },
+        rpc: {
+          supportsBots: true,
+          subscribe() {
+            return () => {};
+          },
+          async request(method, p) {
+            if (method === "jobs.getTrackSnapshot")
+              return { daemon_epoch: epoch, cursor_seq: 1, data: { tickets: [] } };
+            NodeAssert.equal(method, "workbench.manage");
+            calls.push(p.op);
+            if (p.op === "resolve") {
+              entered.resolve();
+              await gate.promise;
+            }
+            return {
+              ok: true,
+              id: JSON.stringify({ enabled: p.op !== "enable", sessions: [], requests: [] }),
+            };
+          },
+        },
+      };
+      await openBots(c);
+      const send = async (managementOp, fields) => {
+        const requestId = uuid();
+        await handleBot(c, {
+          method: "workbench.manage",
+          managementOp,
+          data: JSON.stringify(fields),
+          requestId,
+        });
+        return events.get(requestId);
+      };
+      const approval = send("resolve", { id: uuid(), approve: true });
+      await entered.promise;
+      const queued = [
+        send("allow", { id }),
+        send("enable", { enabled: true }),
+        send("revoke", { id, extra: true }),
+        send("enable", { enabled: false, extra: true }),
+      ];
+      const urgent = send(stop, stop === "revoke" ? { id } : { enabled: false });
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        NodeAssert.deepEqual(calls, ["resolve", stop]);
+        NodeAssert.ok((await urgent).management);
+      } finally {
+        gate.resolve();
+      }
+      for (const stale of await Promise.all([approval, ...queued])) {
+        NodeAssert.ok(stale.issue);
+        NodeAssert.equal(stale.management, undefined);
+      }
+      NodeAssert.deepEqual(calls, ["resolve", stop]);
+      for (const close of c.extra) close();
+    }
+  },
+);
