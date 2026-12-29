@@ -929,3 +929,45 @@ test("a long thread visits each tool record a bounded number of times without mi
   assert.equal(updated[1].state, "unverified");
   assert.equal(updated.at(-1).body, "revised");
 });
+
+test("catalog shares concurrent discovery and drops stale config snapshots", async () => {
+  const requests = [],
+    published = [];
+  const workspace = new Workspace({
+    rpc: {
+      request(method, args) {
+        const wait = Promise.withResolvers();
+        requests.push({ method, args, ...wait });
+        return wait.promise;
+      },
+    },
+    emit() {},
+    lost() {},
+  });
+  workspace.store = { environment: "offline" };
+  workspace.publish = () => published.push(workspace.cfg.revision);
+  const one = workspace.refreshModels(),
+    duplicate = workspace.refreshModels();
+  assert.deepEqual(
+    requests.map((r) => r.method),
+    ["server.refreshProviders"],
+  );
+  requests[0].resolve({});
+  await Promise.resolve();
+  const newest = workspace.refreshConfig();
+  const cfg = (revision) => ({ environment: { environmentId: "offline" }, revision });
+  requests[2].resolve(cfg(2));
+  await newest;
+  requests[1].resolve(cfg(1));
+  await Promise.all([one, duplicate]);
+  assert.deepEqual(published, [2]);
+  const failed = workspace.refreshModels();
+  requests.at(-1).reject(new Error("offline"));
+  await assert.rejects(failed);
+  const retry = workspace.refreshModels();
+  workspace.closed = true;
+  requests.at(-1).resolve({});
+  await retry;
+  assert.equal(workspace.catalogReads.size, 0);
+  assert.deepEqual(published, [2]);
+});
