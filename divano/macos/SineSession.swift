@@ -1402,9 +1402,12 @@ struct CardDraft: Equatable {
       goalCommandDraft = ""
       goalCommandRevision = ""
     }
-    if ["botInbox", "botJobs", "bots"].contains(id), botSlice.projectsOpen {
-      botSlice.projectsOpen = false
-      botSlice.clearProject(botSlice.projectRoot)
+    if ["botInbox", "botJobs", "bots"].contains(id) {
+      botSlice.leaveSettings()
+      if botSlice.projectsOpen {
+        botSlice.projectsOpen = false
+        botSlice.clearProject(botSlice.projectRoot)
+      }
     }
     panel = SinePanel(id: id)
   }

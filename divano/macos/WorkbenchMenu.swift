@@ -56,8 +56,15 @@ struct GearAnchor: PreferenceKey {
   #endif
   var scaleStep: Int { session?.scaleStep ?? 10 }
 
-  func register(_ area: WorkbenchClick.HitArea) {
-    areas.setObject(area, forKey: area.key as NSString)
+  private var inlineZoom = false
+  private var opensUp = false
+  func register(_ area: WorkbenchClick.HitArea, inlineZoom: Bool, opensUp: Bool) {
+    if area.key == "zoom" {
+      self.inlineZoom = inlineZoom
+      self.opensUp = opensUp
+    }
+    let key = area.key as NSString
+    if areas.object(forKey: key) !== area { areas.setObject(area, forKey: key) }
   }
   func rect(_ id: String) -> CGRect? {
     guard let area = areas.object(forKey: id as NSString), area.window != nil,
@@ -79,9 +86,8 @@ struct GearAnchor: PreferenceKey {
   }
 
   private func canOpen(in window: NSWindow, bots: BotSlice, session: SineSession?) -> Bool {
-    window.attachedSheet == nil && !bots.settingsNavigation.isOpen && !bots.projectsOpen
-      && session?.panel == nil && !bots.creating && !bots.collaborationOpen && !bots.cardCreatorOpen
-      && bots.editingCard == nil
+    window.attachedSheet == nil && !bots.settingsNavigation.isOpen
+      && session?.panel == nil && !bots.navigationBlocked
   }
 
   func toggle(
@@ -117,6 +123,9 @@ struct GearAnchor: PreferenceKey {
         return event
       }
       if (w.firstResponder as? NSTextInputClient)?.hasMarkedText() == true { return event }
+      if WorkbenchWindow.PanelCommand.match(event.charactersIgnoringModifiers, flags: event.modifierFlags) != nil {
+        return event
+      }
       return self.key(event.keyCode, flags: event.modifierFlags, repeated: event.isARepeat)
         ? nil : event
     }
@@ -130,7 +139,17 @@ struct GearAnchor: PreferenceKey {
     _ code: UInt16, flags: NSEvent.ModifierFlags = [], repeated: Bool = false
   ) -> Bool {
     guard isOpen else { return false }
-    if !flags.intersection([.command, .control, .option]).isEmpty { return false }
+    if !flags.intersection([.command, .control, .option]).isEmpty {
+      // Input-source switching and app shortcuts stay with the system. The
+      // covered text editor must not receive delete, paste, undo or movement.
+      if code == 49 { return false }
+      if flags.contains(.command) {
+        // WorkbenchWindow already handled its panel shortcuts. Forward only
+        // application commands, window management and system shortcuts.
+        return ![4,12,13,24,27,29,40,43,44,45,46,48,50].contains(code)
+      }
+      return true
+    }
     if flags.contains(.shift) { return true }
     keyboard = true
     cancelLeave()
@@ -140,7 +159,8 @@ struct GearAnchor: PreferenceKey {
     case 123: if zoom { collapse() }
     case 124: if highlight == 7 { expand(keyboard: true) }
     case 125, 126:
-      let list = zoom ? (rect("zoom-back") == nil ? [] : [8]) + Array(10...15) : Self.order
+      let list = zoom ? (inlineZoom ? [8] : []) + Array(10...15)
+        : (opensUp ? Array(Self.order.reversed()) : Self.order)
       let delta = code == 125 ? 1 : -1
       let start = list.firstIndex(of: highlight) ?? (delta == 1 ? -1 : 0)
       highlight = list[(start + delta + list.count) % list.count]
@@ -232,7 +252,7 @@ struct GearAnchor: PreferenceKey {
   }
   private func hover(_ next: Int) {
     cancelLeave()
-    if next == 7 {
+    if next == 7 && !inlineZoom {
       expand(keyboard: false)
       return
     }
@@ -317,35 +337,57 @@ struct WorkbenchMenuOverlay: View {
   var body: some View {
     let open = controller.isOpen
     GeometryReader { proxy in
-      let button = proxy[anchor]
-      let width = min(238 * scale, max(1, proxy.size.width - 16))
+      GearContents(controller: controller, button: proxy[anchor], size: proxy.size, scale: scale,
+                   zoom: controller.zoom, highlight: controller.highlight)
+        .equatable()
+    }
+    .opacity(open ? 1 : 0).allowsHitTesting(open).accessibilityHidden(!open)
+  }
+}
+
+// Pressing the gear only uncovers an existing hit map. Changing selection,
+// geometry or zoom still updates it synchronously, including on the first click.
+private struct GearContents: View, Equatable {
+  let controller: WorkbenchMenuController
+  let button: CGRect
+  let size: CGSize
+  let scale: CGFloat
+  let zoom: Bool
+  let highlight: Int
+  private var scaleStep: Int { SineSession.scaleStep(Double(scale)) }
+  nonisolated static func == (a: Self, b: Self) -> Bool {
+    a.controller === b.controller && a.button == b.button && a.size == b.size &&
+      a.scale == b.scale && a.zoom == b.zoom && a.highlight == b.highlight
+  }
+  var body: some View {
+    ZStack(alignment: .topLeading) {
+      let width = min(238 * scale, max(1, size.width - 16))
       let sub = min(146 * scale, width)
       let row = 30 * scale
-      let x = max(8, min(proxy.size.width - width - 8, button.maxX - width))
-      let left = x >= proxy.size.width - x - width
-      let inline = max(x, proxy.size.width - x - width) < sub + 12
+      let x = max(8, min(size.width - width - 8, button.maxX - width))
+      let left = x >= size.width - x - width
+      let inline = max(x, size.width - x - width) < sub + 12
       let height = row * 8 + 40
-      let below = proxy.size.height - button.maxY - 12
+      let below = size.height - button.maxY - 12
       let up = below < height && button.minY - 12 > below
       let h = min(height, max(1, up ? button.minY - 12 : below))
       let y = up ? button.minY - h - 4 : button.maxY + 4
       WorkbenchClick(key: "close-menu", menu: controller) { _ in }
         .frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
-      if inline && controller.zoom {
+      if inline && zoom {
         panel(width, min(h, row * 7 + 10), row * 7 + 10) { zoomRows(row, inline: true) }.offset(
           x: x, y: y)
       } else {
-        panel(width, h, height) { entries(row, left: left, up: up) }.offset(x: x, y: y)
-        if controller.zoom {
-          let childHeight = min(row * 6 + 10, proxy.size.height - 16)
+        panel(width, h, height) { entries(row, left: left, up: up, inline: inline) }.offset(x: x, y: y)
+        if zoom {
+          let childHeight = min(row * 6 + 10, size.height - 16)
           panel(sub, childHeight, row * 6 + 10) { zoomRows(row, inline: false) }
             .offset(
               x: left ? x - sub - 4 : x + width + 4,
-              y: max(8, min(y + row, proxy.size.height - childHeight - 8)))
+              y: max(8, min(y + row, size.height - childHeight - 8)))
         }
       }
     }
-    .opacity(open ? 1 : 0).allowsHitTesting(open).accessibilityHidden(!open)
   }
 
   private func panel<C: View>(
@@ -354,7 +396,7 @@ struct WorkbenchMenuOverlay: View {
     Group {
       if total > height {
         ScrollViewReader { reader in
-          ScrollView { content() }.onChange(of: controller.highlight) { _, i in reader.scrollTo(i) }
+          ScrollView { content() }.onChange(of: highlight) { _, i in reader.scrollTo(i) }
         }
       } else {
         content()
@@ -366,14 +408,14 @@ struct WorkbenchMenuOverlay: View {
     .shadow(color: .black.opacity(0.16), radius: 9, y: 3)
   }
 
-  private func entries(_ row: CGFloat, left: Bool, up: Bool) -> some View {
+  private func entries(_ row: CGFloat, left: Bool, up: Bool, inline: Bool) -> some View {
     VStack(spacing: 0) {
       let order = WorkbenchMenuController.order
       ForEach(up ? Array(order.reversed()) : order, id: \.self) { index in
         if (up ? [7, 2, 4] : [1, 3, 5]).contains(index) { Divider().frame(height: 10) }
         if index == 7 {
-          option(7, "zoom", "界面缩放", "textformat.size", row) {
-            Text("\(controller.scaleStep * 10)%")
+          option(7, "zoom", "界面缩放", "textformat.size", row, inline: inline, up: up) {
+            Text("\(scaleStep * 10)%")
             Image(systemName: left ? "chevron.left" : "chevron.right")
           }
         } else {
@@ -390,7 +432,7 @@ struct WorkbenchMenuOverlay: View {
       if inline { option(8, "zoom-back", "返回", "chevron.left", row) { EmptyView() } }
       ForEach(10...15, id: \.self) { step in
         option(
-          step, "scale-\(step)", "\(step * 10)%", step == controller.scaleStep ? "checkmark" : "",
+          step, "scale-\(step)", "\(step * 10)%", step == scaleStep ? "checkmark" : "",
           row
         ) { EmptyView() }
       }
@@ -398,9 +440,9 @@ struct WorkbenchMenuOverlay: View {
   }
   private func option<T: View>(
     _ index: Int, _ key: String, _ title: String, _ symbol: String, _ row: CGFloat,
-    @ViewBuilder trailing: () -> T
+    inline: Bool = false, up: Bool = false, @ViewBuilder trailing: () -> T
   ) -> some View {
-    let marked = controller.highlight == index || (controller.zoom && index == 7)
+    let marked = highlight == index || (zoom && index == 7)
     return Button {
       controller.choose(index)
     } label: {
@@ -417,14 +459,14 @@ struct WorkbenchMenuOverlay: View {
     }.buttonStyle(.plain)
       .accessibilityIdentifier(index == 0 ? "settings" : "gear-" + key)
       .accessibilityLabel(Text(title))
-      .accessibilityAddTraits(index == controller.scaleStep ? .isSelected : [])
+      .accessibilityAddTraits(index == scaleStep ? .isSelected : [])
       .accessibilityHint(index == 0 ? "快捷键 Command 逗号" : index == 7 ? "向右展开缩放选项" : "")
       .accessibilityValue(
         Text(
           index == 7
-            ? "子菜单 \(controller.scaleStep * 10)%" : index == controller.scaleStep ? "已选中" : "")
+            ? "子菜单 \(scaleStep * 10)%" : index == scaleStep ? "已选中" : "")
       )
-      .overlay { WorkbenchClick(key: key, menu: controller) { _ in }.accessibilityHidden(true) }
+      .overlay { WorkbenchClick(key: key, menu: controller, inlineZoom: inline, opensUp: up) { _ in }.accessibilityHidden(true) }
       .id(index)
   }
 }

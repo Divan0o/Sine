@@ -442,6 +442,8 @@ private struct TrackHead: View, Equatable {
 struct WorkbenchClick: NSViewRepresentable {
   let key: String
   var menu: WorkbenchMenuController? = nil
+  var inlineZoom = false
+  var opensUp = false
   var session: SineSession? = nil
   let select: (Int) -> Void
 
@@ -451,7 +453,7 @@ struct WorkbenchClick: NSViewRepresentable {
     view.controller = menu
     view.session = session
     view.select = select
-    if let menu { menu.register(view) }
+    if let menu { menu.register(view, inlineZoom: inlineZoom, opensUp: opensUp) }
     #if SINE_CHECKS
       if key == WorkbenchMenuController.items.first?.id { HitArea.firstOption = view }
     #endif
