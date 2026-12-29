@@ -3,6 +3,30 @@ import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 
 const identifiers = { SineRename: "rename", SineTailnet: "tailnet", SineAgent: "agent" } as const;
 
+export function toolIdentity(tool: string, issue: string): string {
+  try {
+    need(
+      typeof tool === "string" &&
+        NodePath.isAbsolute(tool) &&
+        !/[\x00-\x1f\x7f]/u.test(tool) &&
+        NodeFS.realpathSync.native(tool) === tool,
+      issue,
+    );
+    const st = NodeFS.lstatSync(tool, { bigint: true });
+    need(
+      st.isFile() &&
+        st.nlink === 1n &&
+        (st.mode & 0o6022n) === 0n &&
+        (st.mode & 0o100n) !== 0n &&
+        (st.uid === 0n || Number(st.uid) === process.getuid?.()),
+      issue,
+    );
+    return [st.dev, st.ino, st.size, st.ctimeNs].join("/");
+  } catch {
+    throw localError(issue);
+  }
+}
+
 // Resolve only next to this app's runtime. Explicit binaries are used by
 // isolated test fixtures, never derived from a message, PATH or environment.
 export function nativeHelper(name: keyof typeof identifiers, issue: string, tool?: string) {
@@ -16,19 +40,8 @@ export function nativeHelper(name: keyof typeof identifiers, issue: string, tool
             NodeFS.realpathSync.native(process.execPath) === process.execPath,
           issue,
         );
-      const st = NodeFS.lstatSync(binary, { bigint: true });
-      need(
-        NodePath.isAbsolute(binary) &&
-          NodePath.basename(binary) === name &&
-          NodeFS.realpathSync.native(binary) === binary &&
-          st.isFile() &&
-          st.nlink === 1n &&
-          (st.mode & 0o6022n) === 0n &&
-          (st.mode & 0o100n) !== 0n &&
-          (st.uid === 0n || Number(st.uid) === process.getuid?.()),
-        issue,
-      );
-      return [st.dev, st.ino, st.size, st.ctimeNs].join("/");
+      need(NodePath.basename(binary) === name, issue);
+      return toolIdentity(binary, issue);
     } catch {
       throw localError(issue);
     }

@@ -331,36 +331,43 @@ export function createWorkbenchClient({
   maxRequestBytes = MAX_FRAME_BYTES,
 } = {}) {
   let child = null;
+  let reader = null;
+  let detachChild = null;
+  let generation = 0;
   let started = false;
   let closed = false;
+  let terminallyClosed = false;
   let nextId = 0;
   const pending = new Map();
   const expiredIds = new Set();
 
-  const reader = new StrictLineReader({
-    maxBytes: maxChildLineBytes,
-    onLine: (lineBuf) => {
-      const response = parseChildResponse(lineBuf);
-      if (!response) {
-        failClosed("offline");
-        return;
-      }
-      const entry = pending.get(response.id);
-      if (!entry) {
-        if (expiredIds.has(response.id)) {
-          expiredIds.delete(response.id);
+  function createReader(gen) {
+    return new StrictLineReader({
+      maxBytes: maxChildLineBytes,
+      onLine: (lineBuf) => {
+        if (gen !== generation || closed) return;
+        const response = parseChildResponse(lineBuf);
+        if (!response) {
+          failConnection(gen, "offline");
           return;
         }
-        failClosed("offline");
-        return;
-      }
-      pending.delete(response.id);
-      clearTimeout(entry.timer);
-      if (response.ok) entry.resolve({ ok: true, data: response.data });
-      else entry.resolve({ ok: false, reason: "failed" });
-    },
-    onOverflow: () => failClosed("offline"),
-  });
+        const entry = pending.get(response.id);
+        if (!entry) {
+          if (expiredIds.has(response.id)) {
+            expiredIds.delete(response.id);
+            return;
+          }
+          failConnection(gen, "offline");
+          return;
+        }
+        pending.delete(response.id);
+        clearTimeout(entry.timer);
+        if (response.ok) entry.resolve({ ok: true, data: response.data });
+        else entry.resolve({ ok: false, reason: "failed" });
+      },
+      onOverflow: () => failConnection(gen, "offline"),
+    });
+  }
 
   function rememberExpired(id) {
     if (expiredIds.size >= MAX_EXPIRED_IDS) {
@@ -370,10 +377,34 @@ export function createWorkbenchClient({
     expiredIds.add(id);
   }
 
-  function failClosed(reason = "offline") {
+  function teardownChild(target) {
+    try {
+      target.stdin?.end?.();
+    } catch {
+      // Ignore pipe teardown error.
+    }
+    if (!target.killed) {
+      try {
+        target.kill?.("SIGTERM");
+      } catch {
+        // Process may have already exited.
+      }
+    }
+  }
+
+  function failConnection(gen, reason = "offline") {
+    if (gen !== generation) return;
+    failClosed(reason);
+  }
+
+  function failClosed(reason = "offline", terminal = false) {
+    if (terminal) terminallyClosed = true;
     if (closed) return;
     closed = true;
-    reader.stop();
+    generation += 1;
+    const activeReader = reader;
+    reader = null;
+    activeReader?.stop();
     const entries = Array.from(pending.values());
     pending.clear();
     expiredIds.clear();
@@ -381,30 +412,23 @@ export function createWorkbenchClient({
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, reason });
     }
+    const activeDetach = detachChild;
+    detachChild = null;
+    activeDetach?.();
     const activeChild = child;
     child = null;
-    if (activeChild) {
-      activeChild.stdout?.removeAllListeners?.("data");
-      activeChild.stdout?.removeAllListeners?.("end");
-      try {
-        activeChild.stdin?.end?.();
-      } catch {
-        // Ignore pipe teardown error.
-      }
-      if (!activeChild.killed) {
-        try {
-          activeChild.kill?.("SIGTERM");
-        } catch {
-          // Process may have already exited.
-        }
-      }
-    }
+    if (activeChild) teardownChild(activeChild);
   }
 
   function ensureStarted() {
-    if (closed) return false;
-    if (started) return child !== null;
+    if (terminallyClosed) return false;
+    if (started && !closed) return child !== null;
+    const gen = generation + 1;
+    generation = gen;
     started = true;
+    closed = false;
+    const activeReader = createReader(gen);
+    reader = activeReader;
     try {
       const spawned = spawn(executable, [], {
         env: {},
@@ -413,37 +437,58 @@ export function createWorkbenchClient({
         windowsHide: true,
       });
       if (!spawned || !spawned.stdin || !spawned.stdout) {
-        failClosed("offline");
+        if (spawned) teardownChild(spawned);
+        failConnection(gen, "offline");
+        return false;
+      }
+      if (gen !== generation || closed || terminallyClosed) {
+        teardownChild(spawned);
+        activeReader.stop();
         return false;
       }
       child = spawned;
-      spawned.on("error", () => failClosed("offline"));
-      spawned.on("close", () => failClosed("offline"));
-      spawned.on("exit", () => failClosed("offline"));
-      spawned.stdin.on("error", () => failClosed("offline"));
-      spawned.stdout.on("error", () => failClosed("offline"));
-      spawned.stdout.on("data", (chunk) => reader.push(chunk));
-      spawned.stdout.on("end", () => failClosed("offline"));
+      const onError = () => failConnection(gen, "offline");
+      const onClose = () => failConnection(gen, "offline");
+      const onExit = () => failConnection(gen, "offline");
+      const onStdinError = () => failConnection(gen, "offline");
+      const onStdoutError = () => failConnection(gen, "offline");
+      const onStdoutData = (chunk) => {
+        if (gen !== generation || closed) return;
+        activeReader.push(chunk);
+      };
+      const onStdoutEnd = () => failConnection(gen, "offline");
+      spawned.on("error", onError);
+      spawned.on("close", onClose);
+      spawned.on("exit", onExit);
+      spawned.stdin.on("error", onStdinError);
+      spawned.stdout.on("error", onStdoutError);
+      spawned.stdout.on("data", onStdoutData);
+      spawned.stdout.on("end", onStdoutEnd);
+      detachChild = () => {
+        spawned.removeListener?.("close", onClose);
+        spawned.removeListener?.("exit", onExit);
+        spawned.stdout?.removeListener?.("data", onStdoutData);
+        spawned.stdout?.removeListener?.("end", onStdoutEnd);
+      };
       return true;
     } catch {
-      failClosed("offline");
+      failConnection(gen, "offline");
       return false;
     }
   }
 
   function call(tool, args) {
-    if (closed || !ensureStarted()) {
+    if (terminallyClosed) {
       return Promise.resolve({ ok: false, reason: "offline" });
     }
-    if (!child || !child.stdin || child.stdin.destroyed || child.stdin.writable === false) {
-      failClosed("offline");
+    if (closed && tool !== "sine.status") {
       return Promise.resolve({ ok: false, reason: "offline" });
     }
-    if (pending.size >= MAX_INFLIGHT_REQUESTS) {
+    if (!closed && started && pending.size >= MAX_INFLIGHT_REQUESTS) {
       return Promise.resolve({ ok: false, reason: "busy" });
     }
     if (nextId >= Number.MAX_SAFE_INTEGER) {
-      failClosed("offline");
+      failClosed("offline", true);
       return Promise.resolve({ ok: false, reason: "offline" });
     }
     const id = nextId + 1;
@@ -456,11 +501,28 @@ export function createWorkbenchClient({
     if (Buffer.byteLength(encoded, "utf8") > maxRequestBytes) {
       return Promise.resolve({ ok: false, reason: "too_large" });
     }
+    if (!ensureStarted()) {
+      return Promise.resolve({ ok: false, reason: "offline" });
+    }
+    const gen = generation;
+    const activeChild = child;
+    if (
+      !activeChild ||
+      !activeChild.stdin ||
+      activeChild.stdin.destroyed ||
+      activeChild.stdin.writable === false
+    ) {
+      failConnection(gen, "offline");
+      return Promise.resolve({ ok: false, reason: "offline" });
+    }
+    if (pending.size >= MAX_INFLIGHT_REQUESTS) {
+      return Promise.resolve({ ok: false, reason: "busy" });
+    }
     nextId = id;
     const timeoutMs = isWaitTool(tool) ? waitTimeoutMs : requestTimeoutMs;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        if (!pending.has(id)) return;
+        if (gen !== generation || !pending.has(id)) return;
         pending.delete(id);
         rememberExpired(id);
         resolve({ ok: false, reason: "timeout" });
@@ -468,17 +530,17 @@ export function createWorkbenchClient({
       timer.unref?.();
       pending.set(id, { resolve, timer });
       try {
-        child.stdin.write(encoded, "utf8", (err) => {
-          if (err) failClosed("offline");
+        activeChild.stdin.write(encoded, "utf8", (err) => {
+          if (err) failConnection(gen, "offline");
         });
       } catch {
-        failClosed("offline");
+        failConnection(gen, "offline");
       }
     });
   }
 
   function close() {
-    failClosed("offline");
+    failClosed("offline", true);
   }
 
   return {

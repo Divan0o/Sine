@@ -1,7 +1,8 @@
 import { listenUnixSocket, removeSocketDir, socketPath, verifyPeer } from "./cli.ts";
 import { privateDirectoryId } from "./files.ts";
 import { localError, need, strictObject, unavailable } from "./guards.ts";
-import { NodeFS, NodeNet, NodePath } from "./platform.ts";
+import { toolIdentity } from "./nativeHelper.ts";
+import { NodeNet, NodePath } from "./platform.ts";
 
 export type AgentPeer = {
   request: (tool: string, args: unknown) => Promise<unknown>;
@@ -27,30 +28,6 @@ type ParsedRequest = {
   tool: string;
   args: Record<string, unknown>;
 };
-
-function toolIdentity(tool: string): string {
-  try {
-    need(
-      typeof tool === "string" &&
-        NodePath.isAbsolute(tool) &&
-        !/[\x00-\x1f\x7f]/u.test(tool) &&
-        NodeFS.realpathSync.native(tool) === tool,
-      unavailable,
-    );
-    const st = NodeFS.lstatSync(tool, { bigint: true });
-    need(
-      st.isFile() &&
-        st.nlink === 1n &&
-        (st.mode & 0o6022n) === 0n &&
-        (st.mode & 0o100n) !== 0n &&
-        (st.uid === 0n || Number(st.uid) === process.getuid?.()),
-      unavailable,
-    );
-    return [st.dev, st.ino, st.size, st.ctimeNs].join("/");
-  } catch {
-    throw localError(unavailable);
-  }
-}
 
 function parseRequest(raw: Buffer): ParsedRequest | null {
   if (raw.length === 0 || raw.includes(0x00) || raw.includes(0x0d)) return null;
@@ -131,7 +108,7 @@ export class AgentSocket {
     try {
       privateDirectoryId(this.root);
       need(socketPath(this.root, SOCKET_NAME, unavailable) === this.path, unavailable);
-      this.toolPin = toolIdentity(this.tool);
+      this.toolPin = toolIdentity(this.tool, unavailable);
       await listenUnixSocket(
         this.server,
         this.path,
@@ -220,7 +197,7 @@ export class AgentSocket {
     socket.pause();
 
     try {
-      if (toolIdentity(this.tool) !== this.toolPin) {
+      if (toolIdentity(this.tool, unavailable) !== this.toolPin) {
         closeClient();
         return;
       }

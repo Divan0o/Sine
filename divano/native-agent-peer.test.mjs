@@ -115,6 +115,35 @@ test(
       assert.doesNotMatch(JSON.stringify(page), /token|credential|\/(?:Users|private)\//i);
       await manage("revoke", { id });
       assert.equal((await call("list_bots")).isError, true);
+      const next = (await call("status")).structuredContent;
+      assert.notEqual(next.id, id);
+      assert.equal(next.status, "waiting_for_user");
+      await assert.rejects(
+        manage("allow", { id, code, botIds: [f.botId], scopes: ["read"], repo: "", budget: 1 }),
+      );
+      assert.equal((await call("list_bots")).isError, true);
+      await manage("allow", {
+        id: next.id,
+        code: next.code,
+        botIds: [f.botId],
+        scopes: ["read"],
+        repo: "",
+        budget: 1,
+      });
+      assert.equal((await call("list_bots")).structuredContent.bots.length, 1);
+      assert.equal(
+        (
+          await call("create_task", {
+            key: randomUUID(),
+            botId: f.botId,
+            label: "不可写",
+            instruction: "",
+            kind: "manual",
+          })
+        ).isError,
+        true,
+      );
+      assert.equal(f.sent.length, 0);
     } finally {
       await client.close();
       control.close();
@@ -122,3 +151,28 @@ test(
     }
   },
 );
+
+test("helper signature verification rejects missing flags and exceptional entitlements", async () => {
+  const { parseCodeSignatureInfo, findDangerousEntitlements } =
+    await import("./macos/Packaging/signing.mjs");
+  assert.equal(parseCodeSignatureInfo("Identifier=example"), null);
+  const signature = (flags) =>
+    parseCodeSignatureInfo(
+      "Identifier=example\nCodeDirectory v=20500 flags=" + flags + " hashes=2+1\n",
+    );
+  assert.equal(signature("0x0(none)").runtime, false);
+  assert.equal(signature("0x10000(runtime)").runtime, true);
+  assert.equal(signature("0x10002(adhoc,runtime)").adhoc, true);
+  assert.equal(findDangerousEntitlements({}).length, 0);
+  for (const item of [
+    "cs.allow-jit",
+    "cs.allow-unsigned-executable-memory",
+    "cs.disable-library-validation",
+    "cs.allow-dyld-environment-variables",
+    "get-task-allow",
+    "temporary-exception.files.absolute-path.read-write",
+  ]) {
+    const key = "com.apple.security." + item;
+    assert.deepEqual(findDangerousEntitlements({ [key]: true }), [key]);
+  }
+});

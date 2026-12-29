@@ -1,7 +1,7 @@
 // Dedicated signed helper for Sine workbench agent control over a local Unix socket.
 // Modes:
 //   (no args) : transparent bounded full-duplex newline-JSON relay (<= 65536 UTF-8 bytes/frame)
-//   --peer    : validate connected AF_UNIX peer on fd 0 against this exact signed binary
+//   --peer    : validate connected AF_UNIX peer on fd 3 against this exact signed binary
 //
 // No secrets in argv/env/logs, no child spawning, no agent commands or permission scope.
 #define __STDC_WANT_LIB_EXT1__ 1

@@ -15,16 +15,184 @@ function check(value, message) {
   if (!value) throw new Error(message);
 }
 
-function run(command, args) {
-  const result = NodeChildProcess.spawnSync(command, args, {
+const nativeHelpers = Object.freeze([
+  Object.freeze({ path: "MacOS/DeskNotes", identifier: identifier + ".notes" }),
+  Object.freeze({ path: "MacOS/sine", identifier: identifier + ".sine" }),
+  Object.freeze({ path: "MacOS/SineRename", identifier: identifier + ".rename" }),
+  Object.freeze({ path: "MacOS/SineTailnet", identifier: identifier + ".tailnet" }),
+  Object.freeze({ path: "MacOS/SineAgent", identifier: identifier + ".agent" }),
+]);
+const HARDENED_RUNTIME_FLAG = 0x10000;
+const ADHOC_FLAG = 0x2;
+const DANGEROUS_ENTITLEMENTS = new Set([
+  "com.apple.security.cs.allow-jit",
+  "com.apple.security.cs.allow-unsigned-executable-memory",
+  "com.apple.security.cs.allow-dyld-environment-variables",
+  "com.apple.security.cs.disable-library-validation",
+  "com.apple.security.cs.disable-executable-page-protection",
+  "com.apple.security.cs.debugger",
+  "com.apple.security.get-task-allow",
+]);
+
+function exec(command, args, input) {
+  return NodeChildProcess.spawnSync(command, args, {
     encoding: "utf8",
     timeout: 180000,
     env: { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
-    stdio: ["ignore", "pipe", "pipe"],
+    input,
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
+}
+
+function run(command, args) {
+  const result = exec(command, args);
   // Never send certificate names, keychain details or command arguments into logs.
   check(result.status === 0, "本机签名操作失败，请核对证书有效期、钥匙串授权及构建内容。");
   return result.stdout.trim();
+}
+
+export function parseCodeSignatureInfo(output) {
+  const flagMatch = output.match(
+    /^CodeDirectory\b[^\r\n]*\bflags=0x([0-9a-fA-F]+)(?:\(([^)\r\n]*)\))?/mu,
+  );
+  if (!flagMatch) return null;
+  const flags = Number.parseInt(flagMatch[1], 16);
+  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) return null;
+  const flagNames = flagMatch[2]
+    ? flagMatch[2]
+        .split(",")
+        .map((name) => name.trim())
+        .filter(Boolean)
+    : [];
+  const idMatch = output.match(/^Identifier=([^\r\n]+)$/mu);
+  const sigMatch = output.match(/^Signature=([^\r\n]+)$/mu);
+  return {
+    flags,
+    flagNames,
+    identifier: idMatch ? idMatch[1] : null,
+    adhoc:
+      (flags & ADHOC_FLAG) >>> 0 === ADHOC_FLAG ||
+      flagNames.includes("adhoc") ||
+      sigMatch?.[1] === "adhoc",
+    runtime: (flags & HARDENED_RUNTIME_FLAG) >>> 0 === HARDENED_RUNTIME_FLAG,
+  };
+}
+
+export function findDangerousEntitlements(entitlements) {
+  check(
+    entitlements !== null && typeof entitlements === "object" && !Array.isArray(entitlements),
+    "辅助组件签名权限格式异常，已停止验证。",
+  );
+  return Object.keys(entitlements).filter(
+    (key) =>
+      DANGEROUS_ENTITLEMENTS.has(key) || key.startsWith("com.apple.security.temporary-exception."),
+  );
+}
+
+function inspectEntitlements(target) {
+  const result = exec("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", target]);
+  check(result.status === 0, "辅助组件签名权限读取失败，已停止验证。");
+  const raw = result.stdout ?? "";
+  check(!raw.includes("\0"), "辅助组件签名权限格式异常，已停止验证。");
+  const xml = raw.trim();
+  if (!xml) return {};
+  const converted = exec("/usr/bin/plutil", ["-convert", "json", "-o", "-", "-"], xml);
+  check(converted.status === 0, "辅助组件签名权限解析失败，已停止验证。");
+  let parsed;
+  try {
+    parsed = JSON.parse(converted.stdout);
+  } catch {
+    throw new Error("辅助组件签名权限解析失败，已停止验证。");
+  }
+  check(
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed),
+    "辅助组件签名权限格式异常，已停止验证。",
+  );
+  return parsed;
+}
+
+function verifyHelperSignatures(app, { allowAdhoc = false } = {}) {
+  const appStat = NodeFS.lstatSync(app, { throwIfNoEntry: false });
+  check(appStat && appStat.isDirectory(), "待验证应用路径无效，已停止验证。");
+  const contents = join(NodeFS.realpathSync(app), "Contents");
+  for (const helper of nativeHelpers) {
+    const helperPath = join(contents, helper.path);
+    const stat = NodeFS.lstatSync(helperPath, { throwIfNoEntry: false });
+    check(
+      stat && stat.isFile() && stat.nlink === 1 && NodeFS.realpathSync(helperPath) === helperPath,
+      "辅助组件不是独立文件，已停止验证。",
+    );
+    const deps = run("/usr/bin/otool", ["-L", helperPath]).split("\n").slice(1);
+    check(
+      deps.length > 0 && deps.every((line) => /^\s*\/(?:usr\/lib|System\/Library)\//u.test(line)),
+      "辅助组件动态库不在系统目录，已停止验证。",
+    );
+    const strictVerify = exec("/usr/bin/codesign", ["--verify", "--strict", helperPath]);
+    check(strictVerify.status === 0, "辅助组件严格签名验证失败，已停止验证。");
+    const infoResult = exec("/usr/bin/codesign", ["-dv", "--verbose=2", helperPath]);
+    check(infoResult.status === 0, "无法读取辅助组件签名信息，已停止验证。");
+    const info = parseCodeSignatureInfo(`${infoResult.stderr ?? ""}\n${infoResult.stdout ?? ""}`);
+    check(info !== null, "辅助组件签名标志缺失或无效，已停止验证。");
+    check(info.identifier === helper.identifier, "辅助组件签名标识不匹配，已停止验证。");
+    check(allowAdhoc || !info.adhoc, "辅助组件使用了临时签名，生产环境需要稳定签名身份。");
+    if (!info.adhoc) {
+      check(info.runtime, "辅助组件缺少强化运行时标志，已停止验证。");
+      const reqVerify = exec("/usr/bin/codesign", [
+        "--verify",
+        "--strict",
+        `-R=anchor apple generic and identifier "${helper.identifier}"`,
+        helperPath,
+      ]);
+      check(reqVerify.status === 0, "辅助组件未满足稳定签名要求，已停止验证。");
+    }
+    check(
+      findDangerousEntitlements(inspectEntitlements(helperPath)).length === 0,
+      "辅助组件包含高风险签名权限，已停止验证。",
+    );
+  }
+}
+
+export function verifyBundleSignature(app, { allowAdhoc = false } = {}) {
+  const appStat = NodeFS.lstatSync(app, { throwIfNoEntry: false });
+  check(appStat && appStat.isDirectory(), "待验证应用路径无效，已停止验证。");
+  const deepVerify = exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+  check(deepVerify.status === 0, "应用严格签名验证失败，已停止验证。");
+  const infoResult = exec("/usr/bin/codesign", ["-dv", "--verbose=2", app]);
+  check(infoResult.status === 0, "无法读取应用签名信息，已停止验证。");
+  const info = parseCodeSignatureInfo(`${infoResult.stderr ?? ""}\n${infoResult.stdout ?? ""}`);
+  check(info !== null, "应用签名标志缺失或无效，已停止验证。");
+  check(info.identifier === identifier, "应用签名标识不匹配，已停止验证。");
+  check(allowAdhoc || !info.adhoc, "应用使用了临时签名，生产环境需要稳定签名身份。");
+  if (!info.adhoc) {
+    const reqVerify = exec("/usr/bin/codesign", [
+      "--verify",
+      "--strict",
+      `-R=anchor apple generic and identifier "${identifier}"`,
+      app,
+    ]);
+    check(reqVerify.status === 0, "应用未满足稳定签名要求，已停止验证。");
+  }
+  verifyHelperSignatures(app, { allowAdhoc: allowAdhoc && info.adhoc });
+  if (!info.adhoc) {
+    const runtime = join(app, "Contents/MacOS/node");
+    // The vendor runtime needs JIT. Pin that exception to the exact packaged binary.
+    const fingerprint = run("/usr/bin/shasum", ["-a", "256", runtime]).split(" ")[0];
+    check(
+      fingerprint === "dd4bddbcbdb164dad81b35c610223711f43b3ff77c6c93115eb1dfa54aed1c13",
+      "内置运行时与已核对的 Node 26.14.0 arm64 不同。",
+    );
+    run("/usr/bin/codesign", [
+      "--verify",
+      "--strict",
+      '-R=anchor apple generic and identifier "node"',
+      runtime,
+    ]);
+    check(
+      findDangerousEntitlements(inspectEntitlements(app)).length === 0,
+      "客户端含高风险签名权限，已停止验证。",
+    );
+  }
+  return { adhoc: info.adhoc };
 }
 
 export function developmentIdentities(output) {
@@ -103,11 +271,7 @@ function sign(app) {
   for (const relative of [
     "Info.plist",
     "MacOS/DivanoDesk",
-    "MacOS/DeskNotes",
-    "MacOS/sine",
-    "MacOS/SineRename",
-    "MacOS/SineTailnet",
-    "MacOS/SineAgent",
+    ...nativeHelpers.map((helper) => helper.path),
     "Resources/divano/release.json",
   ]) {
     const path = join(contents, relative);
@@ -128,46 +292,19 @@ function sign(app) {
   }
   const id = pin ? pickIdentity(pin, identities()) : "-";
   const opts = ["--force", "--sign", id, "--timestamp=none"];
-  run("/usr/bin/codesign", [
-    ...opts,
-    "--identifier",
-    identifier + ".notes",
-    join(contents, "MacOS/DeskNotes"),
-  ]);
-  run("/usr/bin/codesign", [
-    ...opts,
-    "--identifier",
-    identifier + ".sine",
-    join(contents, "MacOS/sine"),
-  ]);
-  run("/usr/bin/codesign", [
-    ...opts,
-    "--identifier",
-    identifier + ".rename",
-    join(contents, "MacOS/SineRename"),
-  ]);
-  run("/usr/bin/codesign", [
-    ...opts,
-    "--identifier",
-    identifier + ".tailnet",
-    join(contents, "MacOS/SineTailnet"),
-  ]);
-  run("/usr/bin/codesign", [
-    ...opts,
-    "--identifier",
-    identifier + ".agent",
-    join(contents, "MacOS/SineAgent"),
-  ]);
+  const helperOpts = pin ? [...opts, "--options", "runtime"] : opts;
+  for (const helper of nativeHelpers) {
+    run("/usr/bin/codesign", [
+      ...helperOpts,
+      "--identifier",
+      helper.identifier,
+      join(contents, helper.path),
+    ]);
+  }
   run("/usr/bin/codesign", [...opts, app]);
-  run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+  verifyBundleSignature(app, { allowAdhoc: !pin });
   if (pin) {
     check(applicationRequirement(app) !== null, "缺少稳定的应用签名身份。");
-    run("/usr/bin/codesign", [
-      "--verify",
-      "--strict",
-      '-R=anchor apple generic and identifier "com.divano.desk.mac"',
-      app,
-    ]);
   }
   if (installed) requireCompatibleUpdate(current, app);
   console.log(
