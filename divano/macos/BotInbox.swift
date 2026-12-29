@@ -362,12 +362,14 @@ import SwiftUI
   func draftKey(_ id: String, _ job: String) -> String { composer.key(id, job) }
   func choose(_ id: String) {
     if !selectedBot.isEmpty { selectedByBot[selectedBot] = target }
-    if id != selectedBot {
-      clearReader()
-      selectedBot = id
-      target = selectedByBot[id] ?? ""
-      _ = restoreHistory()
-    }
+    guard id != selectedBot else { return }
+    prepareReaderChange()
+    selectedBot = id
+    let next = selectedByBot[id] ?? ""
+    if target != next { target = next }
+    // A cache hit replaces the old page directly; never publish an empty
+    // conversation followed by the same page in a single selection.
+    if !restoreHistory() { discardHistory() }
   }
 
   // Track navigation preserves the user's split preference. A hidden pane
@@ -650,12 +652,18 @@ import SwiftUI
   }
 
   func clearReader() {
+    prepareReaderChange()
+    discardHistory()
+  }
+  private func discardHistory() {
+    if canLoadOlder { canLoadOlder = false }
+    if !history.isEmpty { history = [] }
+  }
+  private func prepareReaderChange() {
     rememberHistory()
     exactHistoryJob = ""
     selection &+= 1
     preview = ""
-    if canLoadOlder { canLoadOlder = false }
-    if !history.isEmpty { history = [] }
     if page != nil { page = nil }
     if detail != nil { detail = nil }
     if !reading.isEmpty { reading = "" }

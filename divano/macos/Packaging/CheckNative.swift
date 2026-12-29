@@ -5287,6 +5287,19 @@ import SwiftUI
     bots.layout.collapsed = true
     bots.openClip(model, "j0-1")
     precondition(!bots.layout.collapsed && posted.count == before + 1)
+
+    var published = [String]()
+    let observer = bots.$history.dropFirst().sink { published.append($0.last?.id ?? "") }
+    for _ in 0..<50 {
+      bots.selectTrack(model, "b1")
+      bots.selectTrack(model, "b1")
+      bots.selectTrack(model, "b0")
+    }
+    observer.cancel()
+    precondition(published == Array(repeating: ["j1-1", "j0-1"], count: 50).flatMap { $0 })
+    precondition(posted.count == before + 1)
+    print("PASS cached track switches publish one page each, without blank frames or extra reads")
+
     bots.layout.collapsed = true
     bots.newTask("b2")
     precondition(!bots.layout.collapsed && bots.target.isEmpty && bots.selectedBot == "b2")
