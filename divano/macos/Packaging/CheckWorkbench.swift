@@ -1234,8 +1234,16 @@ private final class CheckWorkbench: NSObject {
     let hits = [(route:triggerRoute,tooltip:"trigger"),(route:refRouteB,tooltip:"reference")]
     let options = controller.makeCandidatesMenu(for:hits)
     let contextual = controller.makeCandidatesMenu(for:hits,context:true)
-    verify(options.items.suffix(2).allSatisfy { $0.action != nil && $0.submenu == nil }, "directWireCandidate")
-    verify(contextual.items.suffix(2).allSatisfy { $0.action == nil && $0.submenu != nil }, "contextualWireCandidate")
+    verify(options.items.count == 2 + hits.count && options.items.suffix(hits.count).allSatisfy {
+      $0 is WorkbenchMenuItem && $0.target === $0 && $0.action != nil && $0.submenu == nil
+    }, "directWireCandidate")
+    // AppKit installs its own action and points the parent at its submenu.
+    // Reject any application handler on the parent, even if a submenu exists.
+    verify(contextual.items.count == 2 + hits.count && contextual.items.suffix(hits.count).allSatisfy { item in
+      guard !(item is WorkbenchMenuItem), let child = item.submenu, child.supermenu === contextual,
+            child.items.contains(where: { $0 is WorkbenchMenuItem }) else { return false }
+      return item.target === child || (item.target == nil && item.action == nil)
+    }, "contextualWireCandidate")
     let trigMenu = controller.makeContextMenu(for: triggerRoute)
     let trigEdit = trigMenu.items.first(where: { $0.title == "编辑连线…" })
     let trigTitles = trigMenu.items.map(\.title).joined(separator: " ")
