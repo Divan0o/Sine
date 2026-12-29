@@ -851,8 +851,10 @@ NodeTest.test(
         await Promise.all(exits);
         // The leaders' close events can precede reaping of orphaned descendants.
         // All six PIDs must disappear inside this same two-second subtest.
-        while (pids.some(running) && !cancelTest.signal.aborted)
-          await new Promise((resolve) => setTimeout(resolve, 5));
+        await cancelTest.waitFor(() => NodeAssert.ok(!pids.some(running)), {
+          interval: 5,
+          timeout: 2000,
+        });
         NodeAssert.ok(pids.every((pid) => !running(pid)));
       },
     );

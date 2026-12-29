@@ -1,4 +1,4 @@
-import { ProjectHold, charCount, reviewBudget } from "./projectEvidence.ts";
+import { ProjectHold, isProjectHold, charCount, reviewBudget } from "./projectEvidence.ts";
 import { requestApproval } from "./approvals.ts";
 import { saveCheckpoint, validCheckpoint } from "./checkpoint.ts";
 import { actionsFor, botFor, delegable, jobFor, tier, transition, type Job } from "./domain.ts";
@@ -45,7 +45,6 @@ import {
 import { extractPatch } from "./workerPatch.ts";
 import { repositoryIdentity } from "./worktree.ts";
 import { checkLabels, openCodeWorktree, type CodeScope } from "./codeJob.ts";
-import { NodeCrypto } from "./platform.ts";
 
 const terminal = ["completed", "failed", "cancelled"];
 const finished = (state: string) => terminal.includes(state);
@@ -258,7 +257,8 @@ export class Coordinator {
     const prior = findings(s, r, r.round - 1).filter((f) => f.severity !== "pass");
     const history = prior.reduce((total, f) => total + f.issue.length + f.finding.length + 2, 0);
     const allowance = reviewBudget(t, plan, history).reviewChars;
-    if (!allowance) throw new ProjectHold("整改历史已用尽评审空间，请缩小分工后重新规划。");
+    if (!allowance)
+      throw new ProjectHold({ message: "整改历史已用尽评审空间，请缩小分工后重新规划。" });
     this.change(r.root, "working");
     for (const w of t.workers) {
       if (!roles.includes(w.alias)) continue;
@@ -383,7 +383,7 @@ export class Coordinator {
         return root;
       });
     } catch (error) {
-      if (!(error instanceof ProjectHold)) throw error;
+      if (!isProjectHold(error)) throw error;
       // The offer transaction, including partial teams and tickets, rolled
       // back. Expose its bounded reason only for the same project revision.
       return s.tx(() => {
@@ -711,9 +711,9 @@ export class Coordinator {
             stale,
           );
         } catch {
-          throw new ProjectHold(
-            "目标分支、基线或受检树已变化。原交付资格已失效，请取消后重新规划并重新检查。",
-          );
+          throw new ProjectHold({
+            message: "目标分支、基线或受检树已变化。原交付资格已失效，请取消后重新规划并重新检查。",
+          });
         }
         if (signal.aborted || e.closing || project(s, root).revision !== r.revision) return;
       }
@@ -794,7 +794,7 @@ export class Coordinator {
                   this.change(
                     root,
                     "attention",
-                    error instanceof ProjectHold
+                    isProjectHold(error)
                       ? error.message
                       : "产物、材料或验收证据未通过校验，已暂停推进。",
                   );

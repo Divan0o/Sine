@@ -77,7 +77,7 @@ NodeTest.test(
     const f = fixture(t);
     const e = f.engine();
     const botU = addBot(e, "src-u", "来源U");
-    const botA = f.botId;
+
     const botB = addBot(e, "dst-b", "接收B");
     const botC = addBot(e, "dst-c", "待接C");
     const botR = addBot(e, "dst-r", "恢复R");
@@ -166,7 +166,7 @@ NodeTest.test(
   async (t) => {
     const f = fixture(t);
     const e = f.engine();
-    const botA = f.botId;
+
     const botB = addBot(e, "recv-b", "接收乙");
     arm(e, botB, true);
 
@@ -342,10 +342,10 @@ NodeTest.test(
   async (t) => {
     const f = fixture(t);
     const e = f.engine();
-    const botA = f.botId;
+
     const botB = addBot(e, "ind-b", "待接乙");
     const botC = addBot(e, "ind-c", "共享丙");
-    const botD = addBot(e, "ind-d", "无关丁");
+    addBot(e, "ind-d", "无关丁");
     const botE = addBot(e, "ind-e", "二跳戊");
     arm(e, botC, true);
     arm(e, botE, true);
@@ -498,7 +498,12 @@ NodeTest.test(
       child = jobForDelivery(e, accepted.id);
     NodeAssert.ok(ticketFor(e, child));
     e.configure({ ...settings, slug: "up-source", name: "撤权", files: false }, up, 1);
-    await new Promise((resolve) => setImmediate(resolve));
+    await t.waitFor(() =>
+      NodeAssert.ok(
+        ticketStatus(e, child) === "revoked" &&
+          e.s.get("SELECT state FROM form_deliveries WHERE id=?", pending.id).state === "revoked",
+      ),
+    );
     NodeAssert.equal(ticketStatus(e, child), "revoked");
     NodeAssert.equal(ticketFor(e, child), undefined);
     NodeAssert.equal(
