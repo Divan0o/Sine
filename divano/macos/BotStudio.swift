@@ -34,7 +34,9 @@ struct BotStudio: View {
   // Delta order follows completion times. Keep each comparison together in
   // its original Ref / general / domain order without hiding ordinary jobs.
   static func clipGroups(_ jobs: [SineItem]) -> [GroupedClip] {
-    let trials = Dictionary(grouping: jobs.filter { !$0["trialId"].isEmpty }, by: { $0["trialId"] })
+    let children = jobs.filter { !$0["trialId"].isEmpty }
+    if children.isEmpty { return jobs.map { GroupedClip(job: $0, children: []) } }
+    let trials = Dictionary(grouping: children, by: { $0["trialId"] })
     var seen = Set<String>()
     return jobs.compactMap { job in
       let id = job["trialId"]
@@ -132,7 +134,7 @@ private struct StudioWorkspace: View {
   @SineState private var search = ""
   @FocusState private var searching: Bool
   @SineState private var dragging: String?
-  @SineState private var gearOpen = false
+  @SineState private var gear = WorkbenchMenuController()
   @SineState private var anchorBotId: String?
   @SineState private var magnifyBase: Int?
   @StateObject private var reorder = TrackReorderController()
@@ -221,6 +223,8 @@ private struct StudioWorkspace: View {
           .background(Ink.page)
       } else if bots.settingsPage != nil {
         WorkbenchSettings(model: model, bots: bots)
+      } else {
+        WorkbenchMenuOverlay(controller: gear, bots: bots)
       }
     }
   }
@@ -322,9 +326,6 @@ private struct StudioWorkspace: View {
             .onChange(of: bots.selectedBot) { _, id in
               if !id.isEmpty && !solo.isEmpty && id != solo {
                 solo = ""
-              }
-              if !id.isEmpty {
-                anchorBotId = id
               }
             }
             .onChange(of: bots.settingsPage) { oldValue, newValue in
@@ -453,7 +454,7 @@ private struct StudioWorkspace: View {
       .buttonStyle(QuietButton(prominent: true, pad: 8))
 
       Button {
-        gearOpen.toggle()
+        gear.toggle(in: model.app.window)
       } label: {
         Image(systemName: "gearshape")
           .font(.system(size: 15, weight: .medium))
@@ -463,11 +464,8 @@ private struct StudioWorkspace: View {
       .help("菜单")
       .accessibilityLabel("菜单")
       .accessibilityIdentifier("gear")
-      .background {
-        WorkbenchMenuAnchor(isPresented: $gearOpen, bots: bots)
-      }
-      .onChange(of: bots.settingsPage) { _, page in
-        if page != nil { gearOpen = false }
+      .overlay {
+        WorkbenchClick(key: "gear") { _ in gear.toggle(in: model.app.window) }.accessibilityHidden(true)
       }
     }
     .padding(.horizontal, 14)
@@ -476,79 +474,62 @@ private struct StudioWorkspace: View {
   }
 }
 
-// An animated popover publishes its AX buttons before they accept mouse input.
-// Keep AppKit's transient dismissal, but enable hit testing on the first frame.
-private struct WorkbenchMenuAnchor: NSViewRepresentable {
-  @Binding var isPresented: Bool
-  let bots: BotSlice
+// Only the overlay observes the open state. No transient AppKit window or
+// ordering transition stands between the first layout and a quick second click.
+@MainActor final class WorkbenchMenuController: ObservableObject {
+  @Published private(set) var isOpen = false
+  private(set) weak var window: NSWindow?
+  private var escapeMonitor: Any?
 
-  func makeNSView(context: Context) -> Anchor { Anchor() }
-
-  func updateNSView(_ anchor: Anchor, context: Context) {
-    guard isPresented else { anchor.dismiss(); return }
-    guard anchor.popover == nil, anchor.window != nil, !anchor.bounds.isEmpty else { return }
-    let menu = WorkbenchMenu { page in
-      isPresented = false
-      bots.settingsPage = page
+  func toggle(in window: NSWindow?) {
+    if isOpen { dismiss(); return }
+    guard let window else { return }
+    self.window = window
+    // The composer may still be first responder. Do not take keyboard focus
+    // to receive Escape, or consume events in a different window.
+    escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self, event.keyCode == 53, let source = event.window,
+        source === self.window else { return event }
+      self.dismiss()
+      return nil
     }
-    let popover = NSPopover()
-    popover.animates = false
-    popover.behavior = .transient
-    let controller = NSHostingController(rootView: menu)
-    popover.contentViewController = controller
-    popover.contentSize = controller.view.fittingSize
-    popover.delegate = anchor
-    anchor.popover = popover
-    anchor.didDismiss = { isPresented = false }
-    popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
-    anchor.handleEscape()
+    isOpen = true
   }
 
-  static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.dismiss() }
+  func dismiss() {
+    guard isOpen else { return }
+    if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+    escapeMonitor = nil
+    window = nil
+    isOpen = false
+  }
+}
 
-  final class Anchor: NSView, NSPopoverDelegate {
-    var popover: NSPopover?
-    var didDismiss: (() -> Void)?
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+private struct WorkbenchMenuOverlay: View {
+  @ObservedObject var controller: WorkbenchMenuController
+  let bots: BotSlice
 
-    private var escapeMonitor: Any?
-
-    // The gear can keep focus in the main window while the transient menu is up.
-    func handleEscape() {
-      guard popover?.isShown == true else { return }
-      escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-        guard let self, event.keyCode == 53, let popover = self.popover,
-          let source = event.window,
-          source === self.window || source === popover.contentViewController?.view.window
-        else { return event }
-        popover.performClose(nil)
-        return nil
+  var body: some View {
+    if controller.isOpen {
+      ZStack(alignment: .topTrailing) {
+        WorkbenchClick(key: "close-menu") { _ in controller.dismiss() }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .accessibilityHidden(true)
+        WorkbenchMenu { page in
+          controller.dismiss()
+          bots.settingsPage = page
+        }
+        .background(Ink.page, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.border))
+        .shadow(color: .black.opacity(0.16), radius: 9, y: 3)
+        .padding(.top, 44)
+        .padding(.trailing, 14)
       }
-    }
-
-    func dismiss() {
-      if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
-      escapeMonitor = nil
-      popover?.delegate = nil
-      popover?.close()
-      popover = nil
-      didDismiss = nil
-    }
-
-    // Let the gear button toggle the binding once on mouse-up. A transient
-    // close on its mouse-down would make that same click reopen the menu.
-    func popoverShouldClose(_ popover: NSPopover) -> Bool {
-      guard let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window
-      else { return true }
-      return !bounds.contains(convert(event.locationInWindow, from: nil))
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-      guard notification.object as? NSPopover === popover else { return }
-      popover = nil
-      let finish = didDismiss
-      dismiss()
-      finish?()
+      .onReceive(NotificationCenter.default.publisher(
+        for: NSWindow.didResignKeyNotification, object: controller.window
+      )) { _ in controller.dismiss() }
+      .onDisappear { controller.dismiss() }
+      .transaction { $0.animation = nil }
     }
   }
 }
@@ -565,15 +546,19 @@ private struct WorkbenchMenu: View {
     }
     .padding(6)
     .frame(width: 156)
-    .fixedSize()
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   private func item(_ title: String, symbol: String, page: String) -> some View {
     Button { select(page) } label: {
       Label(title, systemImage: symbol)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
     .buttonStyle(QuietButton(pad: 8))
+    .overlay {
+      WorkbenchClick(key: page) { _ in select(page) }.accessibilityHidden(true)
+    }
   }
 }
 
