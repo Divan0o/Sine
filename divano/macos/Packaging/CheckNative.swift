@@ -6411,6 +6411,11 @@ import SwiftUI
     menu.toggle(in:menuWindow,bots:bots,session:model,keyboard:false)
     precondition(menu.highlight == -1 && !menu.key(49,flags:.control) && !menu.key(49,flags:.option))
     precondition(menu.key(49) && menu.isOpen && bots.settingsPage == nil)
+    for key: UInt16 in [6,7,8,9,51,117] {
+      precondition(menu.key(key,flags:.command) && menu.key(key,flags:.option))
+    }
+    precondition(menu.key(36,flags:.command) && menu.key(36,flags:.control))
+    precondition(!menu.key(43,flags:.command) && menu.isOpen && menu.highlight == -1)
     precondition(menu.key(125) && menu.highlight == 0)
     precondition(menu.key(125) && menu.highlight == 7)
     precondition(menu.key(124) && menu.zoom)
@@ -6951,9 +6956,10 @@ import SwiftUI
     precondition(draft.fields.members == ["a"] && draft.fields.paths.isEmpty && draft.fields.errors(bots.bots).isEmpty)
     var invalid = draft.fields
     invalid.reviewer = "a"
-    precondition(!invalid.errors(bots.bots).isEmpty)
+    precondition(invalid.errors(bots.bots).first?.id == .reviewer)
     invalid = draft.fields
     invalid.repo = "fixture"
+    precondition(invalid.errors(bots.bots).first?.id == .files("a"))
     invalid.paths["a"] = "A.txt\na.txt"
     precondition(!invalid.errors(bots.bots).isEmpty)
     invalid.paths["a"] = (0...8).map { "\($0).txt" }.joined(separator:"\n")
@@ -6998,8 +7004,12 @@ import SwiftUI
     bots.decideProject(model,detail:bots.projectDetail,choice:"confirm")
     precondition(posted.isEmpty)
     bots.closeProject(model)
+    bots.settingsPage = "通用"
     model.showBotReader("botInbox")
+    precondition(!bots.settingsNavigation.isOpen && model.panel?.id == "botInbox")
     bots.openProject(model,root:"q",anchor:"q")
+    precondition(!bots.projectsOpen && posted.isEmpty)
+    bots.panelDismissed(model,wires:true)
     precondition(!bots.projectsOpen && posted.isEmpty)
     bots.panelDismissed(model)
     precondition(bots.projectsOpen && bots.projectRoot == "q")
@@ -7029,6 +7039,7 @@ import SwiftUI
     model.receive("botResult",["requestId":again["requestId"],"writeState":"committed","id":"created",
       "projectionId":"stream","projectionSeq":4])
     precondition(bots.pendingProjectEntries.count == 2 && draft.fields.goal.isEmpty)
+    precondition(bots.submittedProject == "created")
     snap(4,rev:3)
     precondition(bots.pendingProjectEntries.count == 1 && bots.projectSync.isEmpty)
     draft.fields.goal = "旧输入"
@@ -7037,6 +7048,71 @@ import SwiftUI
     draft.fields.goal = "新输入"
     model.receive("botResult",["requestId":late["requestId"],"preflight":["pin":pin]])
     precondition(bots.projectPreview.empty && draft.fields.goal == "新输入")
+    // A cursor replacement is not an edit. The recovered receipt must consume
+    // precisely its submitted draft, even after the preview pin expired.
+    let submittedFields = draft.fields
+    for edited in [false, true] {
+      draft.fields = submittedFields
+      preview()
+      bots.send(model,"workbench.startProject",draft.fields.payload)
+      let submitting = posted.removeLast()
+      precondition(!submitting.flag("previewOnly") && submitting["expected"] == pin)
+      if edited {
+        draft.fields.goal = "临时修改"
+        draft.fields = submittedFields
+      }
+      let seq = edited ? 6 : 5
+      model.receive("botInbox", ["reset":true, "bots":members, "projectionId":"stream", "projectionSeq":seq])
+      model.receive("botResult", ["requestId":submitting["requestId"],"writeState":"committed",
+        "id":"created","projectionId":"stream","projectionSeq":seq])
+      precondition(bots.projectPreview.empty && bots.pendingProjectEntries.count == 1)
+      precondition(edited ? draft.fields == submittedFields : draft.fields.goal.isEmpty)
+    }
+    let pending = SineItem(["round":2, "role":"A", "attempt":2, "edgeId":"e2", "cardId":"c", "delivery":"delivery"])
+    let original = SineItem(["round":1,"role":"A","attempt":1,"job":"same","edgeId":"e1","cardId":"c"])
+    let reused = SineItem(["round":2,"role":"B","attempt":1,"job":"same","status":"reused"])
+    let steps = [pending,reused,original]
+    precondition(ProjectLocation.card("c").resolve(steps)?.projectStepID == "2/A/2")
+    precondition(ProjectLocation.edge("e1").resolve(steps)?.projectStepID == "1/A/1")
+    precondition(ProjectLocation.job("same").resolve(steps)?.projectStepID == "1/A/1")
+    precondition(ProjectLocation.edge("missing").resolve(steps) == nil)
+    bots.openProject(model,root:"q",step:.edge("e1"))
+    let firstVisit = bots.projectVisit
+    let earlier = posted.removeLast()
+    bots.openProject(model,root:"q",step:.edge("e2"))
+    let current = posted.removeLast()
+    read(earlier,99)
+    precondition(bots.projectVisit != firstVisit && bots.projectFocus == .edge("e2") && bots.projectDetail.empty)
+    var q = project("q",1)
+    q["rows"] = steps.map(\.raw)
+    model.receive("botResult",["requestId":current["requestId"],"project":q])
+    for outcome in ["wrong","unknown","committed"] {
+      let detail = bots.projectDetail
+      bots.resolveProjectDelivery(model,detail:detail,delivery:"delivery",accept:true)
+      bots.resolveProjectDelivery(model,detail:detail,delivery:"delivery",accept:false)
+      precondition(posted.count == 1 && bots.hasUnresolvedDecision("q"))
+      let send = posted.removeLast()
+      model.receive("botResult",["requestId":send["requestId"],"id":outcome == "wrong" ? "other":"delivery",
+        "writeState":outcome == "unknown" ? "unknown":"committed","projectionId":"stream","projectionSeq":7])
+      precondition(bots.hasUnresolvedDecision("q") && !bots.canActOnProject(detail))
+      if outcome == "committed" {
+        snap(7)
+        precondition(!bots.hasUnresolvedDecision("q"))
+      } else {
+        let entry = bots.pendingProjectEntries.first { $0.slot.contains(".delivery.") }!
+        precondition(entry.label.contains("接收投递"))
+        entry.finish(committed:true)
+      }
+    }
+    bots.closeProject(model)
+    bots.collaborationOpen = true
+    bots.openProject(model,root:"q",anchor:"e2",step:.edge("e2"))
+    bots.panelDismissed(model,wires:true)
+    precondition(bots.projectsOpen && bots.projectFocus == .edge("e2"))
+    bots.closeProject(model)
+    precondition(bots.collaborationOpen && bots.wireAnchor == "e2")
+    bots.collaborationOpen = false
+    print("PASS scoped delivery reconciliation, exact project step navigation and reset-before-commit draft ownership")
     print("PASS responsive projects, preserved drafts, stale decisions, navigation sequencing and post-commit recovery")
   }
 

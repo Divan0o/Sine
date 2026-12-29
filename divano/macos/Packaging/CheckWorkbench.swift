@@ -502,7 +502,10 @@ private final class CheckWorkbench: NSObject {
       check("projectOpen",100)
       check("projectReturn",100)
     }
-    if scenario.hasPrefix("gear-") { check("gearMenuOffscreen",50) }
+    if scenario.hasPrefix("gear-") {
+      check("gearMenuOffscreen",50)
+      for key in samples.keys where key.hasPrefix("open-") { check(key,100) }
+    }
     if scenario == "collapsed" {
       check(frameMetric("collapsedSwitch", "collapsedSwitchOffscreen"), 50)
     }
@@ -1794,8 +1797,18 @@ private final class CheckWorkbench: NSObject {
     guard background, let host = window.contentView else { return false }
     let widths:[CGFloat] = [620,854,979,980,981,1099,1100,1101,1280,1440]
     window.minSize = NSSize(width:320,height:320)
+    func editor(in view: NSView) -> NSHostingView<ProjectEditor>? {
+      if let page = view as? NSHostingView<ProjectEditor> { return page }
+      for child in view.subviews { if let found = editor(in:child) { return found } }
+      return nil
+    }
     for page in ["","P","draft"] {
-      if page == "draft" { prepareDraft() }
+      if page == "draft" {
+        prepareDraft()
+        bots.projectDraft.fields.paths["B1"] = (1...8).map {
+          String(repeating:"source/",count:12) + "file-\($0).swift"
+        }.joined(separator:"\n")
+      }
       let rootID = page == "P" ? "P" : ""
       bots.openProject(model,root:rootID)
       guard settleFrame() else { return false }
@@ -1811,6 +1824,40 @@ private final class CheckWorkbench: NSObject {
                 close.rect.maxY <= window.contentLayoutRect.height + 1,
                 bots.projectDetail.id == rootID, projectReads == before, bots.projectDraft.fields == original
           else { add("clipped-"+page,Double(w)); return false }
+          if page == "draft" {
+            guard let view = editor(in:host), !view.isHiddenOrHasHiddenAncestor
+            else { add("editorMissing",Double(w)); return false }
+            let editorRoot = Element(node:view,window:window)
+            guard view.rootView.layout.scale == scale, view.rootView.layout.online
+            else { add("hostScale",Double(view.rootView.layout.scale)); return false }
+            guard let submit = editorRoot.find({ $0.id == "project.submit" })
+            else { add("missingSubmit",Double(w)); return false }
+            guard submit.enabled, submit.rect.minY > 0, submit.rect.maxY < window.contentLayoutRect.height,
+                  submit.rect.minX >= 0, submit.rect.maxX <= w + 1
+            else {
+              add("validation",Double(original.errors(bots.bots).count))
+              add("enabled",submit.enabled ? 1 : 0)
+              for edge in [submit.rect.minX,submit.rect.maxX,submit.rect.minY,submit.rect.maxY] { add("editorBounds", Double(edge)) }
+              return false
+            }
+            if w == 620 {
+              model.online = false
+              guard settleFrame(), !view.rootView.layout.online,
+                    editorRoot.find({ $0.id == "project.submit" && !$0.enabled }) != nil
+              else { add("offline",Double(w)); return false }
+              model.online = true
+              guard settleFrame(), let browse = root.find({ $0.id == "project.browse" }) else { return false }
+              _ = browse.read("accessibilityPerformPress")
+              guard settleFrame(), view.isHiddenOrHasHiddenAncestor,
+                    let back = root.find({ $0.id == "project.browse" }) else { add("browse",Double(w)); return false }
+              _ = back.read("accessibilityPerformPress")
+              guard settleFrame(), editor(in:host) === view, !view.isHiddenOrHasHiddenAncestor,
+                    editorRoot.find({ $0.id == "project.submit" && $0.enabled }) != nil,
+                    bots.projectDraft.fields == original else { add("restore",Double(w)); return false }
+              add("reconnected",Double(scale))
+            }
+            add("editorScale",Double(view.rootView.layout.scale))
+          }
           add("width-"+page,Double(w))
         }
       }
@@ -1971,8 +2018,19 @@ private final class CheckWorkbench: NSObject {
       add("parentX",parent.midX)
       add("parentY",parent.midY)
       add("firstY",first.midY)
-      if y > 400 && first.midY >= parent.midY { return false }
+      if y > 400 {
+        guard first.midY < parent.midY, menu.key(126), menu.highlight == 7 else { return false }
+      }
       menu.move(NSPoint(x:parent.midX,y:parent.midY))
+      if w < 400 {
+        guard !menu.zoom, menu.highlight == 7, settleFrame(),
+              let next = menu.rect("模型连接") else { return false }
+        menu.move(NSPoint(x:next.midX,y:next.midY))
+        guard !menu.zoom, menu.highlight == 1 else { return false }
+        let p = NSPoint(x:parent.midX,y:parent.midY)
+        menu.press("zoom",in:probeWindow,session:model,at:p,button:0)
+        menu.release(at:p,button:0)
+      }
       guard menu.zoom, settleFrame() else { return false }
       probe.layoutSubtreeIfNeeded()
       if w < 400 {
@@ -1995,6 +2053,10 @@ private final class CheckWorkbench: NSObject {
   private func gearMatrix() {
     guard background else { misses += 1; return }
     let rounds = args.contains("--smoke") ? 1 : 100
+    if args.contains("--links1000") && (bots.routes.count != 1000 || count != 12 || jobs != 5000) {
+      failures += 1
+      return
+    }
     let subset = args.filter { $0.hasPrefix("--row=") }.compactMap { Int($0.dropFirst(6)) }
     for index in 0...7 where subset.isEmpty || subset.contains(index) {
       for button in GearButton.allCases {
@@ -2093,7 +2155,8 @@ private final class CheckWorkbench: NSObject {
         add(label, Double(info.resident_size))
       }
       if args.contains("--cycles") {
-        let batches = args.contains("--soak") ? 20 : 5
+        let batches = args.contains("--soak10000") ? 100 : args.contains("--soak") ? 20 : 5
+        var completed = 0
         let withDraft = args.contains("--draft-cycles")
         if withDraft { prepareDraft() }
         var warmRSS: Double?
@@ -2105,6 +2168,8 @@ private final class CheckWorkbench: NSObject {
               return
             }
           }
+          completed += projectFixture && args.contains("--smoke") ? 10 : batch == 0 ? 50 : 100
+          add("operations",Double(completed))
           pump(until: Date().addingTimeInterval(0.5))
           var usage = rusage()
           getrusage(RUSAGE_SELF, &usage)
@@ -2112,7 +2177,7 @@ private final class CheckWorkbench: NSObject {
           if let rss = samples["rssBytes"]?.last {
             if let warmRSS {
               add("growthPercent",100 * (rss / warmRSS - 1))
-              if batch == batches && rss > warmRSS * 1.10 { misses += 1 }
+              if (batch == 20 || batch == batches) && rss > warmRSS * 1.10 { misses += 1 }
             } else { warmRSS = rss }
           }
           var vm = task_vm_info_data_t()
@@ -2134,7 +2199,15 @@ private final class CheckWorkbench: NSObject {
             if bots.projectReadCount != 0 { misses += 1 }
             if bots.projectsOpen || !bots.projectDetail.empty || bots.projectIsReading || !bots.projectSync.isEmpty { misses += 1 }
           }
-          report("cycles-" + String(batch))
+          autoreleasepool { report("cycles-" + String(batch)) }
+          // An opt-in diagnostic harness can sample the same process between
+          // batches. No suspension or debugger is needed for the normal run.
+          if background && args.contains("--heap-samples") &&
+              [50,450,1650,2050,5050,10050].contains(completed) {
+            print("HEAP", completed, ProcessInfo.processInfo.processIdentifier)
+            fflush(stdout)
+            guard readLine() == "continue" else { failures += 1; return }
+          }
         }
         return
       }
