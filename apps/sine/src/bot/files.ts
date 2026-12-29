@@ -284,7 +284,7 @@ export function nativeExchange(tool?: string) {
       timeout: 1000,
     });
   };
-  return { prepare: helper.prepare, exchange };
+  return { prepare: helper.prepare, ready: helper.ready, exchange };
 }
 
 type Publication = { action: string; exchange: MemoryExchange; name?: LibraryFile };

@@ -265,9 +265,6 @@ export function serviceEnv(home, botCodex) {
   guardNetwork([], process.env);
   return {
     ...envFor(home),
-    SINE_GEMINI_PATH: [process.env.SINE_GEMINI_PATH, process.env.PATH, envFor(home).PATH]
-      .filter(Boolean)
-      .join(":"),
     SINE_BOT_CODEX: isExecutableFile(botCodex) ? botCodex : "",
     SINE_BOT_CLI: isBundledRoot(root) ? join(root, "../MacOS/sine") : "",
     SINE_BOT_BUILD: isBundledRoot(root) ? identityFor(root).serverEntry : "",

@@ -232,6 +232,20 @@ private struct WireGeometry {
     )
   }
 
+  func makeCGPath() -> CGPath {
+    let path = CGMutablePath()
+    switch kind {
+    case let .curve(p0, cp1, cp2, p3):
+      path.move(to: p0)
+      path.addCurve(to: p3, control1: cp1, control2: cp2)
+    case let .polyline(pts):
+      guard let first = pts.first else { return path }
+      path.move(to: first)
+      for p in pts.dropFirst() { path.addLine(to: p) }
+    }
+    return path
+  }
+
   func makePath() -> NSBezierPath {
     let path = NSBezierPath()
     switch kind {
@@ -244,6 +258,18 @@ private struct WireGeometry {
       for p in pts.dropFirst() { path.line(to: p) }
     }
     return path
+  }
+
+  func hitTestPath(to point: NSPoint, tolerance: CGFloat = 5.0) -> Bool {
+    let pad = tolerance + 3
+    guard bounds.insetBy(dx: -pad, dy: -pad).contains(point) else { return false }
+    let stroked = makeCGPath().copy(
+      strokingWithWidth: tolerance * 2,
+      lineCap: .round,
+      lineJoin: .round,
+      miterLimit: 1
+    )
+    return stroked.contains(point)
   }
 
   func pointAndTangent(atFraction u: CGFloat) -> (NSPoint, NSPoint) {
@@ -385,6 +411,7 @@ private struct WirePill: Equatable {
 
 private struct ResolvedWire {
   let route: SineItem
+  let kind: BotSlice.WireRouteKind
   let geometry: WireGeometry
   let isAuto: Bool
   let status: String
@@ -398,6 +425,12 @@ private struct ResolvedWire {
 
   func visuallyMatches(_ other: ResolvedWire) -> Bool {
     route.id == other.route.id
+      && kind == other.kind
+      && route.count("revision") == other.route.count("revision")
+      && route["projectId"] == other.route["projectId"]
+      && route["sourceShort"] == other.route["sourceShort"]
+      && route["targetShort"] == other.route["targetShort"]
+      && (route.count("autoSubmit") == 1 || route.flag("autoSubmit")) == (other.route.count("autoSubmit") == 1 || other.route.flag("autoSubmit"))
       && isAuto == other.isAuto
       && status == other.status
       && pendingCount == other.pendingCount
@@ -591,6 +624,8 @@ final class TaskWireController: ObservableObject {
         || x["targetShort"] != y["targetShort"]
         || x["status"] != y["status"]
         || x["mode"] != y["mode"]
+        || x["projectId"] != y["projectId"]
+        || (x.count("autoSubmit") == 1 || x.flag("autoSubmit")) != (y.count("autoSubmit") == 1 || y.flag("autoSubmit"))
       {
         return false
       }
@@ -706,29 +741,38 @@ final class TaskWireController: ObservableObject {
   }
 
   func hitTestInteractive(localPoint: NSPoint, windowPoint: NSPoint) -> (route: SineItem, tooltip: String)? {
-    guard !isDraggingWire else { return nil }
+    hitTestAllInteractive(localPoint: localPoint, windowPoint: windowPoint).first
+  }
+
+  func hitTestAllInteractive(localPoint: NSPoint, windowPoint: NSPoint) -> [(route: SineItem, tooltip: String)] {
+    guard !isDraggingWire else { return [] }
+    // Never steal clicks from output wire drag ports.
+    guard !isPointOverPort(windowPoint) else { return [] }
+    var out = [(route: SineItem, tooltip: String)]()
+    var seen = Set<String>()
     // Priority 1: off-screen endpoint pills and static status/pending badges.
     for wire in resolvedWires.reversed() {
-      if let pill = wire.offscreenPill, pill.rect.insetBy(dx: -2, dy: -2).contains(localPoint) {
-        return (wire.route, wire.tooltip)
-      }
-      if let badge = wire.badge, badge.rect.insetBy(dx: -2, dy: -2).contains(localPoint) {
-        return (wire.route, wire.tooltip)
+      let hitPill = wire.offscreenPill?.rect.insetBy(dx: -2, dy: -2).contains(localPoint) == true
+      let hitBadge = wire.badge?.rect.insetBy(dx: -2, dy: -2).contains(localPoint) == true
+      if (hitPill || hitBadge), seen.insert(wire.route.id).inserted {
+        out.append((wire.route, wire.tooltip))
       }
     }
-    // Priority 2: wire curve itself, strictly ONLY when not over any card or resize strip.
-    guard !isPointOverCardOrResizeStrip(windowPoint) else { return nil }
-    var best: (wire: ResolvedWire, dist: CGFloat)?
+    // Priority 2: wire curves themselves, strictly ONLY when not over any card or resize strip.
+    guard !isPointOverCardOrResizeStrip(windowPoint) else { return out }
+    var curveHits = [(wire: ResolvedWire, dist: CGFloat)]()
     for wire in resolvedWires {
-      let d = wire.geometry.minDistance(to: localPoint)
-      if d <= 5.0, (best == nil || d < best!.dist) {
-        best = (wire, d)
+      if seen.contains(wire.route.id) { continue }
+      if wire.geometry.hitTestPath(to: localPoint, tolerance: 5.0) {
+        let d = wire.geometry.minDistance(to: localPoint)
+        curveHits.append((wire, d))
       }
     }
-    if let best {
-      return (best.wire.route, best.wire.tooltip)
+    curveHits.sort { $0.dist < $1.dist }
+    for hit in curveHits where seen.insert(hit.wire.route.id).inserted {
+      out.append((hit.wire.route, hit.wire.tooltip))
     }
-    return nil
+    return out
   }
 
   func setHoveredRoute(_ routeId: String?) {
@@ -738,9 +782,157 @@ final class TaskWireController: ObservableObject {
     refreshNow()
   }
 
-  func inspectRoute(_ route: SineItem) {
+  func isActiveSourceBot(_ botId: String) -> Bool {
+    guard !botId.isEmpty, let bots else { return false }
+    return !bots.isBotRetired(botId)
+  }
+
+  func inspectRoute(_ route: SineItem, action: BotSlice.WireInspectAction = .inspect) {
     guard let model, let bots else { return }
-    bots.inspectRoute(model, route: route)
+    bots.inspectRoute(model, route: route, action: action)
+  }
+
+  func inspectRouteDoubleClick(_ route: SineItem) {
+    guard let model, let bots else { return }
+    switch BotSlice.routeKind(route) {
+    case .trigger:
+      let action: BotSlice.WireInspectAction = bots.canEditTriggerRoute(route) ? .edit : .inspect
+      bots.inspectRoute(model, route: route, action: action)
+    case .project, .reference, .revoked:
+      bots.inspectRoute(model, route: route, action: .inspect)
+    }
+  }
+
+  func openTaskHistory(_ jobId: String) {
+    guard let model, let bots, !jobId.isEmpty else { return }
+    bots.openClip(model, jobId)
+  }
+
+  func makeContextMenu(for route: SineItem) -> NSMenu {
+    let menu = NSMenu()
+    let kind = BotSlice.routeKind(route)
+    let from = route["sourceShort"].or(route["sourceId"].isEmpty ? "上游" : String(route["sourceId"].suffix(8)))
+    let to = route["targetShort"].or(route["targetId"].isEmpty ? "新任务" : String(route["targetId"].suffix(8)))
+    let rev = route.count("revision")
+    let online = model?.online == true
+
+    func addHeader(_ text: String) {
+      let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+      item.isEnabled = false
+      menu.addItem(item)
+    }
+    func addItem(_ title: String, _ symbol: String, enabled: Bool = true, action: @escaping () -> Void) {
+      let item = WireMenuItem(title: title, handler: action)
+      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      item.isEnabled = enabled
+      menu.addItem(item)
+    }
+
+    switch kind {
+    case .revoked:
+      addHeader("已失效 · \(from) → \(to) · rev \(rev)")
+      menu.addItem(.separator())
+      addItem("查看连线详情", "info.circle") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      if !route["sourceId"].isEmpty {
+        addItem("查看上游历史", "clock.arrow.circlepath") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
+      }
+      if !route["targetId"].isEmpty {
+        addItem("查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.openTaskHistory(route["targetId"]) }
+      }
+    case .project:
+      addHeader("项目边 · \(from) → \(to) · 由总控管理")
+      menu.addItem(.separator())
+      addItem("打开项目与步骤", "square.stack.3d.up") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      addItem("查看状态 / 提出整改", "exclamationmark.bubble") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      if !route["sourceId"].isEmpty || !route["targetId"].isEmpty {
+        menu.addItem(.separator())
+        if !route["sourceId"].isEmpty {
+          addItem("查看上游任务", "arrow.up.left") { [weak self] in self?.openTaskHistory(route["sourceId"]) }
+        }
+        if !route["targetId"].isEmpty {
+          addItem("查看下游任务", "arrow.down.right") { [weak self] in self?.openTaskHistory(route["targetId"]) }
+        }
+      }
+    case .reference:
+      addHeader("普通引用 · \(from) → \(to) · 不自动执行")
+      menu.addItem(.separator())
+      if !route["targetId"].isEmpty {
+        addItem("查看目标历史", "clock.arrow.circlepath") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      }
+      if !route["sourceId"].isEmpty {
+        addItem("查看上游历史", "arrow.up.left") { [weak self] in
+          guard let self, let model = self.model else { return }
+          self.bots?.openReference(model, route: route, upstream: true)
+        }
+      }
+      menu.addItem(.separator())
+      let canUnlink = online && !route["sourceJobId"].isEmpty && !route["targetJobId"].isEmpty
+      addItem("解除引用…", "link.badge.plus", enabled: canUnlink) { [weak self] in
+        self?.inspectRoute(route, action: .remove)
+      }
+    case .trigger:
+      let autoSub = route.count("autoSubmit") == 1 || route.flag("autoSubmit")
+      let targetBot = bots.flatMap { b in
+        b.visibleBots.first(where: { $0.id == route["targetBot"] }) ?? b.bots.first(where: { $0.id == route["targetBot"] })
+      }
+      let armed = targetBot?.count("armed") == 1
+      let recvText = route["mode"] == "auto"
+        ? (armed ? "自动接收" : "自动模式·目标ARM关(待接收)")
+        : "手动接收"
+      let sourceRetired = bots?.isBotRetired(route["sourceBot"]) == true
+      let canEdit = online && (bots?.canEditTriggerRoute(route) == true)
+      addHeader("触发边 · \(from) → \(to) · rev \(rev)")
+      addHeader("自动提交: \(autoSub ? "开" : "关") · \(recvText)")
+      if sourceRetired {
+        addHeader("来源已停用，禁止新增投递")
+      }
+      menu.addItem(.separator())
+      addItem("查看连线详情", "info.circle") { [weak self] in self?.inspectRoute(route, action: .inspect) }
+      addItem("查看轮次与投递", "list.bullet.rectangle") { [weak self] in self?.inspectRoute(route, action: .rounds) }
+      menu.addItem(.separator())
+      addItem("编辑连线…", "slider.horizontal.3", enabled: canEdit) { [weak self] in
+        self?.inspectRoute(route, action: .edit)
+      }
+      addItem("断开连线…", "scissors", enabled: online) { [weak self] in
+        self?.inspectRoute(route, action: .remove)
+      }
+    }
+    return menu
+  }
+
+  func makeCandidatesMenu(
+    for hits: [(route: SineItem, tooltip: String)],
+    doubleClick: Bool = false
+  ) -> NSMenu {
+    let menu = NSMenu()
+    let header = NSMenuItem(title: "重叠连线（选择一条）", action: nil, keyEquivalent: "")
+    header.isEnabled = false
+    menu.addItem(header)
+    menu.addItem(.separator())
+    for hit in hits {
+      let r = hit.route
+      let kindLabel: String
+      switch BotSlice.routeKind(r) {
+      case .project: kindLabel = "项目"
+      case .reference: kindLabel = "引用"
+      case .revoked: kindLabel = "已失效"
+      case .trigger: kindLabel = r["mode"] == "auto" ? "自动触发" : "手动触发"
+      }
+      let from = r["sourceShort"].or(String(r["sourceId"].suffix(6)))
+      let to = r["targetShort"].or(r["targetId"].isEmpty ? "新任务" : String(r["targetId"].suffix(6)))
+      let rev = r.count("revision")
+      let title = "[\(kindLabel)] \(from) → \(to) · rev \(rev)"
+      let item = WireMenuItem(title: title) { [weak self] in
+        if doubleClick {
+          self?.inspectRouteDoubleClick(r)
+        } else {
+          self?.inspectRoute(r, action: .inspect)
+        }
+      }
+      item.submenu = makeContextMenu(for: r)
+      menu.addItem(item)
+    }
+    return menu
   }
 
   // MARK: - Drag to connect
@@ -866,9 +1058,9 @@ final class TaskWireController: ObservableObject {
   private func finishWireDrag(commitAtWindowPoint point: NSPoint?) {
     guard isDraggingWire else { return }
     var commit: (sourceId: String, targetId: String, targetBot: String)?
-    if !dragCancelled, let point, let overlay, let model, model.online {
+    if !dragCancelled, let point, let overlay, let model, model.online, isActiveSourceBot(dragSourceBot) {
       if let preview = resolveDragPreview(in: overlay, atWindowPoint: point),
-        preview.isValid, let targetBot = preview.targetBotId, !targetBot.isEmpty
+        preview.isValid, let targetBot = preview.targetBotId, !targetBot.isEmpty, isActiveSourceBot(targetBot)
       {
         commit = (dragSourceId, preview.targetJobId ?? "", targetBot)
       }
@@ -1139,6 +1331,15 @@ final class TaskWireController: ObservableObject {
     lanes = lanes.filter { $0.value.lane != nil }
   }
 
+  private func isPointOverPort(_ windowPoint: NSPoint) -> Bool {
+    guard let window = overlay?.window else { return false }
+    for box in lanes.values {
+      guard let lane = box.lane, lane.window === window else { continue }
+      if lane.wireHitPort(atWindowPoint: windowPoint) { return true }
+    }
+    return false
+  }
+
   private func isPointOverCardOrResizeStrip(_ windowPoint: NSPoint) -> Bool {
     guard let window = overlay?.window else { return false }
     for box in lanes.values {
@@ -1151,6 +1352,57 @@ final class TaskWireController: ObservableObject {
       }
     }
     return false
+  }
+
+  /// Resolves a horizontal Y channel for cross-track backward wires while avoiding
+  /// every lane's bottom 8pt resize strip (in overlay flipped coordinates).
+  nonisolated static func safeBackwardMidY(
+    srcLane: NSRect,
+    dstLane: NSRect,
+    resizeStrips: [NSRect],
+    clearance: CGFloat = 2.5,
+    viewport: NSRect? = nil
+  ) -> (y: CGFloat, avoidedAll: Bool) {
+    let downward = dstLane.midY > srcLane.midY
+    let preferred: CGFloat
+    if downward {
+      preferred = (srcLane.maxY + dstLane.minY) * 0.5
+    } else {
+      preferred = (dstLane.maxY + srcLane.minY) * 0.5
+    }
+    func isClear(_ y: CGFloat) -> Bool {
+      if let vp = viewport, (y < vp.minY + clearance || y > vp.maxY - clearance) { return false }
+      for strip in resizeStrips {
+        if y >= strip.minY - clearance && y <= strip.maxY + clearance {
+          return false
+        }
+      }
+      return true
+    }
+    if isClear(preferred) { return (preferred, true) }
+    var candidates = [CGFloat]()
+    if downward {
+      candidates.append(srcLane.maxY + clearance + 1)
+      candidates.append(dstLane.minY - clearance - 1)
+    } else {
+      candidates.append(dstLane.maxY + clearance + 1)
+      candidates.append(srcLane.minY - clearance - 1)
+    }
+    for strip in resizeStrips {
+      candidates.append(strip.maxY + clearance + 1)
+      candidates.append(strip.minY - clearance - 1)
+    }
+    for step in 1...8 {
+      let delta = CGFloat(step) * 4
+      candidates.append(preferred + delta)
+      candidates.append(preferred - delta)
+    }
+    let valid = candidates.filter(isClear)
+    if let best = valid.min(by: { abs($0 - preferred) < abs($1 - preferred) }) {
+      return (best, true)
+    }
+    let clamped = viewport.map { min($0.maxY - clearance, max($0.minY + clearance, preferred)) } ?? preferred
+    return (clamped, false)
   }
 
   private func liveCardRect(
@@ -1208,8 +1460,9 @@ final class TaskWireController: ObservableObject {
     }
     let currentLocal = overlay.convert(point, from: nil)
     let online = model?.online == true
+    let sourceActive = isActiveSourceBot(dragSourceBot)
 
-    guard viewportWin.contains(point) else {
+    guard viewportWin.contains(point), sourceActive else {
       return DragPreviewState(
         sourceId: dragSourceId, sourceBot: dragSourceBot,
         startPoint: startLocal, currentPoint: currentLocal,
@@ -1225,7 +1478,8 @@ final class TaskWireController: ObservableObject {
         let hitJob = lane.wireHitCard(atWindowPoint: point)
       else { continue }
       let sameBot = !dragSourceBot.isEmpty && lane.wireBotId == dragSourceBot
-      let valid = online && !sameBot && hitJob != dragSourceId && !lane.wireBotId.isEmpty
+      let targetActive = isActiveSourceBot(lane.wireBotId)
+      let valid = online && sourceActive && targetActive && !sameBot && hitJob != dragSourceId && !lane.wireBotId.isEmpty
       let cardLocal = valid ? lane.wireCardWindowRect(for: hitJob).map { overlay.convert($0, from: nil) } : nil
       return DragPreviewState(
         sourceId: dragSourceId, sourceBot: dragSourceBot,
@@ -1238,17 +1492,18 @@ final class TaskWireController: ObservableObject {
       )
     }
 
-    // Otherwise check empty lane drop region (excluding bottom resize handle strip).
+    // Otherwise check empty lane drop region (excluding bottom 8pt resize handle strip).
     for box in lanes.values {
       guard let lane = box.lane, lane.window === window,
         let laneWin = lane.wireLaneWindowRect()
       else { continue }
       let clipped = laneWin.intersection(viewportWin)
       guard !clipped.isNull, clipped.height > 12 else { continue }
-      let dropRect = NSRect(x: clipped.minX, y: clipped.minY + 6, width: clipped.width, height: clipped.height - 6)
+      let dropRect = NSRect(x: clipped.minX, y: clipped.minY + 8, width: clipped.width, height: clipped.height - 8)
       if dropRect.contains(point) {
         let sameBot = !dragSourceBot.isEmpty && lane.wireBotId == dragSourceBot
-        let valid = online && !sameBot && !lane.wireBotId.isEmpty
+        let targetActive = isActiveSourceBot(lane.wireBotId)
+        let valid = online && sourceActive && targetActive && !sameBot && !lane.wireBotId.isEmpty
         return DragPreviewState(
           sourceId: dragSourceId, sourceBot: dragSourceBot,
           startPoint: startLocal, currentPoint: currentLocal,
@@ -1276,8 +1531,14 @@ final class TaskWireController: ObservableObject {
 
     var result = [ResolvedWire]()
     var visible = IndexSet()
+    var resizeStrips = [NSRect]()
     for box in lanes.values {
       guard let lane = box.lane, lane.window === overlay.window else { continue }
+      if let laneWin = lane.wireLaneWindowRect() {
+        let laneLocal = overlay.convert(laneWin, from: nil)
+        let stripH = min(8, laneLocal.height)
+        resizeStrips.append(NSRect(x: laneLocal.minX, y: laneLocal.maxY - stripH, width: laneLocal.width, height: stripH))
+      }
       for id in lane.mountedWireCards {
         if let connected = routeIndices[id] { for index in connected { visible.insert(index) } }
       }
@@ -1295,21 +1556,26 @@ final class TaskWireController: ObservableObject {
 
     for i in visible {
       let route = routes[i]
+      let kind = BotSlice.routeKind(route)
       let sourceId = route["sourceId"]
       let targetId = route["targetId"]
       let sourceBot = route["sourceBot"]
       let targetBot = route["targetBot"]
       let mode = route["mode"]
       let status = route["status"]
-      let pendingCount = route.count("pending")
-      let isAuto = mode == "auto"
-      let isRunning = status == "running"
+      let pendingCount = kind == .trigger ? route.count("pending") : 0
+      let isAuto = kind == .trigger && mode == "auto"
+      let isRunning = (kind == .trigger || kind == .project) && status == "running"
       let isEmphasized =
         hoveredRouteId == route.id
         || (!selectedJobId.isEmpty && (sourceId == selectedJobId || targetId == selectedJobId))
         || (hoveredJobId != nil && (sourceId == hoveredJobId || targetId == hoveredJobId))
-      let color = wireColor(status: status, pendingCount: pendingCount)
-      let tooltip = makeTooltip(route: route, isAuto: isAuto, status: status, pendingCount: pendingCount)
+      let color = kind == .project
+        ? NSColor.systemBlue.withAlphaComponent(0.85)
+        : (kind == .revoked
+          ? NSColor.tertiaryLabelColor
+          : wireColor(status: status, pendingCount: pendingCount))
+      let tooltip = makeTooltip(route: route, kind: kind, isAuto: isAuto, status: status, pendingCount: pendingCount)
 
       let srcHit = liveCardRect(jobId: sourceId, botId: sourceBot, in: overlay, viewportWindowRect: viewportWin)
       let dstHit = targetId.isEmpty
@@ -1322,6 +1588,7 @@ final class TaskWireController: ObservableObject {
         let start = NSPoint(x: src.localRect.maxX, y: src.localRect.midY)
         let end = NSPoint(x: dst.localRect.minX, y: dst.localRect.midY)
         let geom: WireGeometry
+        var forceFallbackLabel = false
 
         if sourceId == targetId {
           let archH: CGFloat = 18
@@ -1365,24 +1632,43 @@ final class TaskWireController: ObservableObject {
             p3: end
           )
         } else {
-          // Cross-track backward routing via inter-track gap.
+          // Cross-track backward routing via inter-track gap, avoiding bottom 8pt resize strips.
           let stub: CGFloat = 22
-          let midY: CGFloat
-          if end.y > start.y {
-            midY = (src.localRect.maxY + dst.localRect.minY) * 0.5
-          } else {
-            midY = (src.localRect.minY + dst.localRect.maxY) * 0.5
-          }
-          geom = .routedBackward(from: start, to: end, stub: stub, midY: midY)
+          let channel = Self.safeBackwardMidY(
+            srcLane: src.laneRect,
+            dstLane: dst.laneRect,
+            resizeStrips: resizeStrips,
+            viewport: viewport
+          )
+          forceFallbackLabel = !channel.avoidedAll
+          geom = .routedBackward(from: start, to: end, stub: stub, midY: channel.y)
         }
 
         let badge = makeStatusBadge(
           at: geom.midPoint, status: status, pendingCount: pendingCount, color: color
         )
+        let fallbackPill: WirePill?
+        if forceFallbackLabel {
+          let from = route["sourceShort"].or(String(sourceId.suffix(4)))
+          let to = route["targetShort"].or(targetId.isEmpty ? "新卡" : String(targetId.suffix(4)))
+          let label = "\(from)→\(to)"
+          let sz = measurePillSize(label: label, status: status, pendingCount: pendingCount)
+          let px = min(viewport.maxX - sz.width - 4, max(viewport.minX + 4, geom.midPoint.x - sz.width * 0.5))
+          let py = min(src.laneRect.maxY - 10 - sz.height, max(src.laneRect.minY + 2, src.localRect.minY - sz.height * 0.5))
+          fallbackPill = WirePill(
+            rect: NSRect(x: px, y: py, width: sz.width, height: sz.height),
+            label: label,
+            symbol: statusBadgeSymbol(status: status, pendingCount: pendingCount),
+            tint: color, pendingCount: pendingCount, isOffscreenChip: true
+          )
+        } else {
+          fallbackPill = nil
+        }
         result.append(ResolvedWire(
-          route: route, geometry: geom, isAuto: isAuto, status: status,
+          route: route, kind: kind, geometry: geom, isAuto: isAuto, status: status,
           pendingCount: pendingCount, color: color, isRunning: isRunning,
-          isEmphasized: isEmphasized, badge: badge, offscreenPill: nil, tooltip: tooltip
+          isEmphasized: isEmphasized, badge: fallbackPill == nil ? badge : nil,
+          offscreenPill: fallbackPill, tooltip: tooltip
         ))
       } else if let src = srcHit {
         // Source visible, target off-screen or missing.
@@ -1412,16 +1698,18 @@ final class TaskWireController: ObservableObject {
           end = NSPoint(x: pillRect.midX, y: pillRect.minY)
           geom = .cubic(p0: start, cp1: NSPoint(x: start.x + 20, y: start.y), cp2: NSPoint(x: end.x, y: end.y - 18), p3: end)
         case .left:
+          let safeLaneBottom = max(src.laneRect.minY + size.height + 2, src.laneRect.maxY - 10)
           let px = max(viewport.minX + 6, src.laneRect.minX + 6)
-          let py = min(viewport.maxY - size.height - 4, max(viewport.minY + 4, src.localRect.midY - size.height * 0.5 + (slot == 0 ? -16 : stackOffset)))
+          let py = min(safeLaneBottom - size.height, max(src.laneRect.minY + 2, src.localRect.midY - size.height * 0.5 + (slot == 0 ? -16 : stackOffset)))
           pillRect = NSRect(x: px, y: py, width: size.width, height: size.height)
           end = NSPoint(x: pillRect.maxX, y: pillRect.midY)
           let archY = max(src.laneRect.minY + 2, src.localRect.minY - 5)
           geom = .cubic(p0: start, cp1: NSPoint(x: start.x + 16, y: archY), cp2: NSPoint(x: end.x + 16, y: archY), p3: end)
         case .right:
+          let safeLaneBottom = max(src.laneRect.minY + size.height + 2, src.laneRect.maxY - 10)
           let px = max(src.laneRect.minX + 6, src.laneRect.maxX - size.width - 6)
           let baseY = src.laneRect.minY + 2 + CGFloat(slot % 3) * (size.height + 2)
-          let py = min(src.laneRect.maxY - size.height - 2, max(src.laneRect.minY + 2, baseY))
+          let py = min(safeLaneBottom - size.height, max(src.laneRect.minY + 2, baseY))
           pillRect = NSRect(x: px, y: py, width: size.width, height: size.height)
           end = NSPoint(x: pillRect.minX, y: pillRect.midY)
           let archY = min(src.localRect.minY - 4, pillRect.midY)
@@ -1439,7 +1727,7 @@ final class TaskWireController: ObservableObject {
           tint: color, pendingCount: pendingCount, isOffscreenChip: true
         )
         result.append(ResolvedWire(
-          route: route, geometry: geom, isAuto: isAuto, status: status,
+          route: route, kind: kind, geometry: geom, isAuto: isAuto, status: status,
           pendingCount: pendingCount, color: color, isRunning: isRunning,
           isEmphasized: isEmphasized, badge: nil, offscreenPill: pill, tooltip: tooltip
         ))
@@ -1471,9 +1759,10 @@ final class TaskWireController: ObservableObject {
           start = NSPoint(x: pillRect.midX, y: pillRect.minY)
           geom = .cubic(p0: start, cp1: NSPoint(x: start.x, y: start.y - 18), cp2: NSPoint(x: end.x - 20, y: end.y), p3: end)
         case .left, .right:
+          let safeLaneBottom = max(dst.laneRect.minY + size.height + 2, dst.laneRect.maxY - 10)
           let px = min(dst.laneRect.maxX - size.width - 6, dst.laneRect.minX + 6)
           let baseY = dst.laneRect.minY + 2 + CGFloat(slot % 3) * (size.height + 2)
-          let py = min(dst.laneRect.maxY - size.height - 2, max(dst.laneRect.minY + 2, baseY))
+          let py = min(safeLaneBottom - size.height, max(dst.laneRect.minY + 2, baseY))
           pillRect = NSRect(x: px, y: py, width: size.width, height: size.height)
           start = NSPoint(x: pillRect.maxX, y: pillRect.midY)
           let archY = min(dst.localRect.minY - 4, pillRect.midY)
@@ -1491,7 +1780,7 @@ final class TaskWireController: ObservableObject {
           tint: color, pendingCount: pendingCount, isOffscreenChip: true
         )
         result.append(ResolvedWire(
-          route: route, geometry: geom, isAuto: isAuto, status: status,
+          route: route, kind: kind, geometry: geom, isAuto: isAuto, status: status,
           pendingCount: pendingCount, color: color, isRunning: isRunning,
           isEmphasized: isEmphasized, badge: nil, offscreenPill: pill, tooltip: tooltip
         ))
@@ -1547,28 +1836,76 @@ final class TaskWireController: ObservableObject {
     return NSSize(width: max(36, textW + iconW + countW + 12), height: 18)
   }
 
-  private func makeTooltip(route: SineItem, isAuto: Bool, status: String, pendingCount: Int) -> String {
-    if route["mode"] == "reference" { return "仅引用 · 不触发任务" }
-    let modeText = isAuto ? "自动连线" : "手动连线"
-    let statusText: String
-    switch status {
-    case "running": statusText = "执行中"
-    case "pending": statusText = "待处理"
-    case "needs_approval": statusText = "待审批"
-    case "needs_verification": statusText = "待核对"
-    case "queued": statusText = "排队中"
-    case "completed": statusText = "已完成"
-    case "failed": statusText = "失败"
-    case "cancelled": statusText = "已取消"
-    default: statusText = "空闲"
-    }
+  private func makeTooltip(
+    route: SineItem, kind: BotSlice.WireRouteKind, isAuto: Bool, status: String, pendingCount: Int
+  ) -> String {
     let from = route["sourceShort"].or(route["sourceId"])
     let to = route["targetShort"].or(route["targetId"].isEmpty ? "新任务" : route["targetId"])
-    let pendingSuffix = pendingCount > 0 ? " · 待处理 \(pendingCount)" : ""
-    return "\(modeText) · \(statusText)\(pendingSuffix) · \(from) → \(to) · 点击查看"
+    switch kind {
+    case .reference:
+      return "普通引用 · 不自动执行 · \(from) → \(to) · 点击查看目标历史"
+    case .project:
+      return "项目边 · 由总控管理 · \(from) → \(to) · 点击打开项目"
+    case .revoked:
+      return "已失效连线 · \(from) → \(to) · 点击查看详情"
+    case .trigger:
+      let modeText = isAuto ? "自动触发" : "手动接收"
+      let autoSub = (route.count("autoSubmit") == 1 || route.flag("autoSubmit")) ? "自动提交开" : "自动提交关"
+      let statusText: String
+      switch status {
+      case "running": statusText = "执行中"
+      case "pending": statusText = "待处理"
+      case "needs_approval": statusText = "待审批"
+      case "needs_verification": statusText = "待核对"
+      case "queued": statusText = "排队中"
+      case "completed": statusText = "已完成"
+      case "failed": statusText = "失败"
+      case "cancelled": statusText = "已取消"
+      default: statusText = "空闲"
+      }
+      let pendingSuffix = pendingCount > 0 ? " · 待处理 \(pendingCount)" : ""
+      return "\(modeText) · \(autoSub) · \(statusText)\(pendingSuffix) · \(from) → \(to) · 点击查看，双击编辑"
+    }
   }
 
 
+}
+
+@MainActor
+private final class WireMenuItem: NSMenuItem {
+  private let handler: () -> Void
+  init(title: String, handler: @escaping () -> Void) {
+    self.handler = handler
+    super.init(title: title, action: #selector(trigger), keyEquivalent: "")
+    target = self
+  }
+  required init(coder: NSCoder) {
+    self.handler = {}
+    super.init(coder: coder)
+  }
+  @objc private func trigger() { handler() }
+}
+
+private final class WireAXElement: NSAccessibilityElement {
+  private let pressAction: @MainActor () -> Bool
+  private let menuAction: @MainActor () -> Bool
+
+  init(
+    pressAction: @escaping @MainActor () -> Bool,
+    menuAction: @escaping @MainActor () -> Bool
+  ) {
+    self.pressAction = pressAction
+    self.menuAction = menuAction
+    super.init()
+  }
+
+  override func accessibilityPerformPress() -> Bool {
+    MainActor.assumeIsolated { pressAction() }
+  }
+
+  override func accessibilityPerformShowMenu() -> Bool {
+    MainActor.assumeIsolated { menuAction() }
+  }
 }
 
 @MainActor
@@ -1580,6 +1917,7 @@ final class TaskWireOverlayView: NSView {
   private var dragPreview: DragPreviewState?
   private var trackingArea: NSTrackingArea?
   private var symbolCache: [String: NSImage] = [:]
+  private var cachedAXElements: [WireAXElement]?
 
   override var isFlipped: Bool { true }
   override var isOpaque: Bool { false }
@@ -1613,6 +1951,9 @@ final class TaskWireOverlayView: NSView {
     self.wires = wires
     self.dragPreview = dragPreview
     self.animationPhase = phase
+    if !wiresSame {
+      cachedAXElements = nil
+    }
     if hitChanged {
       window?.invalidateCursorRects(for: self)
     }
@@ -1698,9 +2039,93 @@ final class TaskWireOverlayView: NSView {
       return
     }
     let local = convert(event.locationInWindow, from: nil)
-    if let hit = controller.hitTestInteractive(localPoint: local, windowPoint: event.locationInWindow) {
-      controller.inspectRoute(hit.route)
+    let hits = controller.hitTestAllInteractive(localPoint: local, windowPoint: event.locationInWindow)
+    guard !hits.isEmpty else { return }
+    if hits.count > 1 {
+      let menu = controller.makeCandidatesMenu(for: hits, doubleClick: event.clickCount >= 2)
+      menu.popUp(positioning: nil, at: local, in: self)
+      return
     }
+    if event.clickCount >= 2 {
+      controller.inspectRouteDoubleClick(hits[0].route)
+    } else {
+      controller.inspectRoute(hits[0].route, action: .inspect)
+    }
+  }
+
+  override func rightMouseDown(with event: NSEvent) {
+    guard let menu = menu(for: event) else {
+      super.rightMouseDown(with: event)
+      return
+    }
+    NSMenu.popUpContextMenu(menu, with: event, for: self)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    guard let controller else { return nil }
+    let local = convert(event.locationInWindow, from: nil)
+    let hits = controller.hitTestAllInteractive(localPoint: local, windowPoint: event.locationInWindow)
+    guard !hits.isEmpty else { return nil }
+    if hits.count > 1 {
+      return controller.makeCandidatesMenu(for: hits, doubleClick: false)
+    }
+    return controller.makeContextMenu(for: hits[0].route)
+  }
+
+  override func accessibilityChildren() -> [Any]? {
+    guard !wires.isEmpty, let window else { return nil }
+    if let cachedAXElements { return cachedAXElements }
+    var built = [WireAXElement]()
+    built.reserveCapacity(wires.count)
+    for wire in wires {
+      let route = wire.route
+      let localRect = wire.offscreenPill?.rect ?? wire.badge?.rect ?? wire.geometry.bounds.insetBy(dx: -4, dy: -4)
+      let screenRect = window.convertToScreen(convert(localRect, to: nil))
+      let from = route["sourceShort"].or(route["sourceId"].isEmpty ? "上游" : String(route["sourceId"].suffix(6)))
+      let to = route["targetShort"].or(route["targetId"].isEmpty ? "新任务" : String(route["targetId"].suffix(6)))
+      let rev = route.count("revision")
+      let label: String
+      let help: String
+      switch wire.kind {
+      case .project:
+        label = "项目连线 \(from) 到 \(to)，由总控管理"
+        help = "点击打开项目与步骤"
+      case .reference:
+        label = "普通引用 \(from) 到 \(to)，不自动执行"
+        help = "点击查看目标历史，右键可解除引用"
+      case .revoked:
+        label = "已失效连线 \(from) 到 \(to)，rev \(rev)"
+        help = "点击查看详情"
+      case .trigger:
+        let autoSub = (route.count("autoSubmit") == 1 || route.flag("autoSubmit")) ? "自动提交开" : "自动提交关"
+        let modeText = wire.isAuto ? "自动触发" : "手动接收"
+        let pendingText = wire.pendingCount > 0 ? "，待处理 \(wire.pendingCount)" : ""
+        label = "触发连线 \(from) 到 \(to)，rev \(rev)，\(autoSub)，\(modeText)\(pendingText)"
+        help = "点击查看连线详情，双击编辑，右键显示菜单"
+      }
+      let elem = WireAXElement(
+        pressAction: { [weak self] in
+          guard let controller = self?.controller else { return false }
+          controller.inspectRoute(route, action: .inspect)
+          return true
+        },
+        menuAction: { [weak self] in
+          guard let self, let controller = self.controller else { return false }
+          let menu = controller.makeContextMenu(for: route)
+          menu.popUp(positioning: nil, at: NSPoint(x: localRect.midX, y: localRect.midY), in: self)
+          return true
+        }
+      )
+      elem.setAccessibilityParent(self)
+      elem.setAccessibilityRole(.button)
+      elem.setAccessibilityIdentifier("wire-\(route.id)")
+      elem.setAccessibilityLabel(label)
+      elem.setAccessibilityHelp(help)
+      elem.setAccessibilityFrame(screenRect)
+      built.append(elem)
+    }
+    cachedAXElements = built
+    return built
   }
 
   override func draw(_ dirtyRect: NSRect) {
@@ -1725,10 +2150,10 @@ final class TaskWireOverlayView: NSView {
   }
 
   private func drawWire(_ wire: ResolvedWire, animate: Bool) {
-    let alpha: CGFloat = wire.isEmphasized ? 0.96 : (wire.isRunning ? 0.92 : (wire.status == "cancelled" ? 0.55 : 0.78))
-    let reference = wire.route["mode"] == "reference"
+    let alpha: CGFloat = wire.isEmphasized ? 0.96 : (wire.isRunning ? 0.92 : (wire.status == "cancelled" || wire.kind == .revoked ? 0.5 : 0.78))
+    let reference = wire.kind == .reference
     let strokeColor = reference ? NSColor.secondaryLabelColor : wire.color.withAlphaComponent(alpha)
-    let lineWidth: CGFloat = wire.isEmphasized ? 2.25 : (reference ? 1 : (wire.isRunning ? 2.0 : 1.65))
+    let lineWidth: CGFloat = wire.isEmphasized ? 2.25 : (reference ? 1 : (wire.isRunning ? 2.0 : (wire.kind == .project ? 1.9 : 1.65)))
 
     let path = wire.geometry.makePath()
     path.lineCapStyle = .round

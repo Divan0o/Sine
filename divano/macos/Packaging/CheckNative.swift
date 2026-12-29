@@ -20,6 +20,50 @@ import SwiftUI
 // A real AppKit hosting surface with synthetic values. No live data or service launches.
 @main @MainActor struct CheckNative {
 
+  static func checkWorkbenchGrants(_ host: Workbench, state: DeskObject) {
+    let model = SineSession(host, skillStore: nil)
+    model.online = true
+    model.setState(SineItem(state))
+    var commands = [SineItem]()
+    model.post = { raw in commands.append(SineItem(raw)); return true }
+    let manager = WorkbenchManagement()
+    precondition(!manager.enabled && manager.sessions.isEmpty)
+    manager.refreshStatus(model)
+    guard let action = commands.last else { preconditionFailure("missing local status query") }
+    precondition(action["method"] == "workbench.manage" && action["op"] == "bot" && action["managementOp"] == "status")
+    precondition(!manager.receive(SineItem(["requestId": UUID().uuidString.lowercased()])))
+    precondition(manager.receive(SineItem(["requestId": action["requestId"], "management": ["enabled": false, "sessions": [], "requests": []] as DeskObject])))
+    precondition(manager.loaded && !manager.enabled && !manager.agentBusy)
+    let bot = SineItem(["id":"worker", "provider":"codex", "status":"active","role":"worker"])
+    precondition(CardDraftChoice.isEligibleBot(bot) && CardDraftChoice.defaultKind(for:bot) == "receiver")
+    precondition(!CardDraftChoice.isEligibleBot(SineItem(["status":"active","provider":"gemini"])))
+    precondition(SineItem(["removed":true]).isRemoved && !SineItem(["removed":"true"]).isRemoved)
+    precondition(SineItem(["cardVersion":"1"]).cardVersionInt == 1)
+    for length in [80,81,120,121] {
+      precondition(CardDraftChoice.validLabel(String(repeating:"测", count:length)) == (length <= 120))
+    }
+    precondition(CardDraftChoice.validLabel(String(repeating:"e\u{301}", count:60)))
+    precondition(!CardDraftChoice.validLabel(String(repeating:"e\u{301}", count:61)))
+    precondition(!CardDraftChoice.validLabel("  ") && CardDraftChoice.validLabel("",allowEmpty:true))
+    let id = UUID().uuidString.lowercased()
+    func grant(_ repo:String = "") -> Bool {
+      manager.allowSession(model,id:id,code:"123456",botIds:["worker"],scopes:["read"],budget:1,repo:repo)
+    }
+    precondition(!grant("/tmp") && grant())
+    let failed = manager.lastSentAllowRequestId
+    precondition(manager.receive(SineItem(["requestId":failed,"issue":"短码已过期"])))
+    precondition(manager.allowConfirmed.isEmpty && grant())
+    let success = manager.lastSentAllowRequestId
+    let response:DeskObject = ["enabled":true,"sessions":[["id":id,"active":true,"remaining":1,"botIds":"worker"] as DeskObject]]
+    precondition(!manager.receive(SineItem(["requestId":failed,"management":response])))
+    precondition(manager.allowConfirmed.isEmpty)
+    precondition(manager.receive(SineItem(["requestId":success,"management":response])))
+    precondition(manager.allowConfirmed == success)
+    manager.clear()
+    precondition(!manager.loaded && !manager.enabled)
+    print("PASS local management reply ownership, retired tracks and versioned card kinds")
+  }
+
   static func checkEditingBoundaries(_ host: Workbench, state: DeskObject) {
     let model = SineSession(host, skillStore: nil)
     var calls = [SineItem]()
@@ -5243,6 +5287,19 @@ import SwiftUI
     bots.layout.collapsed = true
     bots.openClip(model, "j0-1")
     precondition(!bots.layout.collapsed && posted.count == before + 1)
+
+    var published = [String]()
+    let observer = bots.$history.dropFirst().sink { published.append($0.last?.id ?? "") }
+    for _ in 0..<50 {
+      bots.selectTrack(model, "b1")
+      bots.selectTrack(model, "b1")
+      bots.selectTrack(model, "b0")
+    }
+    observer.cancel()
+    precondition(published == Array(repeating: ["j1-1", "j0-1"], count: 50).flatMap { $0 })
+    precondition(posted.count == before + 1)
+    print("PASS cached track switches publish one page each, without blank frames or extra reads")
+
     bots.layout.collapsed = true
     bots.newTask("b2")
     precondition(!bots.layout.collapsed && bots.target.isEmpty && bots.selectedBot == "b2")
@@ -6296,10 +6353,18 @@ import SwiftUI
     preview("j0-0",2,"折叠中")
     precondition(bots.preview != "折叠中")
     bots.layout.collapsed = false
-    bots.settingsPage = "通用"
-    preview("j0-0",2,"设置中")
-    precondition(bots.preview != "设置中" && posted.isEmpty)
-    bots.settingsPage = nil
+    var invalidations = 0
+    let observer = bots.objectWillChange.sink { _ in invalidations += 1 }
+    for _ in 0..<100 {
+      bots.settingsPage = "通用"
+      preview("j0-0",2,"设置中")
+      precondition(bots.preview != "设置中" && posted.isEmpty)
+      bots.settingsPage = "历史记录"
+      precondition(bots.settingsPage == "历史记录")
+      bots.settingsPage = nil
+    }
+    observer.cancel()
+    precondition(invalidations == 0 && bots.target == "j0-0")
     jobs[0]["status"] = "completed"
     jobs[0]["reply"] = "最终回执"
     data["jobs"] = jobs
@@ -6513,9 +6578,11 @@ import SwiftUI
         windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
       return clips[0].menu(for:event)!
     }
-    precondition(menu(true,width:130).items.allSatisfy { !$0.isEnabled } && posted.isEmpty)
+    let filtered = menu(true,width:130)
+    precondition(filtered.items.prefix(3).allSatisfy { !$0.isEnabled } && posted.isEmpty)
+    precondition(filtered.items[3].isSeparatorItem && filtered.items[4].title == "新建任务卡…" && filtered.items[4].isEnabled)
     let regular = menu(false,width:195)
-    precondition(regular.items.map(\.isEnabled) == [false,true,true])
+    precondition(regular.items.prefix(3).map(\.isEnabled) == [false,true,true] && regular.items.count == 5 && regular.items[4].isEnabled)
     regular.performActionForItem(at:1)
     precondition(posted.count == 1 && posted[0]["method"] == "workbench.move" && posted[0].count("revision") == 9)
     precondition(posted[0]["jobId"] == groups[0].id && posted[0]["beforeId"] == groups[2].id)
@@ -6548,7 +6615,7 @@ import SwiftUI
     let right = NSEvent.mouseEvent(with:.rightMouseDown,location:.zero,modifierFlags:[],timestamp:0,
       windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
     let menuForGroup = group.menu(for:right)!
-    precondition(menuForGroup.items.allSatisfy(\.isEnabled))
+    precondition(menuForGroup.items.filter { !$0.isSeparatorItem }.allSatisfy(\.isEnabled))
     menuForGroup.performActionForItem(at:0)
     precondition(posted.last?["jobId"] == groups[1].id && posted.last?["beforeId"] == groups[0].id)
     let key = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,
@@ -6849,6 +6916,7 @@ import SwiftUI
     checkDirectoryEdges(host, state: state)
     checkDirectoryCache(host, state: state)
     checkSkills(host, state: state)
+    checkWorkbenchGrants(host, state: state)
     checkEditingBoundaries(host, state: state)
     checkCards(host, state: state)
     checkSine0152Regressions(host, state: state)

@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { digestLabel, hash, invalid, need, text } from "./guards.ts";
 import { validatePatch } from "./patchPreview.ts";
 import { formatDiff } from "./worktree.ts";
@@ -5,18 +6,22 @@ import type { Team, Plan } from "./projectPlan.ts";
 
 // Only daemon-generated reasons reach the project projection. No provider or
 // filesystem exception message is ever copied into the issue field.
-export class ProjectHold extends Error {}
+export class ProjectHold extends Schema.TaggedError<ProjectHold>()("ProjectHold", {
+  message: Schema.String,
+}) {}
+export const isProjectHold = Schema.is(ProjectHold);
 export const charCount = (n: number) =>
   n.toLocaleString("zh-Hans-u-nu-hanidec", { useGrouping: false });
 export const formLimit = 3500;
 function checkSize(length: number, stage: string) {
   if (length > formLimit)
-    throw new ProjectHold(
-      stage +
+    throw new ProjectHold({
+      message:
+        stage +
         "超出 " +
         charCount(length - formLimit) +
         " 字符（上限三千五百）。请缩小材料或分工后重新规划，未截断或追加外发。",
-    );
+    });
 }
 export function checkedForm(value: string, stage: string) {
   checkSize(value.length, stage);
@@ -117,12 +122,13 @@ export function reviewMaterial(
   const covered = new Set(Array.from(refs.values(), (ref) => ref.owner));
   for (const w of t.workers)
     if (!covered.has(w.alias))
-      throw new ProjectHold(
-        "分工 " +
+      throw new ProjectHold({
+        message:
+          "分工 " +
           w.alias +
           (repairs.has(w.alias)
             ? " 未在原问题所在材料中提供新证据，请核对整改结果。"
             : " 缺少可定位的变更证据，请核对产物。"),
-      );
+      });
   return { prompt: text(prompt, formLimit, true), refs };
 }

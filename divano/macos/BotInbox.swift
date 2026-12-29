@@ -6,9 +6,15 @@ import SwiftUI
   @Published var text = ""
 }
 
+// Opening settings must not invalidate every task, composer and inbox observer.
+@MainActor @Observable final class WorkbenchSettingsNavigation {
+  var page: String?
+}
+
 @MainActor final class BotSlice: ObservableObject {
   // Both readers observe exactly one replacement per cursor, including on disconnect.
   let remote = RemotePairing()
+  let management = WorkbenchManagement()
   private struct Projection {
     var routes = [SineItem]()
     var tickets = [SineItem]()
@@ -64,7 +70,48 @@ import SwiftUI
   @Published private(set) var formRoundsCardId = ""
   @Published private(set) var formRoundsLoading = false
   private var roundsGeneration: UInt64 = 0
+  enum WireRouteKind: String, Equatable {
+    case trigger
+    case reference
+    case project
+    case revoked
+  }
+  enum WireInspectAction: String, Equatable {
+    case inspect
+    case edit
+    case rounds
+    case remove
+  }
+  struct InspectedRoute: Equatable {
+    let requestId: UInt64
+    let edgeId: String
+    let revision: Int
+    let kind: WireRouteKind
+    let sourceId: String
+    let targetId: String
+    let sourceBot: String
+    let targetBot: String
+    let sourceShort: String
+    let targetShort: String
+    let projectId: String
+    let mode: String
+    let status: String
+    let autoSubmit: Bool
+    let pending: Int
+  }
+  nonisolated static func routeKind(_ route: SineItem) -> WireRouteKind {
+    if ["removed", "revoked"].contains(route["status"]) { return .revoked }
+    if !route["projectId"].isEmpty { return .project }
+    if route["mode"] == "reference" { return .reference }
+    return .trigger
+  }
+  @Published private(set) var inspectedRoute: InspectedRoute?
+  @Published private(set) var formInspectSeq: UInt64 = 0
+  private var routeInspectSeq: UInt64 = 0
   var formSource = "", formTarget = "", formBot = ""
+  var formEdgeId = ""
+  var formEdgeRevision = 0
+  var formRouteAction: WireInspectAction = .inspect
   var tickets: [SineItem] { projection.tickets }
   var ticketNotice: String { projection.ticketNotice }
   var jobs: [SineItem] { projection.jobs }
@@ -159,7 +206,10 @@ import SwiftUI
   @Published private(set) var preferenceIssue = ""
   @Published private(set) var issue = ""
   @Published private(set) var granted = ""
-  @Published var target = ""
+  private(set) var exactHistoryJob = ""
+  @Published var target = "" {
+    didSet { if target != exactHistoryJob { exactHistoryJob = "" } }
+  }
   @Published var selectedBot = ""
   @Published var prompt = ""
   @Published var editor: SineItem?
@@ -169,8 +219,20 @@ import SwiftUI
   let layout = WorkbenchLayout()
   let composer = WorkbenchDrafts()
   @Published var browser = TrackBrowser() { didSet { trackVersion &+= 1 } }
-  @Published var settingsPage: String?
+  private let settingsNavigation = WorkbenchSettingsNavigation()
+  var settingsPage: String? {
+    get { settingsNavigation.page }
+    set { settingsNavigation.page = newValue }
+  }
   @Published var creating = false
+  @Published var cardCreatorOpen = false
+  @Published var cardCreatorBotId = ""
+  @Published private(set) var cardCreatorIssue = ""
+  @Published var editingCard: SineItem? = nil
+  @Published private(set) var cardUpdateIssue = ""
+  @Published private(set) var cardUpdateSeq: UInt64 = 0
+  @Published private(set) var lastUpdatedCardId = ""
+  private var cardCreatorRequest: (digest: SHA256.Digest, key: String)?
   @Published var searchFocus = 0
   @Published private(set) var canLoadOlder = false
   let progress = TaskPreview()
@@ -225,6 +287,8 @@ import SwiftUI
     let key: String, text: String, effort: String, version: String
     let attachmentIds: [String], bodyOnly: Bool
     let selection: Int
+    let cardId: String?
+    let cardVersion: Int?
 
     init(
       key: String,
@@ -233,7 +297,9 @@ import SwiftUI
       version: String,
       attachmentIds: [String] = [],
       bodyOnly: Bool = false,
-      selection: Int
+      selection: Int,
+      cardId: String? = nil,
+      cardVersion: Int? = nil
     ) {
       self.key = key
       self.text = text
@@ -242,6 +308,8 @@ import SwiftUI
       self.attachmentIds = attachmentIds
       self.bodyOnly = bodyOnly
       self.selection = selection
+      self.cardId = cardId
+      self.cardVersion = cardVersion
     }
   }
   private struct Write {
@@ -249,11 +317,14 @@ import SwiftUI
     let draft: SentDraft?
     let uploadKey: String
     let selection: Int
+    let cardId: String
   }
   private func pending(_ resource: String) -> Bool {
     writes.values.contains { $0.resource == resource }
   }
   func botBusy(_ id: String) -> Bool { pending("bot:" + id) }
+  func cardBusy(_ id: String) -> Bool { pending("card:" + id) }
+  func cardCreateBusy(_ botId: String) -> Bool { pending("cardCreate:" + botId) }
   func jobBusy(_ id: String) -> Bool {
     guard !id.isEmpty else { return false }
     if let execId = executionId(for: id), execId != id {
@@ -265,6 +336,12 @@ import SwiftUI
   private func resource(_ operation: String, _ fields: DeskObject, _ draft: SentDraft?) -> String {
     if operation == "workbench.startProject" { return operation }
     if operation == "workbench.stageAttachment" { return operation + (fields["key"] as? String ?? "") }
+    if operation == "workbench.createCard" {
+      return "cardCreate:" + (fields["botId"] as? String ?? "")
+    }
+    if operation == "workbench.updateCard" {
+      return "card:" + (fields["cardId"] as? String ?? "")
+    }
     if let draft { return "draft:" + draft.key }
     if let ticket = fields["ticketId"] as? String {
       return "job:" + (tickets.first { $0.id == ticket }?["jobId"] ?? ticket)
@@ -277,6 +354,7 @@ import SwiftUI
   private struct Read {
     let method: String, owner: String, fields: DeskObject, selection: Int
     let generation: UInt64
+    var routeSeq: UInt64 = 0
   }
   private var reads = [String: Read]()
   private var selection = 0
@@ -293,12 +371,14 @@ import SwiftUI
   func draftKey(_ id: String, _ job: String) -> String { composer.key(id, job) }
   func choose(_ id: String) {
     if !selectedBot.isEmpty { selectedByBot[selectedBot] = target }
-    if id != selectedBot {
-      clearReader()
-      selectedBot = id
-      target = selectedByBot[id] ?? ""
-      _ = restoreHistory()
-    }
+    guard id != selectedBot else { return }
+    prepareReaderChange()
+    selectedBot = id
+    let next = selectedByBot[id] ?? ""
+    if target != next { target = next }
+    // A cache hit replaces the old page directly; never publish an empty
+    // conversation followed by the same page in a single selection.
+    if !restoreHistory() { discardHistory() }
   }
 
   // Track navigation preserves the user's split preference. A hidden pane
@@ -326,6 +406,70 @@ import SwiftUI
     target = ""
     composer.newTask(id)
   }
+  func beginCreateCard(_ model: SineSession, botId: String) {
+    cardCreatorIssue = ""
+    cardCreatorRequest = nil
+    if !botId.isEmpty,
+      let bot = visibleBots.first(where: { $0.id == botId && $0["status"] != "archived" }) {
+      cardCreatorBotId = bot.id
+    } else if !selectedBot.isEmpty,
+      let bot = visibleBots.first(where: { $0.id == selectedBot && CardDraftChoice.isEligibleBot($0) }) {
+      cardCreatorBotId = bot.id
+    } else {
+      // No valid track selected: force explicit picker; never fall back to first track.
+      cardCreatorBotId = ""
+    }
+    cardCreatorOpen = true
+  }
+  func createCard(
+    _ model: SineSession, bot: SineItem, kind: String, label: String, instruction: String
+  ) {
+    let trimmedLabel = label.trimmed
+    let trimmedGoal = instruction.trimmed
+    let allowedKind = bot["role"] == "worker" ? "receiver" : (kind == "receiver" ? "receiver" : "manual")
+    guard model.online, !model.isAwaitingReconnectState, !model.isAuthorizingOrConfirming,
+      CardDraftChoice.isEligibleBot(bot),
+      CardDraftChoice.validLabel(trimmedLabel), CardDraftChoice.validGoal(trimmedGoal),
+      !cardCreateBusy(bot.id)
+    else { return }
+    var fields = bot.ownerFields
+    fields["kind"] = allowedKind
+    fields["label"] = trimmedLabel
+    fields["instruction"] = trimmedGoal
+    guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
+    let digest = SHA256.hash(data: data)
+    if cardCreatorRequest?.digest != digest {
+      cardCreatorRequest = (digest, UUID().uuidString.lowercased())
+    }
+    guard let key = cardCreatorRequest?.key else { return }
+    fields["key"] = key
+    cardCreatorIssue = ""
+    send(model, "workbench.createCard", fields)
+  }
+  func beginEditCard(_ card: SineItem) {
+    cardUpdateIssue = ""
+    editingCard = card
+  }
+  func updateCard(
+    _ model: SineSession, bot: SineItem, cardId: String, cardVersion: Int, label: String,
+    instruction: String
+  ) {
+    let trimmedLabel = label.trimmed
+    let trimmedGoal = instruction.trimmed
+    guard model.online, !model.isAwaitingReconnectState, !model.isAuthorizingOrConfirming,
+      !cardId.isEmpty, cardVersion >= 0,
+      CardDraftChoice.isEligibleBot(bot),
+      CardDraftChoice.validLabel(trimmedLabel), CardDraftChoice.validGoal(trimmedGoal),
+      !cardBusy(cardId)
+    else { return }
+    var fields = bot.ownerFields
+    fields["cardId"] = cardId
+    fields["cardVersion"] = cardVersion
+    fields["label"] = trimmedLabel
+    fields["instruction"] = trimmedGoal
+    cardUpdateIssue = ""
+    send(model, "workbench.updateCard", fields)
+  }
   func older(_ model: SineSession) {
     guard canLoadOlder, let first = history.first, let execId = executionId(for: target) else { return }
     send(model, "workbench.history", ["jobId": execId, "beforeId": first.id])
@@ -338,6 +482,7 @@ import SwiftUI
   /// - Cards with rounds/retries resolve to the latest execution job ID.
   func executionId(for cardId: String) -> String? {
     guard !cardId.isEmpty else { return nil }
+    if cardId == exactHistoryJob { return cardId }
     if let index = latestIndex[cardId] { return jobs[index].id }
     if let index = jobIndex[cardId] { return Self.resolveExecutionId(jobs[index], for: cardId) }
     if let detailJob = detail?.child("job") {
@@ -428,16 +573,30 @@ import SwiftUI
     return nil
   }
   func sendTurn(_ model: SineSession, bot: SineItem, previous: String, text: String,
-    draftKey: String, thinking: String = "", bodyOnly: Bool = false, attachmentIds: [String]? = nil) {
-    let sameTarget = previous.isEmpty ? target.isEmpty : (target == previous || executionId(for: target) == previous)
-    let sameDraftKey = draftKey == self.draftKey(bot.id, previous)
-      || (!previous.isEmpty && draftKey == self.draftKey(bot.id, target))
+    draftKey: String, thinking: String = "", bodyOnly: Bool = false, attachmentIds: [String]? = nil,
+    cardId: String? = nil, cardVersion: Int? = nil) {
+    let activeCardId = (cardId?.isEmpty == false) ? cardId : nil
+    let isCardFirstSend = activeCardId != nil
+    let sameTarget = isCardFirstSend
+      ? (target == activeCardId)
+      : (previous.isEmpty ? target.isEmpty : (target == previous || executionId(for: target) == previous))
+    let sameDraftKey = isCardFirstSend
+      ? (draftKey == self.draftKey(bot.id, activeCardId ?? ""))
+      : (draftKey == self.draftKey(bot.id, previous)
+        || (!previous.isEmpty && draftKey == self.draftKey(bot.id, target)))
     guard !draftBusy(draftKey), model.online, !text.trimmed.isEmpty, bot.id == selectedBot, sameTarget,
       BotChoice.providers.contains(bot["provider"]), bot["status"] == "active",
       bot["role"] != "worker",
       sameDraftKey else { return }
-    let resolvedPrevious = previous.isEmpty ? "" : (executionId(for: previous) ?? "")
-    if !previous.isEmpty {
+    if let activeCardId {
+      guard previous.isEmpty, let cardVersion, cardVersion >= 0 else { return }
+      if let cached = cachedJob(activeCardId) {
+        guard cached["botId"] == bot.id, cached.isBlankManualCard,
+          cached.cardVersionInt == cardVersion else { return }
+      }
+    }
+    let resolvedPrevious = isCardFirstSend ? "" : (previous.isEmpty ? "" : (executionId(for: previous) ?? ""))
+    if !isCardFirstSend && !previous.isEmpty {
       guard !resolvedPrevious.isEmpty, let job = cachedJob(resolvedPrevious), job["botId"] == bot.id,
         job["status"] == "completed", job["trialId"].isEmpty, history.last?.id == resolvedPrevious else { return }
     }
@@ -464,6 +623,10 @@ import SwiftUI
     fields["previous"] = resolvedPrevious
     fields["prompt"] = text.trimmed
     fields["thinking_level"] = thinking.isEmpty ? "default" : thinking
+    if let activeCardId, let cardVersion {
+      fields["cardId"] = activeCardId
+      fields["cardVersion"] = cardVersion
+    }
     if bodyOnly && !resolvedPrevious.isEmpty { fields["bodyOnly"] = true }
     if !resolvedAttachmentIds.isEmpty { fields["attachmentIds"] = resolvedAttachmentIds }
     guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return }
@@ -479,8 +642,10 @@ import SwiftUI
       effort: composer.efforts[draftKey] ?? "",
       version: version,
       attachmentIds: resolvedAttachmentIds,
-      bodyOnly: composer.isBodyOnly(draftKey),
-      selection: selection
+      bodyOnly: isCardFirstSend ? false : composer.isBodyOnly(draftKey),
+      selection: selection,
+      cardId: activeCardId,
+      cardVersion: isCardFirstSend ? cardVersion : nil
     )
     send(model, "workbench.send", fields, draft:sent)
   }
@@ -496,11 +661,18 @@ import SwiftUI
   }
 
   func clearReader() {
-    rememberHistory()
-    selection &+= 1
-    preview = ""
+    prepareReaderChange()
+    discardHistory()
+  }
+  private func discardHistory() {
     if canLoadOlder { canLoadOlder = false }
     if !history.isEmpty { history = [] }
+  }
+  private func prepareReaderChange() {
+    rememberHistory()
+    exactHistoryJob = ""
+    selection &+= 1
+    preview = ""
     if page != nil { page = nil }
     if detail != nil { detail = nil }
     if !reading.isEmpty { reading = "" }
@@ -534,6 +706,11 @@ import SwiftUI
   func disconnected() {
     composer.handleOnlineChanged(false)
     if collaborationOpen { collaborationOpen = false }
+    inspectedRoute = nil
+    formEdgeId = ""
+    formEdgeRevision = 0
+    formRouteAction = .inspect
+    routeInspectSeq &+= 1
     projectsOpen = false
     projectPreview = SineItem()
     clearProject(projectRoot)
@@ -543,11 +720,14 @@ import SwiftUI
     clearProjection()
     info = SineItem()
     remote.clear()
+    management.clear()
     clearReader()
     if comparing { comparing = false }
     clearTrials()
     writes.removeAll()
     if !preferenceIssue.isEmpty { preferenceIssue = "" }
+    if !cardCreatorIssue.isEmpty { cardCreatorIssue = "" }
+    if !cardUpdateIssue.isEmpty { cardUpdateIssue = "" }
     if !granted.isEmpty { granted = "" }
     if draft != nil { draft = nil }
     if !issue.isEmpty { issue = "" }
@@ -562,6 +742,7 @@ import SwiftUI
     }
     if event == "botResult" {
       if remote.receive(data) { return }
+      if management.receive(data) { return }
       let id = data["requestId"]
       let read = reads.removeValue(forKey: id)
       let write = writes[id]
@@ -569,6 +750,7 @@ import SwiftUI
       let requestOwner = read?.owner ?? write?.owner ?? ""
       if let read {
         if ["jobs.get","jobs.list","workbench.history"].contains(method), read.selection != selection { return }
+        if read.routeSeq != 0 && read.routeSeq != routeInspectSeq { return }
         if !data["issue"].isEmpty {
           if method == "workbench.listRounds" {
             if read.generation == roundsGeneration && formRoundsLoading { formRoundsLoading = false }
@@ -618,6 +800,8 @@ import SwiftUI
         if method == "workbench.move" { loadTrack(model, requestOwner) }
         if !failure.isEmpty {
           if method == "workbench.startProject" { projectPreview = SineItem() }
+          if method == "workbench.createCard" { cardCreatorIssue = failure }
+          if method == "workbench.updateCard" { cardUpdateIssue = failure }
           if method == "workbench.stageAttachment" {
             _ = composer.failActiveStaging(key: write?.uploadKey ?? "", message: failure)
             return
@@ -677,6 +861,32 @@ import SwiftUI
           choose(data.id)
           if layout.collapsed { layout.collapsed = false }
         }
+      } else if method == "workbench.createCard" {
+        guard !data.id.isEmpty else {
+          cardCreatorIssue = "未收到新卡片标识，请刷新轨道后核对。"
+          return
+        }
+        cardCreatorIssue = ""
+        cardCreatorRequest = nil
+        cardCreatorOpen = false
+        choose(requestOwner)
+        if selectedBot == requestOwner {
+          clearReader()
+          target = data.id
+        }
+        // Keep conversation pane collapsed until the user explicitly opens it.
+        loadTrack(model, requestOwner)
+      } else if method == "workbench.updateCard" {
+        cardUpdateIssue = ""
+        let updatedId = write?.cardId ?? ""
+        if !updatedId.isEmpty {
+          lastUpdatedCardId = updatedId
+          cardUpdateSeq &+= 1
+          if editingCard?.id == updatedId {
+            editingCard = nil
+          }
+        }
+        loadTrack(model, requestOwner)
       } else if method == "bots.setStatus" {
         if bots.first(where: { $0.id == requestOwner })?["status"] == "archived" { editor = nil }
       } else if method == "workbench.stageAttachment" {
@@ -699,10 +909,16 @@ import SwiftUI
         if selection == sent.selection && selectedBot == requestOwner
           && composer.texts[sent.key] == nil
           && composer.attachmentList(sent.key).isEmpty {
-          let continuation = !target.isEmpty
-          clearReader()
-          target = data.id
-          if continuation { send(model, "workbench.history", ["jobId": target]) }
+          if let cardId = sent.cardId, !cardId.isEmpty {
+            clearReader()
+            target = cardId
+            loadTrack(model, requestOwner)
+          } else {
+            let continuation = !target.isEmpty
+            clearReader()
+            target = data.id
+            if continuation { send(model, "workbench.history", ["jobId": target]) }
+          }
         }
       } else if method == "workbench.history" {
         guard matchesTargetJob(requestOwner) else { return }
@@ -781,6 +997,7 @@ import SwiftUI
       roundsGeneration &+= 1
       if formRoundsLoading { formRoundsLoading = false }
       remote.clear()
+      management.clear()
       clearReader()
       if comparing { comparing = false }
       clearTrials()
@@ -824,26 +1041,145 @@ import SwiftUI
     model.app.botNotifications.update(before: stable, after: Set(notified.keys))
     showFinishedTrial(model)
   }
+  func isBotRetired(_ botId: String) -> Bool {
+    guard !botId.isEmpty else { return false }
+    guard let bot = (visibleBots.first(where: { $0.id == botId })
+      ?? bots.first(where: { $0.id == botId }))
+    else { return loaded }
+    return bot["status"] == "archived" || !BotChoice.providers.contains(bot["provider"])
+  }
+  func canEditTriggerRoute(_ route: SineItem) -> Bool {
+    guard Self.routeKind(route) == .trigger else { return false }
+    guard !route["sourceId"].isEmpty else { return false }
+    if isBotRetired(route["sourceBot"]) { return false }
+    if !route["targetBot"].isEmpty && isBotRetired(route["targetBot"]) { return false }
+    return true
+  }
+  private func tagRouteReads(since previousIds: Set<String>, seq: UInt64) {
+    for key in Array(reads.keys) where !previousIds.contains(key) {
+      guard var entry = reads[key], ["jobs.get", "workbench.history"].contains(entry.method) else { continue }
+      entry.routeSeq = seq
+      reads[key] = entry
+    }
+  }
   func connect(_ model:SineSession,sourceId:String,targetId:String,targetBot:String) {
+    inspectedRoute = nil
+    formEdgeId = ""
+    formEdgeRevision = 0
+    formRouteAction = .inspect
     formSource = canonicalCardId(sourceId)
     formTarget = canonicalCardId(targetId)
     formBot = targetBot
     clearRounds(cardId: formTarget.isEmpty ? formSource : formTarget)
     if !formReceipt.isEmpty { formReceipt = "" }
+    formInspectSeq &+= 1
     collaborationOpen = true
   }
-  func inspectRoute(_ model:SineSession,route:SineItem) {
-    let bot = route["targetBot"], id = route["targetId"]
-    choose(bot)
-    target = id
-    if !lane(bot).contains(where: { $0.id == id }) { loadTrack(model,bot,anchor:id) }
-    if route["mode"] == "reference" { return }
-    connect(model,sourceId:"",targetId:id,targetBot:bot)
+  func inspectRoute(_ model: SineSession, route: SineItem, action: WireInspectAction = .inspect) {
+    routeInspectSeq &+= 1
+    let reqSeq = routeInspectSeq
+    let edgeId = route.id
+    let requestedRev = route.count("revision")
+    let sourceId = route["sourceId"]
+    let targetId = route["targetId"]
+    let sourceBot = route["sourceBot"]
+    let targetBot = route["targetBot"]
+    let projectId = route["projectId"]
+    let live = edgeId.isEmpty ? nil : routes.first(where: { $0.id == edgeId })
+    let baseKind = Self.routeKind(route)
+    let resolvedKind: WireRouteKind
+    if baseKind == .revoked || (!edgeId.isEmpty && live == nil && loaded) || (live.map { Self.routeKind($0) == .revoked } == true) {
+      resolvedKind = .revoked
+    } else {
+      resolvedKind = baseKind
+    }
+    let inspected = InspectedRoute(
+      requestId: reqSeq,
+      edgeId: edgeId,
+      revision: requestedRev,
+      kind: resolvedKind,
+      sourceId: sourceId,
+      targetId: targetId,
+      sourceBot: sourceBot,
+      targetBot: targetBot,
+      sourceShort: route["sourceShort"],
+      targetShort: route["targetShort"],
+      projectId: projectId,
+      mode: route["mode"],
+      status: live?["status"] ?? route["status"],
+      autoSubmit: route.count("autoSubmit") == 1 || route.flag("autoSubmit"),
+      pending: route.count("pending")
+    )
+    inspectedRoute = inspected
+
+    switch resolvedKind {
+    case .project:
+      collaborationOpen = false
+      formEdgeId = ""
+      formEdgeRevision = 0
+      formRouteAction = .inspect
+      formInspectSeq &+= 1
+      openProject(model, root: projectId)
+    case .reference:
+      projectsOpen = false
+      if action == .remove {
+        guard !sourceId.isEmpty, !targetId.isEmpty else { return }
+        formSource = sourceId
+        formTarget = targetId
+        formBot = targetBot
+        formEdgeId = edgeId
+        formEdgeRevision = requestedRev
+        formRouteAction = .remove
+        if !formReceipt.isEmpty { formReceipt = "" }
+        formInspectSeq &+= 1
+        collaborationOpen = true
+        return
+      }
+      collaborationOpen = false
+      formEdgeId = ""
+      formEdgeRevision = 0
+      formRouteAction = .inspect
+      let refTarget = targetId.isEmpty ? sourceId : targetId
+      guard !refTarget.isEmpty else { return }
+      if !targetBot.isEmpty && !lane(targetBot).contains(where: { $0.id == refTarget }) {
+        loadTrack(model, targetBot, anchor: refTarget)
+      }
+      let existingReads = Set(reads.keys)
+      openReference(model, route: route)
+      tagRouteReads(since: existingReads, seq: reqSeq)
+    case .trigger, .revoked:
+      projectsOpen = false
+      let canonicalSource = canonicalCardId(sourceId)
+      let canonicalTarget = canonicalCardId(targetId)
+      formSource = canonicalSource
+      formTarget = canonicalTarget
+      formBot = targetBot
+      formEdgeId = edgeId
+      formEdgeRevision = requestedRev
+      formRouteAction = resolvedKind == .revoked ? .inspect : action
+      let roundsTarget = !canonicalTarget.isEmpty ? canonicalTarget : canonicalSource
+      clearRounds(cardId: roundsTarget)
+      if !formReceipt.isEmpty { formReceipt = "" }
+      formInspectSeq &+= 1
+      collaborationOpen = true
+    }
   }
+  func openReference(_ model: SineSession, route: SineItem, upstream: Bool = false) {
+    let job = route[upstream ? "sourceJobId" : "targetJobId"]
+    let bot = route[upstream ? "sourceBot" : "targetBot"]
+    guard !job.isEmpty, !bot.isEmpty else { return }
+    choose(bot)
+    clearReader()
+    exactHistoryJob = job
+    target = job
+    if layout.collapsed { layout.collapsed = false }
+    send(model, "jobs.get", ["jobId": job])
+  }
+
   func openFormJob(_ model:SineSession,jobId:String) {
     guard !jobId.isEmpty else { return }
     collaborationOpen = false
-    clearReader(); target = jobId
+    clearReader(); exactHistoryJob = jobId; target = jobId
     send(model,"jobs.get",["jobId":jobId])
     let needsInbox = tickets.contains(where: { $0["jobId"] == jobId })
       || jobs.first(where: { $0.id == jobId })?["status"] == "needs_verification"
@@ -925,7 +1261,7 @@ import SwiftUI
       reads[id] = Read(method: operation, owner: owner, fields: fields, selection: selection, generation: roundGeneration)
     } else {
       if operation == "workbench.preferences" && !preferenceIssue.isEmpty { preferenceIssue = "" }
-      writes[id] = Write(method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection)
+      writes[id] = Write(method: operation, owner: owner, resource: resource, draft: draft, uploadKey: upload, selection: selection, cardId: fields["cardId"] as? String ?? "")
       if !issue.isEmpty { issue = "" }
     }
     body["method"] = operation
@@ -1123,9 +1459,14 @@ struct BotPanel: View {
             }
             if ["queued","running","needs_approval","blocked"].contains(exactJob["status"]),
                let actionJobId {
-              Button(exactJob["trialId"].isEmpty ? "取消任务" : "取消本组对照") {
+              if exactJob["trialId"].isEmpty && exactJob["projectId"].isEmpty {
+                StopBranch(model: model, bots: bots, management: bots.management, jobId: actionJobId, finished: false)
+                  .disabled(bots.jobBusy(actionJobId))
+              } else {
+              Button(exactJob["trialId"].isEmpty ? "取消整个项目" : "取消本组对照") {
                 bots.send(model, "jobs.cancel", ["jobId":actionJobId])
               }.disabled(bots.jobBusy(actionJobId))
+              }
             }
           }.frame(maxWidth: .infinity, alignment: .leading).card(Ink.chip)
         }
@@ -1133,6 +1474,11 @@ struct BotPanel: View {
     }.disabled(!model.online)
   }
   static func statusLabel(_ job: SineItem) -> String {
+    if job["status"] == "waiting" {
+      if job["cardKind"] == "manual" { return "未启动草稿" }
+      if job["cardKind"] == "receiver" { return "等待接收" }
+      return "等待接收"
+    }
     if job["status"] == "blocked" && !job["statusNote"].isEmpty { return job["statusNote"] }
     return status[job["status"]] ?? "请核对任务状态"
   }

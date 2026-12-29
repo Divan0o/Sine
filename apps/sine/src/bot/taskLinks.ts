@@ -20,11 +20,8 @@ function canonicalCard(s: BotStore, id: string): string {
   );
 }
 
-// Keep canTrigger (canonical card_id graph across task_numbers, task_links,
-// card_edges, handoff_edges and active parent jobs) and canLink (raw job_id
-// task_numbers/task_links graph on DatabaseSync) independent because their
-// node domains are not equivalent (e.g., multiple attempts on one card count
-// as 1 upstream in canTrigger but separately in canLink).
+// Trigger cycles follow cards across attempts. Raw task links instead distinguish
+// each attempt by job ID, so a pair may be valid in only one graph.
 export function canTrigger(
   s: BotStore,
   sourceId: string,

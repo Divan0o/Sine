@@ -712,6 +712,7 @@ private struct SecuritySettingsSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       RemoteApprovalControl(model: model, remote: bots.remote)
+      AgentControlSection(model: model, bots: bots, management: bots.management)
 
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 10) {
@@ -815,14 +816,19 @@ private struct HistorySettingsSection: View {
       ForEach(bots.bots.filter { $0["status"] == "archived" }) { bot in
         VStack(alignment: .leading, spacing: 8) {
           HStack {
-            Text(verbatim: bot["name"] + " · 已归档")
+            Text(verbatim: bot["name"] + (bot.isRemoved ? " · 已从工作台删除" : " · 已归档"))
             Spacer()
             Button(archiveID == bot.id ? "收起任务" : "查看任务") {
               archiveID = archiveID == bot.id ? "" : bot.id
               if !archiveID.isEmpty { bots.loadTrack(model, bot.id) }
             }
-            if ["codex", "antigravity"].contains(bot["provider"]) {
-              Button("恢复为暂停状态") { bots.setTrack(model,bot,"paused") }.disabled(bots.busy)
+            if bot.isRemoved {
+              BotCleanupButton(model: model, bots: bots, bot: bot)
+            } else {
+              if ["codex", "antigravity"].contains(bot["provider"]) {
+                Button("恢复为暂停状态") { bots.setTrack(model,bot,"paused") }.disabled(bots.busy)
+              }
+              BotRemovalButton(model: model, bots: bots, bot: bot, compact: true)
             }
           }
           if archiveID == bot.id {

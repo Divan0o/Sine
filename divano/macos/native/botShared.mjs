@@ -19,7 +19,112 @@ export const botIssues = Object.freeze([
   "追加后将超过 16 KB，未生成写入提案。",
   "历史或上游无法完整引用。请精简内容、断开失效连线，或明确选择仅发送正文。",
   "隔离目录或文件不安全，操作已停止。",
+  "本机任务授权无效，请重新授权。",
+  "任务层级超出限制。",
 ]);
+
+const desktopUnavailableIssue = "无法连接任务库，请核对本机服务。";
+
+// Map known errors to stable RPC codes; never emit "-1" for missing indices.
+export function botIssueCode(message) {
+  if (typeof message !== "string") return "unknown";
+  const index = botIssues.indexOf(message);
+  if (index >= 0) return String(index);
+  if (message === desktopUnavailableIssue) return "unavailable";
+  return "unknown";
+}
+
+// Explicit RPC access matrix shared between daemon enforcement and tests.
+// "read" keeps safe low-scope catalog reads under the existing base desktop session.
+// "desktop" additionally requires access:write for mutations, approvals, and sensitive data.
+export const botRpcAccess = Object.freeze({
+  "remote.getStatus": "desktop",
+  "remote.createPairSession": "desktop",
+  "remote.listDevices": "desktop",
+  "remote.revokeDevice": "desktop",
+  "workbench.startProject": "desktop",
+  "workbench.getProject": "desktop",
+  "workbench.confirmPlan": "desktop",
+  "workbench.resolveProject": "desktop",
+  "workbench.setProjectState": "desktop",
+  "workbench.previewImage": "desktop",
+  "workbench.stageAttachment": "desktop",
+  "workbench.proposePatch": "desktop",
+  "workbench.configureTrigger": "desktop",
+  "workbench.submitForm": "desktop",
+  "workbench.resolveForm": "desktop",
+  "workbench.retryForm": "desktop",
+  "workbench.listRounds": "desktop",
+  "workbench.createCard": "desktop",
+  "workbench.updateCard": "desktop",
+  "workbench.manage": "desktop",
+  "workbench.create": "desktop",
+  "workbench.rename": "desktop",
+  "workbench.reconnect": "desktop",
+  "workbench.track": "desktop",
+  "workbench.move": "desktop",
+  "workbench.search": "desktop",
+  "workbench.previews": "desktop",
+  "workbench.reorder": "desktop",
+  "workbench.link": "desktop",
+  "workbench.send": "desktop",
+  "workbench.history": "desktop",
+  "workbench.preferences": "desktop",
+  "workbench.info": "desktop",
+  "bots.list": "read",
+  "bots.get": "read",
+  "bots.syncMarkdownFiles": "desktop",
+  "jobs.list": "desktop",
+  "jobs.get": "desktop",
+  "approvals.listPending": "desktop",
+  "approvals.revokeByJob": "desktop",
+  "bots.create": "desktop",
+  "bots.update": "desktop",
+  "bots.updateUiSynth": "desktop",
+  "bots.setEvoEnabled": "desktop",
+  "harness.startTrial": "desktop",
+  "harness.cancelTrial": "desktop",
+  "harness.listTrials": "read",
+  "harness.getTrial": "desktop",
+  "bots.setStatus": "desktop",
+  "jobs.dispatchCode": "desktop",
+  "jobs.handoff": "desktop",
+  "jobs.grantCli": "desktop",
+  "jobs.dispatch": "desktop",
+  "jobs.cancel": "desktop",
+  "jobs.verifyUnknownAction": "desktop",
+  "approvals.decide": "desktop",
+  "jobs.getTrackSnapshot": "desktop",
+  "jobs.listEventsSince": "desktop",
+  "jobs.subscribeDelta": "desktop",
+  "bots.setAutoTrigger": "desktop",
+  "routines.list": "desktop",
+  "routines.upsert": "desktop",
+  "routines.setEnabled": "desktop",
+  "routines.triggerNow": "desktop",
+  "memory.propose": "desktop",
+  "skills.list": "read",
+  "skills.extractFromJob": "desktop",
+  "skills.save": "desktop",
+});
+
+const baseBotScopes = Object.freeze(["orchestration:operate", "filesystem:write"]);
+const desktopBotScope = "access:write";
+
+export function hasBotRpcAccess(method, session, localTransport = false) {
+  if (localTransport !== true || typeof method !== "string" || !Object.hasOwn(botRpcAccess, method))
+    return false;
+  if (
+    !session ||
+    session.method !== "browser-session-cookie" ||
+    session.subject !== "one-time-token" ||
+    !Array.isArray(session.scopes)
+  ) {
+    return false;
+  }
+  if (!baseBotScopes.every((scope) => session.scopes.includes(scope))) return false;
+  return botRpcAccess[method] === "read" || session.scopes.includes(desktopBotScope);
+}
 
 const unsafe = botIssues[3];
 export function botText(value, max = 4096, multiline = false) {

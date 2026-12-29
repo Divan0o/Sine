@@ -20,7 +20,16 @@ export const botIssues: readonly [
   string,
   string,
   string,
+  string,
+  string,
 ];
 export function botText(value: unknown, max?: number, multiline?: boolean): string;
 export function harnessText(value: unknown, max?: number): string;
 export function mentionsProtected(value: string, extra: readonly string[]): boolean;
+export function botIssueCode(issue: unknown): string;
+export const botRpcAccess: Readonly<Record<string, "read" | "desktop">>;
+export function hasBotRpcAccess(
+  method: string,
+  session: unknown,
+  localTransport?: boolean,
+): boolean;

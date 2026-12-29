@@ -276,11 +276,8 @@ function claim(
   return s.tx(() => claimAction(s, currentCodeJob(e, id), provider, action, kind, clock()));
 }
 
-// Resolve an interrupted worktree.apply strictly from local ground truth.
-// "completed" verifies repo/worktree identity baselines, approval digest,
-// patch integrity and exact expected tree, then records a verified receipt
-// so the caller proceeds to an independent sandbox.run approval without
-// replaying or overwriting. "resend" is allowed only on a clean base tree.
+// Verify the approved tree and receipt locally before separate sandbox approval.
+// Never replay a completed apply. Only a clean base can accept an explicit resend.
 export async function verifyApply(
   e: BotEngine,
   a: Action,

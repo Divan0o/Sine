@@ -54,6 +54,10 @@ private struct Element {
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
       context: nil,
       eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+    if let isolated = window as? OffscreenWindow {
+      isolated.deliver(event, at: point)
+      return
+    }
     // Queue and dequeue in this process so NSApp.currentEvent matches the
     // mouse action. Direct NSWindow dispatch leaves the previous event there.
     NSApp.postEvent(event, atStart: true)
@@ -66,23 +70,83 @@ private struct Element {
     }
   }
   func click() {
+    // SwiftUI-only navigation controls require a key window for mouse
+    // dispatch. Use the node's own accessibility action only to reset the
+    // fixture, fold the pane or zoom. Task, track, gear and menu clicks
+    // always go through the real hit-tested mouse handlers.
+    if window is OffscreenWindow,
+      ["back", "collapse-conversation", "expand-conversation", "zoom-in", "zoom-out"].contains(id)
+    {
+      _ = read("accessibilityPerformPress")
+      return
+    }
     let point = center
     event(.leftMouseDown, at: point)
     event(.leftMouseUp, at: point)
   }
 }
 
+// Background measurements are process-local layouts, never screen timings.
+// Refuse even AppKit's implicit ordering and key-window promotion on mouse-down.
+@MainActor
+private final class OffscreenWindow: NSWindow {
+  // Replay visibility notifications without ordering a real window. Keep a
+  // separate check of AppKit's actual state for the entire test.
+  enum Visibility { case idle, minimized, covered }
+  private var simulation: Visibility?
+  var actuallyVisible: Bool { super.isVisible }
+  override var isVisible: Bool { simulation.map { $0 != .minimized } ?? super.isVisible }
+  override var isMiniaturized: Bool { simulation == .minimized }
+  override var occlusionState: NSWindow.OcclusionState { simulation == .idle ? [.visible] : [] }
+  func simulate(_ state: Visibility) {
+    simulation = state
+    NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self)
+  }
+
+  private weak var pressed: NSView?
+  func deliver(_ event: NSEvent, at point: NSPoint) {
+    guard let host = contentView else { return }
+    if event.type == .leftMouseDown {
+      pressed = host.hitTest(host.superview?.convert(point, from: nil) ?? point)
+      pressed?.mouseDown(with: event)
+    } else if event.type == .leftMouseUp {
+      pressed?.mouseUp(with: event)
+      pressed = nil
+    } else if event.type == .leftMouseDragged {
+      pressed?.mouseDragged(with: event)
+    }
+  }
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+  override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+    if place == .out { super.order(place, relativeTo: otherWin) }
+  }
+  override func orderFrontRegardless() {}
+  override func makeKeyAndOrderFront(_ sender: Any?) {}
+}
+
 @main @MainActor
 private final class CheckWorkbench: NSObject {
   let app = Workbench()
-  let window = WorkbenchWindow(
-    contentRect: NSRect(x: 0, y: 0, width: 1125, height: 740),
-    styleMask: [.titled, .miniaturizable, .resizable], backing: .buffered, defer: false)
+  let window: NSWindow = {
+    let rect = NSRect(x: 0, y: 0, width: 1125, height: 740)
+    let mask: NSWindow.StyleMask = [.titled, .miniaturizable, .resizable]
+    if CommandLine.arguments.contains("--foreground") {
+      return WorkbenchWindow(contentRect: rect, styleMask: mask, backing: .buffered, defer: false)
+    }
+    return OffscreenWindow(contentRect: rect, styleMask: mask, backing: .buffered, defer: false)
+  }()
   lazy var model = SineSession(app, skillStore: nil, libraryFile: URL(fileURLWithPath: "/dev/null"))
   var bots: BotSlice { model.botSlice }
   let args = CommandLine.arguments
+  var foreground: Bool { args.contains("--foreground") }
+  var background: Bool { !foreground }
   let jobs = Int(CommandLine.arguments.dropFirst().first ?? "") ?? 24
-  var count: Int { jobs == 5000 ? 20 : jobs == 500 ? 6 : 2 }
+  var count: Int {
+    if args.contains("--mixed") { return 11 }
+    if args.contains("--links1000") { return 12 }
+    return jobs == 5000 ? 20 : jobs == 500 ? 6 : 2
+  }
   var records = [DeskObject]()
   var tracks = [DeskObject]()
   var root: Element { Element(node: window.contentView!, window: window) }
@@ -177,6 +241,11 @@ private final class CheckWorkbench: NSObject {
     model.online = true
     refresh()
     bots.choose("B0")
+    if args.contains("--mixed") {
+      for i in 0..<count {
+        bots.layout.setTrackHeight(CGFloat([60, 90, 120, 180][i % 4]), for: "B\(i)")
+      }
+    }
   }
   // Default stress case passes every record into the native slice. --recent reproduces
   // the recent-32 projection for these terminal jobs and serves older rows by track.
@@ -184,8 +253,9 @@ private final class CheckWorkbench: NSObject {
   func refresh() {
     let projected = recent ? Array(records.prefix(32)) : records
     var routes = [DeskObject]()
-    if args.contains("--wires") {
-      for i in 0..<(min(records.count,500) - 1) {
+    if args.contains("--wires") || args.contains("--links1000") {
+      let limit = args.contains("--links1000") ? 1001 : 500
+      for i in 0..<(min(records.count,limit) - 1) {
         routes.append(["id":"wire-\(i)", "sourceId":"J\(i)", "targetId":"J\(i+1)",
           "sourceBot":"B\(i % count)", "targetBot":"B\((i+1) % count)",
           "status":records[i]["status"] as? String ?? "idle", "mode":i % 2 == 0 ? "auto" : "manual",
@@ -193,6 +263,20 @@ private final class CheckWorkbench: NSObject {
       }
     }
     bots.receive("botInbox", SineItem(["jobs": projected, "bots": tracks, "routes":routes]), model: model)
+  }
+  func backgroundIsolated() -> Bool {
+    guard background else { return true }
+    if NSApp.activationPolicy() != .prohibited || NSApp.isActive { return false }
+    guard let isolated = window as? OffscreenWindow, !isolated.actuallyVisible,
+      !window.isKeyWindow, !window.isMainWindow else { return false }
+    if NSApp.windows.contains(where: { $0 !== window && ($0.isVisible || $0.isKeyWindow || $0.isMainWindow) }) {
+      return false
+    }
+    if window.attachedSheet != nil { return false }
+    return true
+  }
+  private func frameMetric(_ foregroundName: String, _ offscreenName: String) -> String {
+    foreground ? foregroundName : offscreenName
   }
   func pump(until limit: Date) {
     repeat {
@@ -202,7 +286,7 @@ private final class CheckWorkbench: NSObject {
         {
           NSApp.sendEvent(event)
         }
-        NSApp.updateWindows()
+        if foreground { NSApp.updateWindows() }
       }
     } while Date() < limit
   }
@@ -212,17 +296,35 @@ private final class CheckWorkbench: NSObject {
     window.isRestorable = false
     window.isReleasedWhenClosed = false
     window.tabbingMode = .disallowed
-    window.center()
+    if foreground { window.center() }
     fixture()
     let host = NSHostingView(rootView: SineHome(model: model))
     host.sizingOptions = []
-    window.contentView = host
-    window.makeKeyAndOrderFront(nil)
-    window.orderFrontRegardless()
-    pump(until: Date().addingTimeInterval(0.5))
+    if foreground {
+      window.contentView = host
+      window.makeKeyAndOrderFront(nil)
+      window.orderFrontRegardless()
+      pump(until: Date().addingTimeInterval(0.5))
+    } else {
+      window.setContentSize(NSSize(width: 1125, height: 740))
+      host.frame = NSRect(origin: .zero, size: NSSize(width: 1125, height: 740))
+      window.contentView = host
+      host.layoutSubtreeIfNeeded()
+      CATransaction.flush()
+      pump(until: Date().addingTimeInterval(0.5))
+      if !backgroundIsolated() {
+        misses += 1
+        failures += 1
+      }
+    }
   }
   var failures = 0
   func idle() {
+    let isolated = window as? OffscreenWindow
+    if let isolated {
+      print("Simulated visibility, offscreen only")
+      isolated.simulate(.idle)
+    }
     let duration = args.contains("--smoke") ? 1.0 : 60.0
     func observe(_ name: String, _ condition: () -> Bool) {
       pump(until: Date().addingTimeInterval(1))
@@ -232,7 +334,7 @@ private final class CheckWorkbench: NSObject {
       let start = now()
       var invalid = 0
       repeat {
-        if !condition() { invalid += 1 }
+        if !condition() || !backgroundIsolated() { invalid += 1 }
         pump(until: Date().addingTimeInterval(0.1))
       } while now() - start < duration * 1000
       if invalid != 0 || ScopeView.frames != 0 || TaskWireController.frames != 0 { failures += 1 }
@@ -251,23 +353,33 @@ private final class CheckWorkbench: NSObject {
     print("running.frames", ScopeView.frames, "wireFrames",TaskWireController.frames)
     if args.contains("--wires") && TaskWireController.frames == 0 { failures += 1 }
     if ScopeView.frames == 0 { failures += 1 }
-    window.miniaturize(nil)
-    observe("miniaturized") { window.isMiniaturized }
-    window.deminiaturize(nil)
-    pump(until: Date().addingTimeInterval(1))
-    let cover = NSWindow(
-      contentRect: window.frame.insetBy(dx: -20, dy: -20), styleMask: .borderless,
-      backing: .buffered, defer: false)
-    cover.backgroundColor = .windowBackgroundColor
-    cover.isOpaque = true
-    cover.level = .floating
-    cover.hasShadow = false
-    cover.contentView = NSView(frame: cover.frame)
-    cover.contentView?.wantsLayer = true
-    cover.contentView?.layer?.backgroundColor = NSColor.gray.cgColor
-    cover.orderFrontRegardless()
-    observe("occluded") { !visible() && window.isVisible && !window.isMiniaturized }
-    cover.orderOut(nil)
+    if let isolated {
+      isolated.simulate(.minimized)
+      observe("miniaturized") { window.isMiniaturized }
+      isolated.simulate(.idle)
+      pump(until: Date().addingTimeInterval(1))
+      isolated.simulate(.covered)
+      observe("occluded") { !visible() && window.isVisible && !window.isMiniaturized }
+      isolated.simulate(.idle)
+    } else {
+      window.miniaturize(nil)
+      observe("miniaturized") { window.isMiniaturized }
+      window.deminiaturize(nil)
+      pump(until: Date().addingTimeInterval(1))
+      let cover = NSWindow(
+        contentRect: window.frame.insetBy(dx: -20, dy: -20), styleMask: .borderless,
+        backing: .buffered, defer: false)
+      cover.backgroundColor = .windowBackgroundColor
+      cover.isOpaque = true
+      cover.level = .floating
+      cover.hasShadow = false
+      cover.contentView = NSView(frame: cover.frame)
+      cover.contentView?.wantsLayer = true
+      cover.contentView?.layer?.backgroundColor = NSColor.gray.cgColor
+      cover.orderFrontRegardless()
+      observe("occluded") { !visible() && window.isVisible && !window.isMiniaturized }
+      cover.orderOut(nil)
+    }
     // SwiftUI exposes the system value as read-only. Override only this test hosting tree.
     let host = NSHostingView(
       rootView: SineHome(model: model).environment(\._accessibilityReduceMotion, true))
@@ -306,8 +418,11 @@ private final class CheckWorkbench: NSObject {
   func report(_ scenario: String) {
     heartbeat()
     var result: DeskObject = [
-      "scenario": scenario, "jobs": jobs, "bots": count,
-      "inboxJobs": recent ? min(32, jobs) : jobs, "trackPageReads": trackPageReads,
+      "scenario": scenario, "mode": foreground ? "foreground" : "background",
+      "visibleFrames": foreground, "offscreenTiming": !foreground,
+      "activationPolicy": NSApp.activationPolicy().rawValue,
+      "jobs": jobs, "bots": count,
+      "inboxJobs": recent ? min(32, jobs) : jobs, "trackPageReads": trackPageReads, "routes": bots.routes.count,
       "misses": misses, "mainGapMs": maxGap, "mainOver100": over100, "samples": samples,
     ]
     var summary = [String: DeskObject]()
@@ -322,19 +437,28 @@ private final class CheckWorkbench: NSObject {
       if let p95 = summary[key]?["p95"] as? Double, p95 > limit { exceeded.append(key) }
     }
     if ["task", "bot", "slow", "stream"].contains(scenario) {
-      check("highlightDisplay", 50)
-      check("historyDisplay", 100)
+      check(frameMetric("highlightDisplay", "highlightOffscreen"), 50)
+      check(frameMetric("historyDisplay", "historyOffscreen"), 100)
     }
-    if scenario == "settings" || scenario == "rapid" {
-      check("gearMenuDisplay", 50)
-      check("settingsDisplay", 100)
+    if ["settings", "settingsPage", "rapid"].contains(scenario) {
+      check(frameMetric("gearMenuDisplay", "gearMenuOffscreen"), 50)
+      check(frameMetric("settingsDisplay", "settingsOffscreen"), 100)
     }
-    if scenario == "collapsed" { check("collapsedSwitch", 50) }
-    if scenario == "dense" { check("denseHistory", 100) }
+    if scenario == "collapsed" {
+      check(frameMetric("collapsedSwitch", "collapsedSwitchOffscreen"), 50)
+    }
+    if scenario == "dense" {
+      check(frameMetric("denseHistory", "denseHistoryOffscreen"), 100)
+    }
     if ["scroll", "zoom", "drag", "height", "order"].contains(scenario) {
-      check("displayInterval", 16.7)
+      check(frameMetric("displayInterval", "offscreenFlush"), 16.7)
       if over100 > 0 { exceeded.append("mainOver100") }
     }
+    if !backgroundIsolated() {
+      misses += 1
+      exceeded.append("backgroundIsolation")
+    }
+    result["misses"] = misses
     result["exceeded"] = exceeded
     if !exceeded.isEmpty && args.contains("--strict") { failures += 1 }
     let bytes = try! JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
@@ -357,15 +481,29 @@ private final class CheckWorkbench: NSObject {
     return true
   }
   func nextDisplay() -> Bool {
+    guard foreground else { return false }
     let start = tick
     return wait(2.5) { tick != start && self.window.occlusionState.contains(.visible) }
+  }
+  func settleFrame() -> Bool {
+    if foreground { return nextDisplay() }
+    let start = now()
+    pump(until: Date().addingTimeInterval(0.001))
+    window.contentView?.layoutSubtreeIfNeeded()
+    CATransaction.flush()
+    add("offscreenSettle", now() - start)
+    guard backgroundIsolated() else {
+      misses += 1
+      return false
+    }
+    return true
   }
   func layout() {
     let start = now()
     window.contentView?.layoutSubtreeIfNeeded()
-    window.displayIfNeeded()
+    if foreground { window.displayIfNeeded() }
     CATransaction.flush()
-    add("layoutFlush", now() - start)
+    add(foreground ? "layoutFlush" : "offscreenLayoutFlush", now() - start)
   }
   func task(_ index: Int) -> Element? {
     // AppKit can expose an NSButtonCell as the AX child while the identifier
@@ -388,9 +526,12 @@ private final class CheckWorkbench: NSObject {
     root.find { baseline ? $0.value == "Track-\(index)" : $0.id == "bot-B\(index)" }
   }
   private func startInactive() {
-    NSApp.deactivate()
-    if !wait(for: { !self.window.isKeyWindow }) { misses += 1 }
-    add("startsInactive", window.isKeyWindow ? 0 : 1)
+    if foreground { NSApp.deactivate() }
+    let inactive: () -> Bool = {
+      self.foreground ? !self.window.isKeyWindow : (!self.window.isKeyWindow && !NSApp.isActive)
+    }
+    if !wait(for: inactive) { misses += 1 }
+    add("startsInactive", inactive() ? 1 : 0)
   }
   func selection(_ scenario: String, bot: Bool = false) {
     if bot && args.contains("--inactive-title") { startInactive() }
@@ -434,7 +575,7 @@ private final class CheckWorkbench: NSObject {
       }
       add("eventSelection", now() - start)
       layout()
-      guard nextDisplay(), correct() else {
+      guard settleFrame(), correct() else {
         misses += 1
         return true
       }
@@ -443,24 +584,35 @@ private final class CheckWorkbench: NSObject {
         baseline
         ? root.pane { $0.label == (bot ? "Track-\(index)" : "S-\(index)") } != nil
         : (bot ? track(index) : task(index))?.selected == true
-      if marker { add(baseline ? "headerDisplay" : "highlightDisplay", shown) } else { misses += 1 }
+      if marker {
+        add(
+          frameMetric(
+            baseline ? "headerDisplay" : "highlightDisplay",
+            baseline ? "headerOffscreen" : "highlightOffscreen"), shown)
+      } else {
+        misses += 1
+      }
       if !bot && !slow {
         let summary = root.pane { $0.value == "Summary-\(index)" }
-        if summary != nil { add("summaryDisplay", shown) } else { misses += 1 }
+        if summary != nil {
+          add(frameMetric("summaryDisplay", "summaryOffscreen"), shown)
+        } else {
+          misses += 1
+        }
         if root.pane({ $0.value.hasPrefix("History-") && $0.value != "History-\(index)" }) != nil {
           misses += 1
         }
         var history = shown
         if root.pane({ $0.value == "History-\(index)" }) == nil {
           _ = wait { outstanding == 0 }
-          guard nextDisplay() else {
+          guard settleFrame() else {
             misses += 1
             return true
           }
           history = now() - start
         }
         if root.pane({ $0.value == "History-\(index)" }) != nil {
-          add("historyDisplay", history)
+          add(frameMetric("historyDisplay", "historyOffscreen"), history)
         } else {
           misses += 1
         }
@@ -499,13 +651,13 @@ private final class CheckWorkbench: NSObject {
     records[1]["previousId"] = ""
     records[1]["attempt"] = 1
     refresh()
-    guard nextDisplay(), let button = task(1) else {
+    guard settleFrame(), let button = task(1) else {
       misses += 1
       report("preview")
       return
     }
     button.click()
-    guard wait(for: { bots.target == "J1" }), nextDisplay() else {
+    guard wait(for: { bots.target == "J1" }), settleFrame() else {
       misses += 1
       report("preview")
       return
@@ -525,12 +677,12 @@ private final class CheckWorkbench: NSObject {
       }
       var seen = false
       repeat {
-        guard nextDisplay() else { break }
+        guard settleFrame() else { break }
         seen = root.pane({ $0.value == text }) != nil
       } while !seen && now() - start < 500
       if seen {
         updates += 1
-        add("previewDisplay", now() - start)
+        add(frameMetric("previewDisplay", "previewOffscreen"), now() - start)
       } else {
         misses += 1
       }
@@ -540,10 +692,10 @@ private final class CheckWorkbench: NSObject {
     records[1] = original
     let start = now()
     refresh()
-    if nextDisplay(), root.pane({ $0.value == "Summary-1" }) != nil,
+    if settleFrame(), root.pane({ $0.value == "Summary-1" }) != nil,
       root.pane({ $0.value.hasPrefix("Progress-") }) == nil
     {
-      add("terminalDisplay", now() - start)
+      add(frameMetric("terminalDisplay", "terminalOffscreen"), now() - start)
     } else {
       misses += 1
     }
@@ -552,13 +704,19 @@ private final class CheckWorkbench: NSObject {
     report("preview")
   }
   func menuOption() -> Element? {
-    // A native popover can own a separate AppKit window.
-    for popup in NSApp.windows where popup.isVisible && popup !== window {
-      if let view = popup.contentView,
-        let option = Element(node: view, window: popup).find({ $0.id == "settings" && $0.enabled })
-      {
-        return option
+    if foreground {
+      // A native popover can own a separate AppKit window.
+      for popup in NSApp.windows where popup.isVisible && popup !== window {
+        if let view = popup.contentView,
+          let option = Element(node: view, window: popup).find({ $0.id == "settings" && $0.enabled })
+        {
+          return option
+        }
       }
+    } else if NSApp.windows.contains(where: { $0.isVisible && $0 !== window }) {
+      // Background QA expects an inline gear menu inside the host view with no popup window.
+      misses += 1
+      return nil
     }
     return root.find({ $0.id == "settings" && $0.enabled })
   }
@@ -590,7 +748,7 @@ private final class CheckWorkbench: NSObject {
     let lookup = now()
     let point = gear.center
     if delay != nil {
-      guard nextDisplay() else { return false }
+      guard settleFrame() else { return false }
       add("locateGearAndLayout", now() - lookup)
     }
     var start = delay == nil ? lookup : now()
@@ -599,18 +757,22 @@ private final class CheckWorkbench: NSObject {
     if !baseline {
       var option: Element?
       repeat {
-        guard nextDisplay() else { break }
+        guard settleFrame() else { break }
         option = menuOption()
       } while option == nil && now() - start < 1000
       guard let option else {
         return false
       }
-      add("gearMenuDisplay", now() - start)
+      add(frameMetric("gearMenuDisplay", "gearMenuOffscreen"), now() - start)
       if let delay {
         let remaining = Double(delay) - (now() - start)
         let source = gear.window.convertPoint(toScreen: gear.center)
         let firstRow = option.window.convertPoint(toScreen: option.center)
-        guard remaining > 0, option.window.isVisible,
+        let menuPlaced =
+          foreground
+          ? option.window.isVisible
+          : (option.window === window && backgroundIsolated())
+        guard remaining > 0, menuPlaced,
           abs(source.y - firstRow.y) < 3 * gear.rect.height
         else { return false }
         pump(until: Date().addingTimeInterval(remaining / 1000))
@@ -619,9 +781,27 @@ private final class CheckWorkbench: NSObject {
       start = now()
       option.click()
     }
+    return finishSettings(start)
+  }
+
+  // Compare the same page transition on revisions whose original popover
+  // cannot be opened in the background. This is NOT a menu click test.
+  func pageTransition() {
+    for _ in 0..<n {
+      let ok = autoreleasepool {
+        let start = now()
+        bots.settingsPage = "通用"
+        return finishSettings(start)
+      }
+      if !ok { misses += 1; break }
+    }
+    report("settingsPage")
+  }
+
+  private func finishSettings(_ start: Double) -> Bool {
     var back: Element?
     repeat {
-      guard nextDisplay() else { break }
+      guard settleFrame() else { break }
       let view: Element
       if baseline {
         guard let sheet = window.attachedSheet, let content = sheet.contentView else { continue }
@@ -633,11 +813,14 @@ private final class CheckWorkbench: NSObject {
       back = view.find { (baseline ? $0.label == "关闭" : $0.id == "back") && $0.enabled }
     } while back == nil && now() - start < 2500
     guard let back, baseline || bots.settingsPage == "通用" else { return false }
-    add(baseline ? "gearSheetDisplay" : "settingsDisplay", now() - start)
+    add(
+      frameMetric(
+        baseline ? "gearSheetDisplay" : "settingsDisplay",
+        baseline ? "gearSheetOffscreen" : "settingsOffscreen"), now() - start)
     back.click()
     guard wait(2.5, for: {
       window.attachedSheet == nil && model.panel == nil && (baseline || bots.settingsPage == nil)
-    }), nextDisplay()
+    }), settleFrame(), backgroundIsolated()
     else { return false }
     return true
   }
@@ -646,31 +829,31 @@ private final class CheckWorkbench: NSObject {
     for index in [0, 1] {
       guard let clip = task(index) else { return false }
       clip.click()
-      guard wait(for: { bots.history.last?.id == "J\(index)" }), nextDisplay() else { return false }
+      guard wait(for: { bots.history.last?.id == "J\(index)" }), settleFrame() else { return false }
     }
     guard let hide = root.pane({ $0.id == "collapse-conversation" }) else { return false }
     hide.click()
-    guard wait(for: { bots.layout.collapsed }), nextDisplay() else { return false }
+    guard wait(for: { bots.layout.collapsed }), settleFrame() else { return false }
     for step in 0..<n {
       let index = step % 2
       guard let header = track(index) else { return false }
       let start = now()
       header.click()
-      guard nextDisplay(), bots.selectedBot == "B\(index)", bots.target == "J\(index)",
+      guard settleFrame(), bots.selectedBot == "B\(index)", bots.target == "J\(index)",
         bots.layout.collapsed, root.find({ $0.id == "expand-conversation" }) != nil
       else { return false }
-      add("collapsedSwitch", now() - start)
+      add(frameMetric("collapsedSwitch", "collapsedSwitchOffscreen"), now() - start)
     }
     guard let expand = root.find({ $0.id == "expand-conversation" }) else { return false }
     expand.click()
-    guard nextDisplay(), !bots.layout.collapsed,
+    guard settleFrame(), !bots.layout.collapsed,
       root.pane({ $0.value == "History-1" }) != nil,
       let hideAgain = root.pane({ $0.id == "collapse-conversation" })
     else { return false }
     hideAgain.click()
-    guard nextDisplay(), bots.layout.collapsed, let clip = task(0) else { return false }
+    guard settleFrame(), bots.layout.collapsed, let clip = task(0) else { return false }
     clip.click()
-    return nextDisplay() && !bots.layout.collapsed && bots.target == "J0"
+    return settleFrame() && !bots.layout.collapsed && bots.target == "J0"
       && root.pane({ $0.value == "History-0" }) != nil
   }
   // Inspect the real recycled buttons, not off-screen accessibility nodes.
@@ -708,7 +891,7 @@ private final class CheckWorkbench: NSObject {
       let index = expected[column]
       let target = "task-J\(index)"
       guard wait(for: { self.clips(lane).contains { $0.accessibilityIdentifier() == target } }),
-        nextDisplay()
+        settleFrame()
       else { return false }
       let row = clips(lane)
       guard let slot = row.firstIndex(where: { $0.accessibilityIdentifier() == target }),
@@ -731,11 +914,11 @@ private final class CheckWorkbench: NSObject {
       let start = now()
       clip.click()
       guard wait(for: { bots.target == "J\(index)" && bots.selectedBot == bot }),
-        nextDisplay(), clip.selected,
+        settleFrame(), clip.selected,
         wait(for: { self.root.pane { $0.value == "History-\(index)" } != nil }),
         root.pane({ $0.value == "Summary-\(index)" }) != nil
       else { return false }
-      add("denseHistory", now() - start)
+      add(frameMetric("denseHistory", "denseHistoryOffscreen"), now() - start)
     }
     return true
   }
@@ -764,7 +947,7 @@ private final class CheckWorkbench: NSObject {
       let y = min(visible.minY + visible.height * 0.75, doc.frame.height - visible.height)
       guard y > visible.minY else { return false }
       doc.scroll(NSPoint(x: 0, y: y))
-      guard nextDisplay(), nextDisplay() else { return false }
+      guard settleFrame(), settleFrame() else { return false }
     }
     return false
   }
@@ -829,7 +1012,11 @@ private final class CheckWorkbench: NSObject {
     let down = NSEvent.mouseEvent(with: .leftMouseDown, location: reset.center, modifierFlags: [],
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
       eventNumber: 3, clickCount: 2, pressure: 1)!
-    window.sendEvent(down)
+    if let isolated = window as? OffscreenWindow {
+      isolated.deliver(down, at: reset.center)
+    } else {
+      window.sendEvent(down)
+    }
     reset.event(.leftMouseUp, at: reset.center)
     layout()
     verify(bots.layout.trackHeight(for: "B0") == 60 && orderCommits == orderStart, "reset")
@@ -843,6 +1030,197 @@ private final class CheckWorkbench: NSObject {
     layout()
     verify(move("B0", 0) && wait(for: { self.orderCommits == orderStart + 2 })
       && bots.tracks(solo: "").map(\.id) == original, "moveUp")
+  }
+
+  func checkWires() {
+    defer { report("wires") }
+    func verify(_ condition: Bool, _ name: String) {
+      if !condition { misses += 1; print("FAIL", name) }
+      add(name, condition ? 1 : 0)
+    }
+    let savedPost = model.post
+    let savedTracks = tracks
+    defer {
+      model.post = savedPost
+      tracks = savedTracks
+      bots.collaborationOpen = false
+      bots.projectsOpen = false
+      refresh()
+    }
+
+    // Add a retired gemini track to verify retired source blocking.
+    let retiredTrack: DeskObject = [
+      "id": "B_RET", "name": "Retired", "status": "active", "model": "legacy",
+      "provider": "gemini", "generation": 1, "ui_synth_json": ["waveform": "sine", "color": "#58D6AB"],
+    ]
+    tracks.append(retiredTrack)
+
+    let triggerRoute = SineItem([
+      "id": "edge-trig-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "autoSubmit": true, "status": "active", "revision": 3, "pending": 1,
+    ])
+    let retiredTrigger = SineItem([
+      "id": "edge-trig-ret", "sourceId": "J_RET", "targetId": "J1",
+      "sourceBot": "B_RET", "targetBot": "B1", "sourceShort": "S-R", "targetShort": "S-1",
+      "mode": "manual", "autoSubmit": false, "status": "active", "revision": 1, "pending": 0,
+    ])
+    let projectRoute = SineItem([
+      "id": "edge-proj-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "projectId": "PROJ-1", "status": "active", "revision": 2,
+    ])
+    let refRouteA = SineItem([
+      "id": "edge-ref-a", "sourceId": "J0", "targetId": "J1", "sourceJobId": "J0", "targetJobId": "J_REF_A",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-RA",
+      "mode": "reference", "status": "completed", "revision": 1,
+    ])
+    let refRouteB = SineItem([
+      "id": "edge-ref-b", "sourceId": "J0", "targetId": "J1", "sourceJobId": "J0", "targetJobId": "J_REF_B",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "reference", "status": "completed", "revision": 1,
+    ])
+    let removedRoute = SineItem([
+      "id": "edge-rem-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "status": "removed", "revision": 4,
+    ])
+    let revokedRoute = SineItem([
+      "id": "edge-rev-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "status": "revoked", "revision": 5,
+    ])
+
+    // 1. Typed classification
+    verify(BotSlice.routeKind(triggerRoute) == .trigger, "kindTrigger")
+    verify(BotSlice.routeKind(refRouteA) == .reference, "kindReference")
+    verify(BotSlice.routeKind(projectRoute) == .project, "kindProject")
+    verify(BotSlice.routeKind(removedRoute) == .revoked, "kindRemoved")
+    verify(BotSlice.routeKind(revokedRoute) == .revoked, "kindRevoked")
+
+    // Inject routes into live projection.
+    bots.receive("botInbox", SineItem([
+      "jobs": records, "bots": tracks,
+      "routes": [triggerRoute.raw, retiredTrigger.raw, projectRoute.raw, refRouteA.raw, refRouteB.raw, removedRoute.raw],
+    ]), model: model)
+
+    // 2. Retired source blocking
+    verify(bots.isBotRetired("B_RET"), "retiredDetected")
+    verify(!bots.isBotRetired("B0"), "activeNotRetired")
+    verify(!bots.canEditTriggerRoute(retiredTrigger), "retiredTriggerEditBlocked")
+    verify(bots.canEditTriggerRoute(triggerRoute), "activeTriggerEditAllowed")
+
+    let controller = TaskWireController()
+    controller.configure(
+      model: model, bots: bots, routes: bots.routes, selectedJobId: "J0",
+      botOrderIds: tracks.compactMap { $0["id"] as? String },
+      windowActive: true, reduceMotion: false, tint: .controlAccentColor, isFiltering: false
+    )
+    verify(!controller.isActiveSourceBot("B_RET"), "dragBlocksRetiredSource")
+    verify(controller.isActiveSourceBot("B0"), "dragAllowsActiveSource")
+
+    // 3. Trigger inspection preserves exact edge ID & revision
+    bots.inspectRoute(model, route: triggerRoute, action: .inspect)
+    verify(
+      bots.collaborationOpen && !bots.projectsOpen
+        && bots.inspectedRoute?.kind == .trigger
+        && bots.inspectedRoute?.edgeId == "edge-trig-1"
+        && bots.inspectedRoute?.revision == 3
+        && bots.formEdgeId == "edge-trig-1"
+        && bots.formEdgeRevision == 3
+        && bots.formSource == "J0"
+        && bots.formTarget == "J1",
+      "triggerInspectExact"
+    )
+
+    // 4. Project edge routes read-only to ProjectPanel; never opens trigger editor
+    for action: BotSlice.WireInspectAction in [.inspect, .edit, .remove] {
+      bots.inspectRoute(model, route: projectRoute, action: action)
+      verify(
+        bots.projectsOpen && bots.projectRoot == "PROJ-1" && !bots.collaborationOpen,
+        "projectRouteReadOnly_\(action.rawValue)"
+      )
+    }
+
+    // 5. Reference openClip + rapid click A->B drops late response for A
+    var heldRefRequestId = ""
+    model.post = { payload in
+      let req = SineItem(payload)
+      if req["method"] == "jobs.get" && req["jobId"] == "J_REF_A" {
+        heldRefRequestId = req["requestId"]
+        return true
+      }
+      return savedPost?(payload) ?? false
+    }
+    bots.projectsOpen = false
+    bots.choose("B0")
+    bots.target = "J0"
+    bots.inspectRoute(model, route: refRouteA, action: .inspect)
+    verify(!bots.collaborationOpen && bots.target == "J_REF_A" && !heldRefRequestId.isEmpty, "refAOpenedRawId")
+    // Rapidly click reference B before A resolves.
+    bots.inspectRoute(model, route: refRouteB, action: .inspect)
+    let targetAfterB = bots.target
+    verify(targetAfterB == "J_REF_B" && bots.executionId(for: targetAfterB) == "J_REF_B", "exactRoundHistory")
+    // Deliver stale late response for A.
+    bots.receive("botResult", SineItem([
+      "requestId": heldRefRequestId,
+      "detail": ["job": ["id": "J_REF_A", "botId": "B1", "status": "completed", "shortId": "S-RA"]],
+    ]), model: model)
+    verify(
+      bots.target == targetAfterB && bots.inspectedRoute?.edgeId == "edge-ref-b",
+      "refStaleResponseDropped"
+    )
+
+    // 6. Revoked edge inspection stays revoked
+    bots.inspectRoute(model, route: removedRoute, action: .edit)
+    verify(bots.inspectedRoute?.kind == .revoked && bots.formRouteAction == .inspect, "revokedReadOnly")
+
+    // 7. Context menus respect typed permissions
+    let projMenu = controller.makeContextMenu(for: projectRoute)
+    let projTitles = projMenu.items.map(\.title)
+    verify(
+      projTitles.contains("打开项目与步骤")
+        && !projTitles.contains(where: { $0.contains("编辑") || $0.contains("断开") || $0.contains("移除") || $0.contains("提交") }),
+      "projectMenuReadOnly"
+    )
+    let refMenu = controller.makeContextMenu(for: refRouteB)
+    let refTitles = refMenu.items.map(\.title)
+    verify(
+      refTitles.contains("查看目标历史") && refTitles.contains("解除引用…")
+        && !refTitles.contains(where: { $0.contains("编辑") }),
+      "referenceMenuTyped"
+    )
+    let retMenu = controller.makeContextMenu(for: retiredTrigger)
+    let retEdit = retMenu.items.first(where: { $0.title == "编辑连线…" })
+    let retDisconnect = retMenu.items.first(where: { $0.title == "断开连线…" })
+    verify(retEdit?.isEnabled == false && retDisconnect?.isEnabled == true, "retiredMenuEditDisabledDisconnectEnabled")
+    let trigMenu = controller.makeContextMenu(for: triggerRoute)
+    let trigEdit = trigMenu.items.first(where: { $0.title == "编辑连线…" })
+    let trigTitles = trigMenu.items.map(\.title).joined(separator: " ")
+    verify(
+      trigEdit?.isEnabled == true && trigTitles.contains("自动提交") && (trigTitles.contains("自动接收") || trigTitles.contains("ARM")),
+      "triggerMenuSeparated"
+    )
+
+    // 8. Cross-track backward routing avoids bottom 8pt resize strips across heights
+    for (hA, hB) in [(CGFloat(60), CGFloat(60)), (100, 60), (140, 60), (180, 120)] {
+      let topLane = NSRect(x: 0, y: 0, width: 800, height: hA)
+      let botLane = NSRect(x: 0, y: hA + 8, width: 800, height: hB)
+      let strips = [
+        NSRect(x: 0, y: topLane.maxY - 8, width: 800, height: 8),
+        NSRect(x: 0, y: botLane.maxY - 8, width: 800, height: 8),
+      ]
+      let down = TaskWireController.safeBackwardMidY(srcLane: topLane, dstLane: botLane, resizeStrips: strips)
+      let up = TaskWireController.safeBackwardMidY(srcLane: botLane, dstLane: topLane, resizeStrips: strips)
+      let downClear = down.avoidedAll && strips.allSatisfy { down.y < $0.minY || down.y > $0.maxY }
+      let upClear = up.avoidedAll && strips.allSatisfy { up.y < $0.minY || up.y > $0.maxY }
+      verify(downClear && upClear, "avoidStrip_\(Int(hA))x\(Int(hB))")
+    }
+
+    // 9. Reference/idle routes do not animate
+    TaskWireController.frames = 0
+    pump(until: Date().addingTimeInterval(0.2))
+    verify(TaskWireController.frames == 0, "idleWireNoFrames")
   }
 
   func gesture(_ name: String) {
@@ -905,12 +1283,12 @@ private final class CheckWorkbench: NSObject {
       let start = now()
       action()
       layout()
-      add("eventFlush", now() - start)
-      guard nextDisplay() else {
+      add(foreground ? "eventFlush" : "offscreenFlush", now() - start)
+      guard settleFrame() else {
         misses += 1
         break
       }
-      add("displayInterval", tickSpacing)
+      if foreground { add("displayInterval", tickSpacing) }
       if !changed() { misses += 1 }
     }
     report(name)
@@ -919,6 +1297,11 @@ private final class CheckWorkbench: NSObject {
   // row was not invalidated. Probe the actual Sine hosting view separately, so
   // bitmap readback never enters the interaction timings. No desktop pixels.
   func paint() {
+    guard foreground else {
+      misses += 1
+      report("paint")
+      return
+    }
     guard let host = window.contentView, let first = task(0), let second = task(count)
     else {
       misses += 1
@@ -961,6 +1344,10 @@ private final class CheckWorkbench: NSObject {
   }
   // Diagnostic only. Both targets belong to this isolated synthetic-data QA process.
   func compareFocus() {
+    guard foreground else {
+      failures += 1
+      return
+    }
     let aux = NSWindow(
       contentRect: NSRect(
         x: window.frame.minX + 35, y: window.frame.minY + 20, width: 120, height: 70),
@@ -1046,26 +1433,41 @@ private final class CheckWorkbench: NSObject {
     // Window-linked timestamps report display cadence, not GPU work duration.
     // A heartbeat gap measures main-run-loop unavailability, including modal tracking.
 
-    let link = window.displayLink(target: self, selector: #selector(display(_:)))
-    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-    link.add(to: .main, forMode: .common)
+    var link: CADisplayLink?
+    if foreground {
+      let displayLink = window.displayLink(target: self, selector: #selector(display(_:)))
+      displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+      displayLink.add(to: .main, forMode: .common)
+      link = displayLink
+    }
     let timer = Timer(
       timeInterval: 0.002, target: self, selector: #selector(heartbeat), userInfo: nil,
       repeats: true)
     RunLoop.main.add(timer, forMode: .common)
     defer {
-      link.invalidate()
+      link?.invalidate()
       timer.invalidate()
     }
-    guard nextDisplay(), nextDisplay() else {
-      misses += 1
-      report("noDisplay")
-      return
+    if foreground {
+      guard nextDisplay(), nextDisplay() else {
+        misses += 1
+        report("noDisplay")
+        return
+      }
+      add("displayInterval", tickSpacing)
+      add("screenMaxHz", Double(window.screen?.maximumFramesPerSecond ?? 0))
+      if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
+      report("display")
+    } else {
+      layout()
+      guard settleFrame(), settleFrame() else {
+        misses += 1
+        report("offscreenSetupFailed")
+        return
+      }
+      if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
+      report("offscreenSetup")
     }
-    add("displayInterval", tickSpacing)
-    add("screenMaxHz", Double(window.screen?.maximumFramesPerSecond ?? 0))
-    if recent && !baseline && !wait(2.5, for: { trackPageReads > 0 }) { misses += 1 }
-    report("display")
     if args.contains("--retention") {
       func resident(_ label: String) {
         var info = mach_task_basic_info()
@@ -1088,9 +1490,9 @@ private final class CheckWorkbench: NSObject {
       for _ in 0..<30 {
         autoreleasepool {
           bots.openProject(model)
-          if !nextDisplay() { misses += 1 }
+          if !settleFrame() { misses += 1 }
           bots.projectsOpen = false
-          if !nextDisplay() { misses += 1 }
+          if !settleFrame() { misses += 1 }
         }
       }
       if !bots.projectRoot.isEmpty || !bots.projectDetail.id.isEmpty { misses += 1 }
@@ -1107,6 +1509,10 @@ private final class CheckWorkbench: NSObject {
       return
     }
     if args.contains("--focus") {
+      guard foreground else {
+        failures += 1
+        return
+      }
       // An accessory app may have a visible window without keyboard focus.
       // Start the 300 drags only after AppKit has activated this QA process.
       NSApp.activate(ignoringOtherApps: true)
@@ -1122,14 +1528,17 @@ private final class CheckWorkbench: NSObject {
     var ran = false
     for scenario in [
       "firstTask", "task", "bot", "slow", "stream", "settings", "scroll", "zoom", "drag", "preview",
-      "paint", "rapid", "collapsed", "dense", "height", "order", "boundaries",
+      "paint", "rapid", "collapsed", "dense", "height", "order", "boundaries", "wires", "settingsPage",
     ] {
       // These tests need an untouched viewport. Run in a fresh process with --only.
-      if ["rapid", "collapsed", "dense","height","order","boundaries"].contains(scenario) && !args.contains("--only") { continue }
-      if baseline && ["zoom", "drag", "paint"].contains(scenario) { continue }
+      if ["rapid", "collapsed", "dense", "height", "order", "boundaries", "wires", "settingsPage"].contains(scenario) && !args.contains("--only") { continue }
+      if baseline && ["zoom", "drag", "paint", "settingsPage"].contains(scenario) { continue }
+      if !foreground && scenario == "paint" && !args.contains("--only") { continue }
       if args.contains("--only") && !args.contains(scenario) { continue }
       ran = true
       switch scenario {
+      case "settingsPage": pageTransition()
+      case "wires": checkWires()
       case "dense":
         if !denseTracks() { misses += 1 }
         report(scenario)
@@ -1158,6 +1567,7 @@ private final class CheckWorkbench: NSObject {
       child.executableURL = URL(fileURLWithPath: args[0])
       child.arguments =
         [String(jobs), "--only", "firstTask"]
+        + (foreground ? ["--foreground"] : [])
         + (baseline ? ["--baseline"] : []) + (recent ? ["--recent"] : [])
       child.standardOutput = output
       try child.run()
@@ -1166,6 +1576,8 @@ private final class CheckWorkbench: NSObject {
       guard child.terminationStatus == 0, let row = bytes.split(separator: 10).last,
         let sample = try JSONSerialization.jsonObject(with: Data(row)) as? DeskObject,
         sample["scenario"] as? String == "firstTask",
+        sample["visibleFrames"] as? Bool == foreground,
+        sample["offscreenTiming"] as? Bool == !foreground,
         let values = sample["samples"] as? [String: [Double]],
         values["eventSelection"]?.count == 1,
         let gap = sample["mainGapMs"] as? Double, let stalls = sample["mainOver100"] as? Int
@@ -1180,11 +1592,27 @@ private final class CheckWorkbench: NSObject {
     report("coldProcessFirstTask")
   }
   static func main() throws {
-    guard let raw = CommandLine.arguments.dropFirst().first, ["24", "500", "5000"].contains(raw),
-      !CommandLine.arguments.contains("--idle") || raw == "500"
+    let arguments = CommandLine.arguments
+    let foreground = arguments.contains("--foreground")
+    let requestedOnly = arguments.contains("--only")
+    let requiresForeground =
+      arguments.contains("--idle")
+      || arguments.contains("--focus")
+      || arguments.contains("--baseline")
+      || (requestedOnly && arguments.dropFirst().contains("paint"))
+    guard let raw = arguments.dropFirst().first, ["24", "500", "5000"].contains(raw),
+      !arguments.contains("--idle") || raw == "500",
+      !arguments.contains("--simulate-idle") || (raw == "500" && !foreground)
     else { exit(64) }
+    if !foreground && requiresForeground {
+      FileHandle.standardError.write(
+        Data("此场景需要可见窗口，后台模式已拒绝运行。\n".utf8))
+      exit(64)
+    }
     let application = NSApplication.shared
-    application.setActivationPolicy(.accessory)
+    let policy: NSApplication.ActivationPolicy = foreground ? .accessory : .prohibited
+    if application.activationPolicy() != policy { application.setActivationPolicy(policy) }
+    guard application.activationPolicy() == policy else { exit(1) }
     application.finishLaunching()
     // Enable the local SwiftUI accessors in this test process only. No global AX requests.
     application.accessibilitySetValue(
@@ -1195,7 +1623,7 @@ private final class CheckWorkbench: NSObject {
       exit(bench.failures == 0 ? 0 : 1)
     }
     bench.setup()
-    if bench.args.contains("--idle") {
+    if bench.args.contains("--idle") || bench.args.contains("--simulate-idle") {
       bench.idle()
       exit(bench.failures == 0 ? 0 : 1)
     }

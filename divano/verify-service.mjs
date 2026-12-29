@@ -1031,6 +1031,63 @@ async function verifyStartup(hasCodex, hasAgy) {
         "PASS isolated Worktree, Seatbelt build, checkpoint diff and L2 fast-forward via packaged RPC",
       );
       await verifyBotCascade({ bot, home, repo, coder, inbox });
+
+      // Only the synthetic service home above. Never launch a workbench relay
+      // against the operator's account or the installed application.
+      const manage = async (op, data = {}) =>
+        (await botResult("workbench.manage", { managementOp: op, data: JSON.stringify(data) }))
+          .management;
+      assert.deepEqual(await manage("status"), { enabled: false, sessions: [], requests: [] });
+      const dedicated = await bot("workbench.create", {
+        ...creation,
+        key: crypto.randomUUID(),
+        name: "隔离预览",
+      });
+      const cardOwner = { botId: dedicated, generation: 1 };
+      const card = await bot("workbench.createCard", {
+        ...cardOwner,
+        key: crypto.randomUUID(),
+        kind: "manual",
+        label: "仅建卡",
+        instruction: "任务目标",
+      });
+      await bot("workbench.updateCard", {
+        ...cardOwner,
+        cardId: card,
+        cardVersion: 1,
+        label: "新标题",
+        instruction: "只读任务",
+      });
+      const lane = (await botResult("workbench.track", { botId: dedicated })).track.jobs;
+      assert.equal(lane.length, 1);
+      assert.equal(lane[0].cardKind, "manual");
+      assert.equal(lane[0].cardVersion, "2");
+      assert.equal((await rpc.request("jobs.list", { botId: dedicated })).jobs.length, 0);
+      const manual = await bot("workbench.send", {
+        ...cardOwner,
+        cardId: card,
+        cardVersion: 2,
+        previous: "",
+        prompt: "只读任务",
+        key: crypto.randomUUID(),
+      });
+      const preview = await manage("previewCancel", { jobId: manual });
+      assert.equal(preview.ordinary, 1);
+      await bot("jobs.cancel", {
+        jobId: manual,
+        expected: preview.digest,
+        includeIndependent: false,
+      });
+      const removal = await manage("previewRemoval", { botId: dedicated });
+      assert.equal(removal.jobs, 1);
+      await manage("remove", { ...cardOwner, digest: removal.digest });
+      assert.equal(inbox().bots.find((b) => b.id === dedicated).removed, true);
+      assert.equal((await rpc.request("jobs.get", { jobId: manual })).job.status, "cancelled");
+      assert.equal((await manage("enable", { enabled: true })).enabled, true);
+      assert.equal((await manage("enable", { enabled: false })).enabled, false);
+      console.log(
+        "PASS v8 empty card, first send, preview-bound cancellation, history retention and signed agent opt-in",
+      );
     }
     if (!hasCodex) assert(!state.models.some((m) => m.model === "gpt-test"));
     if (!hasAgy) assert(!state.models.some((m) => m.model === "gemini-test-high"));

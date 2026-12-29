@@ -1,3 +1,4 @@
+import { supportedBot } from "./domain.ts";
 import { charCount, checkedForm, reviewBudget } from "./projectEvidence.ts";
 import { Schema } from "effect";
 import { structured } from "./modelProtocol.ts";
@@ -54,6 +55,7 @@ export function teamReady(e: { s: BotEngine["s"]; provider?: Provider | undefine
     const b = botFor(e.s, id);
     need(
       b.status === "active" &&
+        supportedBot(e.s, b) &&
         bindingPin(b) === pin &&
         (!e.provider || sameBinding(b, e.provider.binding(b.provider_id, b.model_id))),
       stale,
@@ -109,7 +111,8 @@ export function spec(e: BotEngine, input: unknown) {
   for (const id of roles) {
     const b = botFor(e.s, id);
     need(
-      (id === botId ? b.role === "standard" : b.role === "worker") &&
+      supportedBot(e.s, b) &&
+        (id === botId ? b.role === "standard" : b.role === "worker") &&
         (!repo || b.autonomy_tier !== "L0_READONLY"),
       invalid,
     );

@@ -23,6 +23,11 @@ enum NoteQuery {
       let object = try JSONSerialization.jsonObject(with: input) as? [String: Any],
       !object.values.contains(where: { $0 is NSNull })
     else { throw NoteError.invalid }
+    #if !SINE_CHECKS
+    guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir,
+      String(cString: directory) == env
+    else { throw NoteError.invalid }
+    #endif
     let request = try JSONDecoder().decode(Request.self, from: input)
     let file = URL(fileURLWithPath: env).appendingPathComponent(
       "Library/Application Support/Divano Desk T3/knowledge.json")

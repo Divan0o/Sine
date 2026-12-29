@@ -5,14 +5,25 @@ import * as NodePath from "node:path";
 import { root } from "./start.mjs";
 import { signedBundle } from "./macos/maintenance.mjs";
 import { sdkRequire } from "./macos/Packaging/bundle-agent.mjs";
+import { verifyBundleSignature } from "./macos/Packaging/signing.mjs";
 
 const app = process.argv[2];
 NodeAssert.ok(
   app && NodePath.isAbsolute(app) && app.endsWith(".app"),
   "Pass the candidate .app path",
 );
+const extraArgs = process.argv.slice(3);
+const installed = extraArgs.includes("--installed");
+const allowAdhoc = extraArgs.includes("--allow-adhoc");
+NodeAssert.ok(!(installed && allowAdhoc), "已安装应用不可使用临时签名豁免参数。");
 const expectedVersion = await signedBundle(app);
 NodeAssert.ok(expectedVersion, "Candidate signature or bundle identifier is invalid");
+const signature = verifyBundleSignature(app, { allowAdhoc });
+console.log(
+  signature.adhoc
+    ? "PASS 临时签名测试夹具校验完成（严格签名、辅助组件标识与高风险权限检查）"
+    : "PASS 生产签名校验完成（严格签名、辅助组件强化运行时与高风险权限检查）",
+);
 const sdk = sdkRequire(root);
 const { Client } = sdk("@modelcontextprotocol/sdk/client/index.js");
 const { StdioClientTransport } = sdk("@modelcontextprotocol/sdk/client/stdio.js");
@@ -73,4 +84,40 @@ try {
   if (process.argv.includes("--installed")) console.log(JSON.stringify(check));
 } finally {
   await client.close();
+}
+
+// Exercise the signed workbench entry point up to the relay boundary. None
+// of these calls can open a socket against the user's account.
+const workbench = new Client({ name: "sine-workbench-probe", version: "1.0.0" });
+try {
+  await workbench.connect(
+    new StdioClientTransport({ command, args: ["workbench", "mcp"], stderr: "ignore" }),
+    { timeout: 12000 },
+  );
+  NodeAssert.equal(workbench.getServerVersion().version, expectedVersion);
+  const { tools } = await workbench.listTools();
+  const { agentTools } = await import("./macos/native/agentTools.mjs");
+  NodeAssert.deepEqual(
+    tools.map((t) => t.name),
+    agentTools.map((t) => t.name),
+  );
+  NodeAssert.ok(tools.every((t) => t.inputSchema.additionalProperties === false));
+  for (const name of [
+    "desk_inspect",
+    "kb_search",
+    "workbench.manage",
+    "sine.decide",
+    "sine.status",
+  ]) {
+    const denied = await workbench.callTool({ name, arguments: { path: "forbidden" } });
+    NodeAssert.equal(denied.isError, true);
+    NodeAssert.equal(denied.structuredContent, undefined);
+  }
+  console.log(
+    "PASS signed deskctl workbench mcp ·",
+    tools.length,
+    "scoped tools, invalid arguments and admin calls rejected",
+  );
+} finally {
+  await workbench.close();
 }

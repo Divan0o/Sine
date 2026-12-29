@@ -286,7 +286,7 @@ private final class TaskClipButton: NSButton, TaskClipItem {
     let status = alert ?? job["status"]
     let approval = pending && status == "needs_approval"
     let meta = projectStage.map { ($0, "square.stack.3d.up", tint) }
-      ?? Self.statusMeta(status: status, approval: approval, tint: tint)
+      ?? Self.statusMeta(status: status, approval: approval, cardKind: job["cardKind"], tint: tint)
     let nextSummary: String
     if let rawLinks = job.raw["connections"] as? [DeskObject], !rawLinks.isEmpty {
       nextSummary = rawLinks.map {
@@ -294,7 +294,7 @@ private final class TaskClipButton: NSButton, TaskClipItem {
         return (item.count("input") == 1 ? "← " : "→ ") + item["shortId"]
       }.joined(separator: " ")
     } else {
-      nextSummary = job["message"].or(job["prompt"]).or(job["name"])
+      nextSummary = job.cardDisplaySummary
     }
     let nextShort = job["shortId"]
     let changed =
@@ -324,7 +324,7 @@ private final class TaskClipButton: NSButton, TaskClipItem {
   }
 
   private static func statusMeta(
-    status: String, approval: Bool, tint: NSColor
+    status: String, approval: Bool, cardKind: String, tint: NSColor
   ) -> (String, String, NSColor) {
     if approval { return ("待审批", "exclamationmark.shield.fill", StripTone.amber) }
     switch status {
@@ -336,6 +336,10 @@ private final class TaskClipButton: NSButton, TaskClipItem {
     case "expired": return ("已过期", "hourglass", StripTone.amber)
     case "needs_verification": return ("待核对", "exclamationmark.triangle.fill", StripTone.amber)
     case "queued": return ("排队中", "clock.fill", .secondaryLabelColor)
+    case "waiting":
+      if cardKind == "manual" { return ("草稿", "square.and.pencil", tint) }
+      if cardKind == "receiver" { return ("待接收", "tray.and.arrow.down", .secondaryLabelColor) }
+      return ("等待同步", "circle.dashed", .secondaryLabelColor)
     default: return ("等待同步", "circle.dashed", .secondaryLabelColor)
     }
   }
@@ -736,6 +740,56 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
     bots = nil
     bot = nil
     wireController = nil
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    if event.buttonNumber == 0 && event.clickCount == 2 {
+      let local = convert(event.locationInWindow, from: nil)
+      if cardId(atLocalPoint: local, portMargin: Self.portHitOutset) == nil,
+        let model, let bots, let bot {
+        bots.beginCreateCard(model, botId: bot.id)
+        return
+      }
+    }
+    super.mouseDown(with: event)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let local = convert(event.locationInWindow, from: nil)
+    guard cardId(atLocalPoint: local, portMargin: 0) == nil, let bot else {
+      return super.menu(for: event)
+    }
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    let createTitle = bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…"
+    let create = NSMenuItem(title: createTitle, action: #selector(performCreateCard(_:)), keyEquivalent: "")
+    create.target = self
+    create.image = NSImage(systemSymbolName: "plus.square", accessibilityDescription: nil)
+    create.isEnabled = CardDraftChoice.isEligibleBot(bot)
+    menu.addItem(create)
+    if !BotChoice.providers.contains(bot["provider"]) {
+      let history = NSMenuItem(title: "历史与清理…", action: #selector(performOpenHistory(_:)), keyEquivalent: "")
+      history.target = self
+      history.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+      menu.addItem(history)
+    }
+    return menu
+  }
+
+  @objc private func performCreateCard(_ sender: NSMenuItem) {
+    guard let model, let bots, let bot else { return }
+    bots.beginCreateCard(model, botId: bot.id)
+  }
+
+  @objc private func performOpenHistory(_ sender: NSMenuItem) {
+    bots?.settingsPage = "历史记录"
+  }
+
+  @objc private func performEditCard(_ sender: NSMenuItem) {
+    guard let bots, let cardId = sender.representedObject as? String,
+      let group = groups.first(where: { $0.id == cardId })
+    else { return }
+    bots.beginEditCard(group.job)
   }
 
   override func mouseMoved(with event: NSEvent) {
@@ -1315,6 +1369,7 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
   private func makeMenu(for jobId: String) -> NSMenu? {
     guard let idx = idToIndex[jobId] else { return nil }
     let menu = NSMenu()
+    menu.autoenablesItems = false
     func add(_ title: String, _ symbol: String, before: String?) {
       let item = NSMenuItem(title: title, action: #selector(performMenuMove(_:)), keyEquivalent: "")
       item.target = self
@@ -1330,6 +1385,25 @@ private final class TaskLaneDocumentView: NSView, NSDraggingSource, TaskWireLane
     let canStepRight = idx + 1 < order.count && (!more || rightBefore != nil)
     add("向右移", "arrow.right", before: canStepRight ? rightBefore : jobId)
     add("移到末尾", "arrow.right.to.line", before: nil)
+    if let bot {
+      menu.addItem(.separator())
+      if let group = groups.first(where: { $0.id == jobId }),
+        group.job.isIndependentCard,
+        group.job.cardVersionInt != nil,
+        CardDraftChoice.isEligibleBot(bot) {
+        let edit = NSMenuItem(title: "编辑标题与目标…", action: #selector(performEditCard(_:)), keyEquivalent: "")
+        edit.target = self
+        edit.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
+        edit.representedObject = jobId
+        menu.addItem(edit)
+      }
+      let createTitle = bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…"
+      let create = NSMenuItem(title: createTitle, action: #selector(performCreateCard(_:)), keyEquivalent: "")
+      create.target = self
+      create.image = NSImage(systemSymbolName: "plus.square", accessibilityDescription: nil)
+      create.isEnabled = CardDraftChoice.isEligibleBot(bot)
+      menu.addItem(create)
+    }
     return menu
   }
 

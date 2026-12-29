@@ -78,13 +78,12 @@ export const make = Effect.fn("background.hostPower.make")(function* (
         { power: snapshot, sequence: sequence ?? current.sequence },
       ] as const;
     }).pipe(
-      Effect.flatMap(
-        Option.match({
+      Effect.flatMap((maybeNext) =>
+        Option.match(maybeNext, {
           onNone: () => Effect.void,
-          onSome: (next) => PubSub.publish(changes, next),
+          onSome: (next) => Effect.asVoid(PubSub.publish(changes, next)),
         }),
       ),
-      Effect.asVoid,
     );
 
   return HostPowerMonitor.of({

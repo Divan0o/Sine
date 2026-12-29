@@ -1,6 +1,14 @@
 import { graphemePrefix } from "../../../../packages/shared/src/graphemePrefix.ts";
 import { NodeFS, NodeOS, NodePath } from "./platform.ts";
-import { botFor, editableBot, jobFor, isTrialJob, type TaskRef } from "./domain.ts";
+import {
+  authorized,
+  botFor,
+  editableBot,
+  jobFor,
+  isTrialJob,
+  type HistoryRef,
+  type TaskRef,
+} from "./domain.ts";
 import type { BotEngine } from "./orchestrator.ts";
 import {
   contextUnavailable,
@@ -17,6 +25,8 @@ import { appearance } from "./tracks.ts";
 import { liveDelivery } from "./deliveryAccess.ts";
 import { sourceStatusSql } from "./harnessInput.ts";
 
+import { bindAttempt } from "./cards.ts";
+import { isProjectCard } from "./draftCards.ts";
 import { botViews } from "./projections.ts";
 import { canLink, canTrigger } from "./taskLinks.ts";
 import { privateDirectoryId } from "./files.ts";
@@ -211,12 +221,14 @@ export function reorder(e: BotEngine, ids: readonly string[], expected: readonly
 
 function source(e: BotEngine, id: string) {
   const j = jobFor(e.s, id);
+  const b = editableBot(e.s, j.bot_id);
   need(
     !isTrialJob(j) &&
       !JSON.parse(j.scope_json).project &&
       liveDelivery(e.s, j) &&
+      authorized(e.s, j, e.provider) &&
       !!j.summary_md &&
-      botFor(e.s, j.bot_id).status !== "archived" &&
+      b.status !== "archived" &&
       e.s.get<{ state: string }>(
         "SELECT " + sourceStatusSql + " state FROM job_runs j WHERE j.job_id=?",
         id,
@@ -232,14 +244,17 @@ export function editLink(e: BotEngine, upstream: string, downstream: string, rem
   s.tx(() => {
     need(protocolUUID(upstream) && protocolUUID(downstream), invalid);
     const to = jobFor(s, downstream);
-    need(editableBot(s, to.bot_id).status !== "archived", invalid);
-    if (remove)
+    if (remove) {
+      // Disconnecting a historical reference stays allowed even after either
+      // side is paused, archived, removed or backed by a retired provider.
       need(
         s.run("DELETE FROM task_links WHERE upstream=? AND downstream=?", upstream, downstream) ===
           1,
         stale,
       );
-    else {
+    } else {
+      const toBot = editableBot(s, to.bot_id);
+      need(toBot.status !== "archived", invalid);
       source(e, upstream);
       need(
         !isTrialJob(to) &&
@@ -314,20 +329,23 @@ function buildContextLines(
   turns: readonly TurnContext[],
   links: readonly LinkContext[],
   budget: number,
-): { lines: string[]; includedLinks: number[] } | null {
+): { lines: string[]; includedLinks: number[]; includedTurns: number[] } | null {
   const tryBuild = (
     turnSlice: readonly TurnContext[],
     linkSlice: readonly LinkContext[],
     caps: { msg: number; reply: number; summary: number },
-  ): { lines: string[]; includedLinks: number[] } | null => {
+  ): { lines: string[]; includedLinks: number[]; includedTurns: number[] } | null => {
     const lines: string[] = [];
     const includedLinks: number[] = [];
-    let omittedTurns = turns.length - turnSlice.length;
+    const includedTurns: number[] = [];
+    const turnOffset = turns.length - turnSlice.length;
+    let omittedTurns = turnOffset;
     let omittedLinks = 0;
     let truncated = 0;
     let keptItems = 0;
     const linkStates: string[] = [];
-    for (const turn of turnSlice) {
+    for (let i = 0; i < turnSlice.length; i++) {
+      const turn = turnSlice[i]!;
       const msg = truncateSafe(turn.message, caps.msg);
       if (!msg.text) {
         omittedTurns++;
@@ -346,6 +364,7 @@ function buildContextLines(
         }
       }
       lines.push(turn.shortId + " 提问 " + msg.text, replyLine);
+      includedTurns.push(turnOffset + i);
       keptItems++;
     }
     for (let i = 0; i < links.length; i++) {
@@ -378,7 +397,7 @@ function buildContextLines(
     if (note) headers.push(note);
     if (linkStates.length > 0) headers.push("上游：" + linkStates.join("，"));
     if (headers.length > 0) lines.unshift(...headers);
-    return lines.join("\n").length <= budget ? { lines, includedLinks } : null;
+    return lines.join("\n").length <= budget ? { lines, includedLinks, includedTurns } : null;
   };
 
   for (const caps of contextCaps) {
@@ -408,6 +427,8 @@ export type Turn = {
   thinking_level?: ThinkingLevel | undefined;
   bodyOnly?: boolean | undefined;
   attachmentIds?: readonly string[] | undefined;
+  cardId?: string | undefined;
+  cardVersion?: number | undefined;
 };
 export function sendTurn(e: BotEngine, p: Turn) {
   const { s } = e;
@@ -415,7 +436,13 @@ export function sendTurn(e: BotEngine, p: Turn) {
     protocolUUID(p.key) &&
       protocolUUID(p.botId) &&
       (p.thinking_level === undefined || isThinkingLevel(p.thinking_level)) &&
-      (p.bodyOnly === undefined || typeof p.bodyOnly === "boolean"),
+      (p.bodyOnly === undefined || typeof p.bodyOnly === "boolean") &&
+      ((p.cardId === undefined && p.cardVersion === undefined) ||
+        (typeof p.cardId === "string" &&
+          protocolUUID(p.cardId) &&
+          typeof p.cardVersion === "number" &&
+          Number.isSafeInteger(p.cardVersion) &&
+          p.cardVersion >= 1)),
     invalid,
   );
   const bodyOnly = p.bodyOnly === true;
@@ -440,6 +467,13 @@ export function sendTurn(e: BotEngine, p: Turn) {
     );
     if (old) {
       const oldIds = scopeAttachments(old).map((a) => a.id);
+      const oldScope = JSON.parse(old.scope_json) as Record<string, unknown>;
+      const oldCard =
+        typeof oldScope.manualCard === "object" &&
+        oldScope.manualCard !== null &&
+        !Array.isArray(oldScope.manualCard)
+          ? (oldScope.manualCard as { id?: unknown; version?: unknown })
+          : undefined;
       need(
         old.bot_id === p.botId &&
           old.auth_generation === p.generation &&
@@ -447,6 +481,8 @@ export function sendTurn(e: BotEngine, p: Turn) {
           (old.previous_id ?? "") === p.previous &&
           Boolean(old.body_only) === bodyOnly &&
           (old.thinking_level ?? undefined) === p.thinking_level &&
+          oldCard?.id === p.cardId &&
+          oldCard?.version === p.cardVersion &&
           oldIds.length === attachmentIds.length &&
           oldIds.every((v, i) => v === attachmentIds[i]),
         invalid,
@@ -455,6 +491,30 @@ export function sendTurn(e: BotEngine, p: Turn) {
     }
     const b = botFor(s, p.botId);
     need(b.auth_generation === p.generation && b.status === "active", stale);
+    if (p.cardId !== undefined) {
+      need(b.role !== "worker", invalid);
+      const draft = s.get<{
+        card_id: string;
+        bot_id: string;
+        kind: string;
+        card_version: number;
+      }>("SELECT card_id, bot_id, kind, card_version FROM draft_cards WHERE card_id = ?", p.cardId);
+      need(draft && draft.bot_id === p.botId && draft.kind === "manual", invalid);
+      need(!isProjectCard(s, p.cardId), stale);
+      need(draft.card_version === p.cardVersion, stale);
+      need(
+        s.run(
+          `UPDATE task_cards SET next_round = 1
+           WHERE card_id = ? AND next_round = 0
+             AND NOT EXISTS (SELECT 1 FROM card_attempts WHERE card_id = ?)
+             AND NOT EXISTS (SELECT 1 FROM form_deliveries WHERE target_id = ? AND state = 'accepted')`,
+          p.cardId,
+          p.cardId,
+          p.cardId,
+        ) === 1,
+        stale,
+      );
+    }
     const message = text(p.prompt, 4096, true);
     const staged = loadStagedAttachments(s, attachmentIds, e.clock());
     if (staged.some((item) => item.mime !== "text/plain"))
@@ -462,6 +522,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
     const attachmentText = formatTextAttachments(staged);
     let prompt = attachmentText ? `${message}\n${attachmentText}` : message;
     let includedRefs: TaskRef[] = [];
+    let includedHistoryRefs: HistoryRef[] = [];
     if (p.previous) {
       const parent = jobFor(s, p.previous);
       need(
@@ -473,6 +534,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
       );
       if (!bodyOnly) {
         const recentTurns = s.all<{
+          id: string;
           shortId: string;
           message: string;
           reply: string | null;
@@ -487,7 +549,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
              FROM turns t JOIN task_numbers n ON n.job_id=t.prev JOIN job_runs j ON j.job_id=n.job_id
              WHERE t.depth<4 AND t.prev IS NOT NULL AND j.bot_id=?
            )
-           SELECT printf('#T-%03d',n.number) shortId,coalesce(n.message,j.input_prompt) message,j.summary_md reply,
+           SELECT j.job_id id,printf('#T-%03d',n.number) shortId,coalesce(n.message,j.input_prompt) message,j.summary_md reply,
              ${sourceStatusSql} state
            FROM turns t JOIN job_runs j ON j.job_id=t.id JOIN task_numbers n ON n.job_id=t.id
            ORDER BY t.depth DESC`,
@@ -499,11 +561,41 @@ export function sendTurn(e: BotEngine, p: Turn) {
           recentTurns.length > 0 && recentTurns.every((t) => t.state === "available"),
           contextUnavailable,
         );
-        const turnContexts: TurnContext[] = recentTurns.map((turn) => ({
-          shortId: turn.shortId,
-          message: text(turn.message, 4096, true),
-          reply: turn.reply && turn.reply.trim().length > 0 ? text(turn.reply, 32768, true) : "",
-        }));
+        const turnRefs: HistoryRef[] = [];
+        const turnContexts: TurnContext[] = recentTurns.map((turn) => {
+          const turnJob = jobFor(s, turn.id);
+          const turnScope: unknown = JSON.parse(turnJob.scope_json);
+          need(
+            typeof turnScope === "object" &&
+              turnScope !== null &&
+              !Array.isArray(turnScope) &&
+              !(
+                Object.hasOwn(turnScope, "project") &&
+                (turnScope as Record<string, unknown>).project !== null
+              ) &&
+              !isTrialJob(turnJob) &&
+              liveDelivery(s, turnJob) &&
+              authorized(s, turnJob, e.provider) &&
+              typeof turnJob.summary_md === "string",
+            contextUnavailable,
+          );
+          turnRefs.push({
+            job_id: turnJob.job_id,
+            bot_id: turnJob.bot_id,
+            auth_generation: turnJob.auth_generation,
+            provider_id: turnJob.provider_id,
+            model_id: turnJob.model_id,
+            connection_stamp: turnJob.connection_stamp,
+            account_stamp: turnJob.account_stamp,
+            summary_sha256: hash(turnJob.summary_md),
+            message_sha256: hash(turn.message),
+          });
+          return {
+            shortId: turn.shortId,
+            message: text(turn.message, 4096, true),
+            reply: turn.reply && turn.reply.trim().length > 0 ? text(turn.reply, 32768, true) : "",
+          };
+        });
         const links = s.all<{ upstream: string; number: number }>(
           "SELECT upstream,number FROM task_links JOIN task_numbers ON job_id=upstream WHERE downstream=? ORDER BY number LIMIT 5",
           parent.job_id,
@@ -518,6 +610,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
               need(false, contextUnavailable);
             }
           })();
+          need(authorized(s, prev, e.provider), contextUnavailable);
           linkRefs.push({
             job_id: prev.job_id,
             bot_id: prev.bot_id,
@@ -543,6 +636,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
         const context = buildContextLines(turnContexts, linkContexts, budget);
         need(context, contextUnavailable);
         includedRefs = context.includedLinks.map((i) => linkRefs[i]!);
+        includedHistoryRefs = context.includedTurns.map((i) => turnRefs[i]!);
         prompt = [
           header,
           ...context.lines,
@@ -560,6 +654,9 @@ export function sendTurn(e: BotEngine, p: Turn) {
       prompt: checkedPrompt,
       ...(p.thinking_level !== undefined ? { thinking_level: p.thinking_level } : {}),
     });
+    if (p.cardId !== undefined) {
+      bindAttempt(s, p.cardId, jobId, 0, 1);
+    }
     const bound = bindAttachments(s, jobId, attachmentIds);
     s.run(
       "UPDATE task_numbers SET previous_id=?,message=?,body_only=?,requested_effort=? WHERE job_id=?",
@@ -569,7 +666,7 @@ export function sendTurn(e: BotEngine, p: Turn) {
       p.thinking_level ?? null,
       jobId,
     );
-    if (p.previous || bound.length) {
+    if (p.previous || bound.length || p.cardId !== undefined) {
       const current = JSON.parse(jobFor(s, jobId).scope_json);
       s.run(
         "UPDATE job_runs SET scope_json=? WHERE job_id=?",
@@ -577,7 +674,11 @@ export function sendTurn(e: BotEngine, p: Turn) {
           ...current,
           ...(p.previous ? { conversation: hash(checkedPrompt) } : {}),
           ...(includedRefs.length ? { taskRefs: includedRefs } : {}),
+          ...(includedHistoryRefs.length ? { historyRefs: includedHistoryRefs } : {}),
           ...(bound.length ? { attachments: bound } : {}),
+          ...(p.cardId !== undefined
+            ? { manualCard: { id: p.cardId, version: p.cardVersion } }
+            : {}),
         }),
         jobId,
       );

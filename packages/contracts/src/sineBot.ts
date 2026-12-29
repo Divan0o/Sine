@@ -67,6 +67,7 @@ const draft = Schema.Struct({
   required_tools: Schema.Array(Schema.String),
 });
 const botView = Schema.Struct({
+  removed: Schema.optional(Schema.Boolean),
   role: Schema.optional(Schema.Literals(["standard", "worker"])),
   orderRevision: Schema.Int,
   id: Schema.String,
@@ -88,6 +89,8 @@ const botView = Schema.Struct({
   fanout: Schema.Int,
 });
 const jobView = Schema.Struct({
+  cardVersion: Schema.optional(Schema.String),
+  cardKind: Schema.optional(Schema.String),
   projectId: Schema.optional(Schema.NullOr(Schema.String)),
   cardId: Schema.optional(optionalText),
   cardShort: Schema.optional(optionalText),
@@ -203,6 +206,8 @@ const trialFields = {
 const trials = Schema.Array(Schema.Struct(trialFields));
 const trialKey = Schema.Struct({ trialId: Schema.String });
 const routeView = Schema.Struct({
+  sourceJobId: Schema.optional(Schema.String),
+  targetJobId: Schema.optional(Schema.String),
   projectId: Schema.optional(Schema.String),
   id: Schema.String,
   sourceId: Schema.String,
@@ -299,6 +304,55 @@ export const BotSnapshot = Schema.Struct({
 });
 // Deliberately exclude remote management from every network-facing catalog.
 // Unknown payloads are checked for exact keys at the local transport boundary.
+const remotePreflightStageId = Schema.Literals([
+  "client",
+  "connection",
+  "certificate",
+  "activation",
+]);
+const remotePreflightStageStatus = Schema.Literals(["passed", "blocked", "pending", "unchecked"]);
+const remotePreflightCode = Schema.Literals([
+  "ready_to_enable",
+  "client_verified",
+  "connection_verified",
+  "cert_pending_enable",
+  "activation_pending_enable",
+  "stage_unchecked",
+  "policy_denied",
+  "unsupported_platform",
+  "client_missing",
+  "client_invalid",
+  "client_signature_failed",
+  "client_signature_timeout",
+  "client_changed",
+  "status_timeout",
+  "status_failed",
+  "status_invalid",
+  "needs_login",
+  "client_stopped",
+  "node_offline",
+  "node_expired",
+  "no_ipv4",
+  "address_conflict",
+  "interface_missing",
+  "interface_conflict",
+  "interface_invalid",
+  "dns_missing",
+  "cert_domain_missing",
+]);
+const remotePreflight = Schema.Struct({
+  status: Schema.Literals(["blocked", "pending"]),
+  code: remotePreflightCode,
+  blockedStage: Schema.optional(remotePreflightStageId),
+  checkedAt: Schema.Int,
+  stages: Schema.Array(
+    Schema.Struct({
+      id: remotePreflightStageId,
+      status: remotePreflightStageStatus,
+      code: remotePreflightCode,
+    }),
+  ),
+});
 const remoteResult = Schema.Struct({
   ok: Schema.Boolean,
   issue: Schema.optional(Schema.String),
@@ -306,6 +360,7 @@ const remoteResult = Schema.Struct({
   problem: Schema.optional(Schema.String),
   origin: Schema.optional(Schema.String),
   pairExpiresAt: Schema.optional(Schema.Int),
+  preflight: Schema.optional(remotePreflight),
   pair: Schema.optional(Schema.Struct({ code: Schema.String, expiresAt: Schema.Int })),
   devices: Schema.optional(
     Schema.Array(
@@ -400,6 +455,8 @@ export const SineBotRpcGroup = RpcGroup.make(
       mode: Schema.Literals(["auto", "manual", "remove"]),
       autoSubmit: Schema.Boolean,
       upgradeReference: Schema.optional(Schema.Boolean),
+      sourceJobId: Schema.optional(Schema.String),
+      targetJobId: Schema.optional(Schema.String),
     }),
     success: result,
   }),
@@ -516,10 +573,36 @@ export const SineBotRpcGroup = RpcGroup.make(
     }),
     success: result,
   }),
+  Rpc.make("workbench.manage", {
+    payload: Schema.Struct({ op: Schema.String, data: Schema.String }),
+    success: result,
+  }),
+  Rpc.make("workbench.createCard", {
+    payload: Schema.Struct({
+      ...owner,
+      key: Schema.String,
+      kind: Schema.Literals(["manual", "receiver"]),
+      label: Schema.String,
+      instruction: Schema.String,
+    }),
+    success: result,
+  }),
+  Rpc.make("workbench.updateCard", {
+    payload: Schema.Struct({
+      ...owner,
+      cardId: Schema.String,
+      cardVersion: Schema.Int,
+      label: Schema.String,
+      instruction: Schema.String,
+    }),
+    success: result,
+  }),
   Rpc.make("workbench.send", {
     payload: Schema.Struct({
       ...owner,
       previous: Schema.String,
+      cardId: Schema.optional(Schema.String),
+      cardVersion: Schema.optional(Schema.Int),
       thinking_level: Schema.optional(Schema.Literals(["default", ...levels])),
       bodyOnly: Schema.optional(Schema.Boolean),
       attachmentIds: Schema.optional(Schema.Array(Schema.String)),
@@ -656,7 +739,14 @@ export const SineBotRpcGroup = RpcGroup.make(
     }),
     success: result,
   }),
-  Rpc.make("jobs.cancel", { payload: Schema.Struct({ jobId: Schema.String }), success: result }),
+  Rpc.make("jobs.cancel", {
+    payload: Schema.Struct({
+      jobId: Schema.String,
+      includeIndependent: Schema.optional(Schema.Boolean),
+      expected: Schema.optional(Schema.String),
+    }),
+    success: result,
+  }),
   Rpc.make("jobs.verifyUnknownAction", {
     payload: Schema.Struct({
       jobId: Schema.String,

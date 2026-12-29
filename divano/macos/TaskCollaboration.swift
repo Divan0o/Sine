@@ -50,6 +50,14 @@ struct TaskCollaboration: View {
     let jobId: String
   }
 
+  private struct ReferenceRemoveConfirm: Identifiable {
+    let id = UUID()
+    let sourceId: String
+    let targetId: String
+    let sourceShort: String
+    let targetShort: String
+  }
+
   @SineState private var tab: Tab = .triggers
   @SineState private var didInit = false
 
@@ -100,6 +108,7 @@ struct TaskCollaboration: View {
   @SineState private var expandedReplies: Set<String> = []
   @SineState private var resolveConfirm: ResolveConfirm?
   @SineState private var retryConfirm: RetryConfirm?
+  @SineState private var referenceRemoveConfirm: ReferenceRemoveConfirm?
   @SineState private var copiedReceipt = false
 
   // Idempotency key tracking
@@ -111,6 +120,27 @@ struct TaskCollaboration: View {
 
   private var availableBots: [SineItem] {
     bots.tracks(solo: "")
+  }
+
+  private var availableActiveBots: [SineItem] {
+    availableBots.filter { $0["status"] != "archived" && BotChoice.providers.contains($0["provider"]) }
+  }
+
+  private func isBotRetired(_ botId: String) -> Bool {
+    bots.isBotRetired(botId)
+  }
+
+  private var isSourceRetired: Bool {
+    guard !sourceCardId.isEmpty else { return false }
+    if let bot = sourceBotItem {
+      return bot["status"] == "archived" || !BotChoice.providers.contains(bot["provider"])
+    }
+    return false
+  }
+
+  private var isTargetRetired: Bool {
+    guard let bot = targetBotItem else { return !targetBotId.isEmpty && bots.loaded }
+    return bot["status"] == "archived" || !BotChoice.providers.contains(bot["provider"])
   }
 
   private var onlineReady: Bool {
@@ -150,7 +180,7 @@ struct TaskCollaboration: View {
   }
 
   private var activeRoutes: [SineItem] {
-    bots.routes.filter { $0["projectId"].isEmpty && $0["status"] != "removed" && $0["mode"] != "reference" }
+    bots.routes.filter { $0["projectId"].isEmpty && !["removed", "revoked"].contains($0["status"]) && $0["mode"] != "reference" }
   }
 
   private var sourceRoutes: [SineItem] {
@@ -219,27 +249,47 @@ struct TaskCollaboration: View {
     CollabKeyStore.load(bucket: CollabKeyStore.submitBucket, slot: currentSubmitSlot)
   }
 
+  @SineState private var selectedReference = ""
+  private var matchingReferences: [SineItem] {
+    guard editingEdgeId.isEmpty, !useNewCard else { return [] }
+    return bots.routes.filter {
+      BotSlice.routeKind($0) == .reference && $0["sourceId"] == sourceCardId && $0["targetId"] == targetCardId
+    }
+  }
+  private var referenceToUpgrade: SineItem? {
+    let matches = matchingReferences
+    if matches.count == 1 { return matches.first }
+    return matches.first(where: { $0.id == selectedReference })
+  }
   private var canConfigureTrigger: Bool {
-    guard onlineReady, !bots.busy, !sourceCardId.isEmpty else { return false }
+    guard onlineReady, !bots.busy, !sourceCardId.isEmpty, !isSourceRetired else { return false }
     if !editingEdgeId.isEmpty {
       guard let editing = bots.routes.first(where: { $0.id == editingEdgeId }),
-        editing["mode"] != "reference", editing["status"] != "removed"
+        BotSlice.routeKind(editing) == .trigger,
+        bots.canEditTriggerRoute(editing)
       else { return false }
       return !targetCardId.isEmpty || !targetBotId.isEmpty
     }
+    guard !isTargetRetired else { return false }
     if useNewCard {
       return !targetBotId.isEmpty && !edgeLabel.trimmed.isEmpty
+    }
+    if !matchingReferences.isEmpty {
+      guard let route = referenceToUpgrade, !route["sourceJobId"].isEmpty, !route["targetJobId"].isEmpty else { return false }
     }
     return !targetCardId.isEmpty && targetCardId != sourceCardId
   }
 
   private var routeVersions: String {
-    bots.routes.map { "\($0.id)@\($0.count("revision")):\($0["status"]):\($0["mode"])" }.joined(separator: ",")
+    bots.routes.map {
+      "\($0.id)@\($0.count("revision")):\($0["status"]):\($0["mode"]):\($0["projectId"]):\(($0.count("autoSubmit") == 1 || $0.flag("autoSubmit")) ? "1" : "0")"
+    }.joined(separator: ",")
   }
 
   private var canSubmitForm: Bool {
-    guard onlineReady, !bots.busy, !isSourceWorker, !sourceDeliveryJobId.isEmpty else { return false }
+    guard onlineReady, !bots.busy, !isSourceWorker, !isSourceRetired, !sourceDeliveryJobId.isEmpty else { return false }
     guard !selectedEdges.isEmpty else { return false }
+    if selectedEdges.contains(where: { isBotRetired($0["targetBot"]) }) { return false }
     if project != nil {
       guard developerTargets, !newWork, [40,64].contains(projectBase.trimmed.count),
             projectBase.trimmed.allSatisfy(\.isHexDigit), (1...8).contains(allowedPaths.count) else { return false }
@@ -280,6 +330,7 @@ struct TaskCollaboration: View {
     .font(.system(size: 13))
     .tint(StudioInk.accent)
     .onAppear { applyPrefillIfNeeded() }
+    .onChange(of: bots.formInspectSeq) { _, _ in syncExternalInspect() }
     .onChange(of: bots.formSource) { _, _ in syncExternalPrefill() }
     .onChange(of: bots.formTarget) { _, _ in syncExternalPrefill() }
     .onChange(of: bots.formBot) { _, _ in syncExternalPrefill() }
@@ -364,6 +415,22 @@ struct TaskCollaboration: View {
       Button("取消", role: .cancel) {}
     } message: { _ in
       Text("重试会沿用幂等键提交，仍受权限、白名单与额度约束。")
+    }
+    .confirmationDialog(
+      "解除普通引用？",
+      isPresented: Binding(
+        get: { referenceRemoveConfirm != nil },
+        set: { if !$0 { referenceRemoveConfirm = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: referenceRemoveConfirm
+    ) { item in
+      Button("确认解除引用", role: .destructive) {
+        sendUnlinkReference(sourceId: item.sourceId, targetId: item.targetId)
+      }
+      Button("取消", role: .cancel) {}
+    } message: { item in
+      Text(verbatim: "将解除 \(item.sourceShort.or(shortIdTail(item.sourceId))) → \(item.targetShort.or(shortIdTail(item.targetId))) 的摘要引用，不会删除历史任务。")
     }
   }
 
@@ -513,30 +580,54 @@ struct TaskCollaboration: View {
 
   private var triggersTab: some View {
     VStack(alignment: .leading, spacing: 14) {
+      if let inspected = bots.inspectedRoute {
+        inspectedRouteCard(inspected)
+      }
+
       sectionCard(title: editingEdgeId.isEmpty ? "新建触发连线" : "编辑触发连线") {
         if !editingEdgeId.isEmpty {
-          HStack(spacing: 6) {
-            Text(verbatim: "正在编辑边 \(shortIdTail(editingEdgeId)) · rev \(editingRevision)")
-              .font(StudioInk.label)
-              .foregroundStyle(StudioInk.accent)
-            Spacer()
-            Button("取消编辑") { resetTriggerEditor() }
-              .buttonStyle(.plain)
-              .font(.system(size: 11, weight: .medium))
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+              Text(verbatim: "正在编辑边 \(shortIdTail(editingEdgeId)) · rev \(editingRevision)")
+                .font(StudioInk.label)
+                .foregroundStyle(StudioInk.accent)
+              Spacer()
+              Button("取消编辑") { resetTriggerEditor() }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Ink.sub)
+            }
+            Text("编辑原边已锁定两端；如需改接其他目标，请移除原边后新建替换连线。")
+              .font(.system(size: 11))
               .foregroundStyle(Ink.sub)
           }
         }
 
-        // Source card selector
+        if isSourceRetired {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "hand.raised.fill")
+            Text("来源已停用，禁止新增投递或创建/编辑触发连线；仍可查看历史或移除旧连线。")
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .font(.system(size: 11.5))
+          .foregroundStyle(Ink.warning)
+          .padding(8)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Ink.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+        }
+
+        // Source card selector (locked when editing an existing edge)
         fieldRow("上游任务") {
           cardSelectorButton(
             cardId: sourceCardId,
             placeholder: "选择上游任务卡",
-            isPresented: $pickingSource
+            isPresented: $pickingSource,
+            blockRetired: true
           ) { task in
             sourceCardId = task.id
             if targetCardId == task.id { targetCardId = "" }
           }
+          .disabled(!editingEdgeId.isEmpty)
         }
 
         if !sourceCardId.isEmpty {
@@ -546,7 +637,20 @@ struct TaskCollaboration: View {
               .foregroundStyle(Ink.sub)
               .lineLimit(1)
               .truncationMode(.middle)
-            if isSourceWorker {
+            if isSourceRetired {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "hand.raised.fill")
+            Text("来源已停用，禁止新增投递。")
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.warning)
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Ink.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
+
+        if isSourceWorker {
               roleTag("Worker · 只接收/转交终稿", warning: true)
             }
           }
@@ -566,13 +670,20 @@ struct TaskCollaboration: View {
           fieldRow("目标 Bot") {
             Picker("目标 Bot", selection: $targetBotId) {
               Text("请选择目标 Bot").tag("")
-              ForEach(availableBots) { bot in
+              ForEach(availableActiveBots) { bot in
                 Text(verbatim: botPickerLabel(bot)).tag(bot.id)
+              }
+              if !targetBotId.isEmpty,
+                !availableActiveBots.contains(where: { $0.id == targetBotId }),
+                let retired = botById(targetBotId)
+              {
+                Text(verbatim: botPickerLabel(retired) + "（来源已停用）").tag(retired.id)
               }
             }
             .labelsHidden()
             .pickerStyle(.menu)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .disabled(!editingEdgeId.isEmpty)
           }
           fieldRow("连线标签") {
             TextField("例如：代码审查 / 汇总", text: $edgeLabel)
@@ -598,13 +709,15 @@ struct TaskCollaboration: View {
             cardSelectorButton(
               cardId: targetCardId,
               placeholder: "选择下游任务卡",
-              isPresented: $pickingTarget
+              isPresented: $pickingTarget,
+              blockRetired: true
             ) { task in
               targetCardId = task.id
               if !task["botId"].isEmpty {
                 targetBotId = task["botId"]
               }
             }
+            .disabled(!editingEdgeId.isEmpty)
           }
         }
 
@@ -685,6 +798,14 @@ struct TaskCollaboration: View {
 
   @ViewBuilder
   private var triggerButtons: some View {
+    if matchingReferences.count > 1 {
+      Picker("升级引用", selection: $selectedReference) {
+        Text("选择轮次").tag("")
+        ForEach(matchingReferences) { route in
+          Text(route["sourceShort"] + " → " + route["targetShort"]).tag(route.id)
+        }
+      }
+    }
     if !editingEdgeId.isEmpty {
       Button("移除连线…") {
         let payload = buildTriggerPayload(mode: "remove")
@@ -765,13 +886,168 @@ struct TaskCollaboration: View {
     )
   }
 
+  @ViewBuilder
+  private func inspectedRouteCard(_ inspected: BotSlice.InspectedRoute) -> some View {
+    let live = inspected.edgeId.isEmpty ? nil : bots.routes.first(where: { $0.id == inspected.edgeId })
+    let isMissingOrRevoked = inspected.kind == .revoked
+      || (bots.loaded && !inspected.edgeId.isEmpty && live == nil)
+      || (live.map { BotSlice.routeKind($0) == .revoked } == true)
+    let revMismatch = !isMissingOrRevoked && (live.map { $0.count("revision") != inspected.revision } ?? false)
+    let fromLabel = inspected.sourceShort.or(shortIdTail(inspected.sourceId))
+    let targetBot = botById(live?["targetBot"] ?? inspected.targetBot)
+    let toLabel = inspected.targetShort.or(
+      inspected.targetId.isEmpty
+        ? (targetBot?["name"].or("新卡") ?? "新卡")
+        : shortIdTail(inspected.targetId)
+    )
+    let targetArmed = targetBot?.count("armed") == 1
+    let autoSub = (live?.count("autoSubmit") == 1 || live?.flag("autoSubmit") == true)
+      || (live == nil && inspected.autoSubmit)
+    let modeValue = live?["mode"] ?? inspected.mode
+    let isAuto = modeValue == "auto"
+    let sourceRetired = isBotRetired(live?["sourceBot"] ?? inspected.sourceBot)
+    let canEdit = !isMissingOrRevoked && !revMismatch && (live.map { bots.canEditTriggerRoute($0) } ?? false)
+    let canonicalTarget = bots.canonicalCardId(inspected.targetId)
+    let roundsLoadedForTarget = !canonicalTarget.isEmpty && bots.formRoundsCardId == canonicalTarget
+    let latestDelivery = roundsLoadedForTarget
+      ? bots.formRows.first(where: {
+        (!inspected.sourceShort.isEmpty && $0["sourceShort"] == inspected.sourceShort)
+          || (!inspected.sourceId.isEmpty && $0["sourceId"] == inspected.sourceId)
+      })
+      : nil
+
+    sectionCard(title: "当前选中连线") {
+      HStack(spacing: 6) {
+        Text(verbatim: fromLabel)
+          .font(StudioInk.label)
+        Image(systemName: "arrow.right")
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(Ink.sub)
+        Text(verbatim: toLabel)
+          .font(StudioInk.label)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        if !inspected.edgeId.isEmpty {
+          Text(verbatim: "\(shortIdTail(inspected.edgeId)) · rev \(inspected.revision)")
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(Ink.sub)
+        }
+      }
+
+      if isMissingOrRevoked {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill")
+          Text("此连线已失效或已撤销，不可编辑或投递。")
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(Ink.warning)
+      } else if revMismatch, let live {
+        HStack(spacing: 8) {
+          Image(systemName: "arrow.triangle.2.circlepath")
+            .foregroundStyle(Ink.warning)
+          Text(verbatim: "连线版本已变化（请求 rev \(inspected.revision) · 当前 rev \(live.count("revision"))），请核对后再操作。")
+            .font(.system(size: 11.5))
+            .foregroundStyle(Ink.warning)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 4)
+          Button("采用最新版本") {
+            bots.inspectRoute(model, route: live, action: .inspect)
+          }
+          .buttonStyle(QuietButton(hot: true, pad: 6))
+        }
+      } else {
+        VStack(alignment: .leading, spacing: 4) {
+          guardInfoRow(
+            label: "自动提交",
+            value: (autoSub ? "开启" : "关闭") + "（由 auto_submit 控制上游完成时是否自动创建待投递表单）"
+          )
+          guardInfoRow(
+            label: "接收方式",
+            value: (isAuto ? "自动触发" : "手动接收") + " · 目标 ARM " + (targetArmed ? "已开启" : "已关闭（会进入待接收，不会自动执行）")
+          )
+          guardInfoRow(
+            label: "约束说明",
+            value: "外发仍须 L3 审批。新增连线默认处理未来提交，补投过去结果需单独发起。查看连线不会改变 ARM。"
+          )
+          if sourceRetired {
+            guardInfoRow(label: "来源状态", value: "来源已停用，禁止新增投递；仍可查看历史或断开连线。")
+          }
+        }
+
+        Divider().opacity(0.6)
+
+        if bots.formRoundsLoading && roundsLoadedForTarget {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text("正在载入最近投递与阻塞原因…")
+              .font(.system(size: 11.5))
+              .foregroundStyle(Ink.sub)
+          }
+        } else if let latestDelivery {
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+              Text("最近投递")
+                .font(.system(size: 11))
+                .foregroundStyle(Ink.sub)
+              statusBadge(deliveryStateLabel(latestDelivery["state"]), tint: deliveryStateTint(latestDelivery["state"]))
+              if !latestDelivery["status"].isEmpty {
+                Text(verbatim: jobStatusText(latestDelivery["status"]))
+                  .font(.system(size: 11))
+                  .foregroundStyle(Ink.sub)
+              }
+            }
+            if !latestDelivery["reason"].isEmpty {
+              Text(verbatim: "阻塞/说明：" + latestDelivery["reason"])
+                .font(.system(size: 11))
+                .foregroundStyle(latestDelivery["state"] == "blocked" ? Ink.warning : Ink.sub)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        } else {
+          Text("暂无该边投递记录（空收件卡也可查看配置）。")
+            .font(.system(size: 11.5))
+            .foregroundStyle(Ink.sub)
+        }
+
+        if let live {
+          HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            Button("查看轮次") {
+              inspectCardId = !canonicalTarget.isEmpty ? canonicalTarget : bots.canonicalCardId(live["sourceId"])
+              tab = .inbox
+              if !inspectCardId.isEmpty { loadRounds(cardId: inspectCardId, offset: 0) }
+            }
+            .buttonStyle(QuietButton(pad: 7))
+            Button("编辑") {
+              loadRouteForEdit(live)
+            }
+            .buttonStyle(QuietButton(hot: editingEdgeId == live.id, pad: 7))
+            .disabled(!onlineReady || bots.busy || !canEdit)
+            Button("断开…") {
+              triggerConfirm = makeRemoveConfirm(for: live)
+            }
+            .buttonStyle(QuietButton(pad: 7))
+            .disabled(!onlineReady || bots.busy)
+          }
+        }
+      }
+    }
+  }
+
   private func routeRow(_ route: SineItem) -> some View {
-    let isReference = route["mode"] == "reference"
-    let autoSub = !isReference && (route.count("autoSubmit") == 1 || route.flag("autoSubmit"))
-    let pending = isReference ? 0 : (route.count("pending") > 0 ? route.count("pending") : (Int(route["pending"]) ?? 0))
-    let isEditing = !isReference && editingEdgeId == route.id
+    let kind = BotSlice.routeKind(route)
+    let isProject = kind == .project
+    let isRemoved = kind == .revoked
+    let isReference = kind == .reference
+    let isTrigger = kind == .trigger
+    let autoSub = isTrigger && (route.count("autoSubmit") == 1 || route.flag("autoSubmit"))
+    let pending = isTrigger ? (route.count("pending") > 0 ? route.count("pending") : (Int(route["pending"]) ?? 0)) : 0
+    let isEditing = isTrigger && editingEdgeId == route.id
+    let isInspected = bots.inspectedRoute?.edgeId == route.id
     let targetBot = botById(route["targetBot"])
     let targetArmed = targetBot?.count("armed") == 1
+    let canEdit = isTrigger && bots.canEditTriggerRoute(route)
 
     return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
@@ -789,8 +1065,12 @@ struct TaskCollaboration: View {
         .lineLimit(1)
         Spacer(minLength: 4)
         statusBadge(
-          isReference ? "摘要引用" : (route["mode"] == "auto" ? "自动触发" : "手动接收"),
-          tint: !isReference && route["mode"] == "auto" ? StudioInk.accent : Ink.sub
+          isProject
+            ? "项目边"
+            : (isRemoved
+              ? "已失效"
+              : (isReference ? "普通引用" : (route["mode"] == "auto" ? "自动触发" : "手动接收"))),
+          tint: isProject ? .blue : (isTrigger && route["mode"] == "auto" ? StudioInk.accent : Ink.sub)
         )
         if autoSub {
           statusBadge("自动提交", tint: Ink.warning)
@@ -801,54 +1081,77 @@ struct TaskCollaboration: View {
       }
 
       HStack(spacing: 8) {
-        if isReference {
-          Text("仅引用摘要 · 不可作为触发边编辑")
+        if isProject {
+          Text("由总控 Coordinator 管理，不可普通编辑或手动提交。")
             .font(.system(size: 11))
             .foregroundStyle(Ink.sub)
           Spacer(minLength: 4)
+          Button("打开项目…") {
+            bots.openProject(model, root: route["projectId"])
+            dismiss()
+          }
+          .buttonStyle(QuietButton(pad: 5))
+        } else if isRemoved {
+          Text(verbatim: "rev \(route.count("revision")) · 此连线已撤销或失效")
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.sub)
+          Spacer(minLength: 4)
+        } else if isReference {
+          Text("仅引用摘要 · 不自动执行")
+            .font(.system(size: 11))
+            .foregroundStyle(Ink.sub)
+          Spacer(minLength: 4)
+          if !route["targetId"].isEmpty {
+            Button("查看目标历史") {
+              bots.inspectRoute(model, route: route)
+              dismiss()
+            }
+            .buttonStyle(QuietButton(pad: 5))
+          }
+          Button("解除引用…") {
+            referenceRemoveConfirm = ReferenceRemoveConfirm(
+              sourceId: route["sourceJobId"],
+              targetId: route["targetJobId"],
+              sourceShort: route["sourceShort"],
+              targetShort: route["targetShort"]
+            )
+          }
+          .buttonStyle(QuietButton(pad: 5))
+          .disabled(!onlineReady || bots.busy || route["sourceJobId"].isEmpty || route["targetJobId"].isEmpty)
         } else {
           Text(
             verbatim: [
               "rev \(route.count("revision"))",
               routeStatusLabel(route["status"]),
-              targetBot != nil ? (targetArmed ? "目标ARM开" : "目标ARM关") : "",
+              targetBot != nil ? (targetArmed ? "目标ARM开" : "目标ARM关(待接收)") : "",
             ].filter { !$0.isEmpty }.joined(separator: " · ")
           )
           .font(.system(size: 11))
           .foregroundStyle(Ink.sub)
           Spacer(minLength: 4)
-          if route["status"] != "removed" {
-            Button("编辑") { loadRouteForEdit(route) }
-              .buttonStyle(QuietButton(hot: isEditing, pad: 5))
-              .disabled(bots.busy)
-            Button("去提交") {
-              sourceCardId = route["sourceId"]
-              selectedEdgeIds = [route.id]
-              tab = .submit
-            }
-            .buttonStyle(QuietButton(pad: 5))
-            Button("移除…") {
-              var payload: DeskObject = [
-                "sourceId": route["sourceId"],
-                "mode": "remove",
-                "autoSubmit": false,
-                "edgeId": route.id,
-                "revision": route.count("revision"),
-              ]
-              if !route["targetId"].isEmpty {
-                payload["targetId"] = route["targetId"]
-              } else if !route["targetBot"].isEmpty {
-                payload["botId"] = route["targetBot"]
-              }
-              triggerConfirm = TriggerConfirm(
-                payload: payload,
-                summary: "将移除 \(route["sourceShort"].or(shortIdTail(route["sourceId"]))) → \(route["targetShort"].or(shortIdTail(route["targetId"])))（rev \(route.count("revision"))）。",
-                isRemove: true
-              )
-            }
-            .buttonStyle(QuietButton(pad: 5))
-            .disabled(!onlineReady || bots.busy)
+          Button("查看轮次") {
+            let t = bots.canonicalCardId(route["targetId"])
+            let s = bots.canonicalCardId(route["sourceId"])
+            inspectCardId = !t.isEmpty ? t : s
+            tab = .inbox
+            if !inspectCardId.isEmpty { loadRounds(cardId: inspectCardId, offset: 0) }
           }
+          .buttonStyle(QuietButton(pad: 5))
+          Button("编辑") { loadRouteForEdit(route) }
+            .buttonStyle(QuietButton(hot: isEditing, pad: 5))
+            .disabled(!onlineReady || bots.busy || !canEdit)
+          Button("去提交") {
+            sourceCardId = route["sourceId"]
+            selectedEdgeIds = [route.id]
+            tab = .submit
+          }
+          .buttonStyle(QuietButton(pad: 5))
+          .disabled(!canEdit)
+          Button("移除…") {
+            triggerConfirm = makeRemoveConfirm(for: route)
+          }
+          .buttonStyle(QuietButton(pad: 5))
+          .disabled(!onlineReady || bots.busy)
         }
       }
     }
@@ -857,7 +1160,7 @@ struct TaskCollaboration: View {
     .background(Ink.page, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .stroke(isEditing ? StudioInk.accent : Ink.hairline, lineWidth: isEditing ? 1.5 : 1)
+        .stroke((isEditing || isInspected) ? StudioInk.accent : Ink.hairline, lineWidth: (isEditing || isInspected) ? 1.5 : 1)
     )
   }
 
@@ -870,7 +1173,8 @@ struct TaskCollaboration: View {
           cardSelectorButton(
             cardId: sourceCardId,
             placeholder: "选择源任务卡",
-            isPresented: $pickingSource
+            isPresented: $pickingSource,
+            blockRetired: true
           ) { task in
             sourceCardId = task.id
           }
@@ -889,6 +1193,19 @@ struct TaskCollaboration: View {
               statusBadge(BotPanel.statusLabel(task), tint: task["status"] == "completed" ? StudioInk.accent : Ink.sub)
             }
           }
+        }
+
+        if isSourceRetired {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "hand.raised.fill")
+            Text("来源已停用，禁止新增投递。")
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.warning)
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Ink.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         }
 
         if isSourceWorker {
@@ -1026,7 +1343,7 @@ struct TaskCollaboration: View {
           .toggleStyle(.checkbox)
           .controlSize(.small)
           .font(.system(size: 12))
-          .disabled(isSourceWorker)
+          .disabled(isSourceWorker || isSourceRetired)
           if isSourceWorker {
             Text("已禁用：禁止 Worker 创建新根。")
               .font(.system(size: 11))
@@ -1061,7 +1378,7 @@ struct TaskCollaboration: View {
           .disabled(!canSubmitForm)
         }
       }
-      .disabled(isSourceWorker)
+      .disabled(isSourceWorker || isSourceRetired)
     }
   }
 
@@ -1497,6 +1814,7 @@ struct TaskCollaboration: View {
     cardId: String,
     placeholder: String,
     isPresented: Binding<Bool>,
+    blockRetired: Bool = false,
     onPick: @escaping (SineItem) -> Void
   ) -> some View {
     Button {
@@ -1528,7 +1846,8 @@ struct TaskCollaboration: View {
     }
     .buttonStyle(.plain)
     .popover(isPresented: isPresented, arrowEdge: .bottom) {
-      CollabTaskPicker(model: model, bots: bots) { task in
+      CollabTaskPicker(model: model, bots: bots, blockRetired: blockRetired) { task in
+        if blockRetired && isBotRetired(task["botId"]) { return }
         isPresented.wrappedValue = false
         onPick(task)
       }
@@ -1572,20 +1891,101 @@ struct TaskCollaboration: View {
   private func applyPrefillIfNeeded() {
     guard !didInit else { return }
     didInit = true
-    syncExternalPrefill()
-    if bots.formSource.isEmpty && !bots.formTarget.isEmpty {
-      tab = .inbox
-    } else if !bots.formTarget.isEmpty || !bots.formBot.isEmpty {
-      tab = .triggers
-    } else if !sourceRoutes.isEmpty {
-      tab = .submit
-    } else if !bots.formRows.isEmpty {
-      tab = .inbox
-    }
-    if !inspectCardId.isEmpty {
-      loadRounds(cardId: inspectCardId, offset: 0)
+    if !bots.formEdgeId.isEmpty {
+      syncExternalInspect()
+    } else {
+      syncExternalPrefill()
+      if bots.formSource.isEmpty && !bots.formTarget.isEmpty {
+        tab = .inbox
+      } else if !bots.formTarget.isEmpty || !bots.formBot.isEmpty {
+        tab = .triggers
+      } else if !sourceRoutes.isEmpty {
+        tab = .submit
+      } else if !bots.formRows.isEmpty {
+        tab = .inbox
+      }
+      if !inspectCardId.isEmpty {
+        loadRounds(cardId: inspectCardId, offset: 0)
+      }
     }
     seedExpandedRoundsIfNeeded()
+  }
+
+  private func syncExternalInspect() {
+    syncExternalPrefill()
+    guard !bots.formEdgeId.isEmpty else {
+      resetTriggerEditor()
+      return
+    }
+    let exactRoute = bots.routes.first(where: {
+      $0.id == bots.formEdgeId && $0.count("revision") == bots.formEdgeRevision
+    })
+    switch bots.formRouteAction {
+    case .rounds:
+      resetTriggerEditor()
+      tab = .inbox
+      if !inspectCardId.isEmpty {
+        loadRounds(cardId: inspectCardId, offset: 0)
+      }
+    case .edit:
+      tab = .triggers
+      if let exactRoute, BotSlice.routeKind(exactRoute) == .trigger, bots.canEditTriggerRoute(exactRoute) {
+        loadRouteForEdit(exactRoute)
+      } else {
+        resetTriggerEditor()
+      }
+    case .remove:
+      resetTriggerEditor()
+      tab = .triggers
+      if let exactRoute {
+        let kind = BotSlice.routeKind(exactRoute)
+        if kind == .reference {
+          referenceRemoveConfirm = ReferenceRemoveConfirm(
+            sourceId: exactRoute["sourceJobId"],
+            targetId: exactRoute["targetJobId"],
+            sourceShort: exactRoute["sourceShort"],
+            targetShort: exactRoute["targetShort"]
+          )
+        } else if kind == .trigger {
+          triggerConfirm = makeRemoveConfirm(for: exactRoute)
+        }
+      }
+    case .inspect:
+      resetTriggerEditor()
+      tab = .triggers
+      if !inspectCardId.isEmpty {
+        loadRounds(cardId: inspectCardId, offset: 0)
+      }
+    }
+  }
+
+  private func makeRemoveConfirm(for route: SineItem) -> TriggerConfirm {
+    var payload: DeskObject = [
+      "sourceId": route["sourceId"],
+      "mode": "remove",
+      "autoSubmit": false,
+      "edgeId": route.id,
+      "revision": route.count("revision"),
+    ]
+    if !route["targetId"].isEmpty {
+      payload["targetId"] = route["targetId"]
+    } else if !route["targetBot"].isEmpty {
+      payload["botId"] = route["targetBot"]
+    }
+    return TriggerConfirm(
+      payload: payload,
+      summary: "将移除 \(route["sourceShort"].or(shortIdTail(route["sourceId"]))) → \(route["targetShort"].or(shortIdTail(route["targetId"])))（rev \(route.count("revision"))）。",
+      isRemove: true
+    )
+  }
+
+  private func sendUnlinkReference(sourceId: String, targetId: String) {
+    guard onlineReady, !bots.busy, !sourceId.isEmpty, !targetId.isEmpty else { return }
+    bots.send(model, "workbench.link", [
+      "upstream": sourceId,
+      "downstream": targetId,
+      "remove": true,
+    ])
   }
 
   private func syncExternalPrefill() {
@@ -1626,7 +2026,7 @@ struct TaskCollaboration: View {
   }
 
   private func loadRouteForEdit(_ route: SineItem) {
-    guard route["mode"] != "reference", route["status"] != "removed" else { return }
+    guard BotSlice.routeKind(route) == .trigger, bots.canEditTriggerRoute(route) else { return }
     editingEdgeId = route.id
     editingRevision = route.count("revision")
     sourceCardId = route["sourceId"]
@@ -1650,8 +2050,12 @@ struct TaskCollaboration: View {
   }
 
   private func buildTriggerPayload(mode: String) -> DeskObject {
+    let lockedRoute = editingEdgeId.isEmpty ? nil : bots.routes.first(where: { $0.id == editingEdgeId })
+    let effectiveSource = lockedRoute?["sourceId"].or(sourceCardId) ?? sourceCardId
+    let effectiveTarget = lockedRoute?["targetId"] ?? targetCardId
+    let effectiveBot = lockedRoute?["targetBot"].or(targetBotId) ?? targetBotId
     var payload: DeskObject = [
-      "sourceId": sourceCardId,
+      "sourceId": effectiveSource,
       "mode": mode,
       "autoSubmit": mode == "remove" ? false : autoSubmit,
     ]
@@ -1659,14 +2063,16 @@ struct TaskCollaboration: View {
       payload["edgeId"] = editingEdgeId
       payload["revision"] = editingRevision
     }
-    if useNewCard || targetCardId.isEmpty {
-      payload["botId"] = targetBotId
+    if (lockedRoute != nil ? effectiveTarget.isEmpty : useNewCard) || effectiveTarget.isEmpty {
+      payload["botId"] = effectiveBot
       payload["label"] = edgeLabel.trimmed
       payload["instruction"] = edgeInstruction.trimmed
     } else {
-      payload["targetId"] = targetCardId
-      if editingEdgeId.isEmpty && bots.routes.contains(where: { $0["mode"] == "reference" && $0["sourceId"] == sourceCardId && $0["targetId"] == targetCardId }) {
+      payload["targetId"] = effectiveTarget
+      if let route = referenceToUpgrade {
         payload["upgradeReference"] = true
+        payload["sourceJobId"] = route["sourceJobId"]
+        payload["targetJobId"] = route["targetJobId"]
       }
     }
     return payload
@@ -1674,17 +2080,21 @@ struct TaskCollaboration: View {
 
   private func triggerConfirmSummary() -> String {
     var parts: [String] = []
+    if let route = referenceToUpgrade {
+      parts.append("仅升级 " + route["sourceShort"] + " → " + route["targetShort"] + "，保留其他轮次的引用。")
+    }
     let source = sourceTask?["shortId"] ?? shortIdTail(sourceCardId)
     let target = useNewCard ? edgeLabel.trimmed : (targetTask?["shortId"] ?? shortIdTail(targetCardId))
     parts.append("从 \(source) 递交到 \(target)")
-    parts.append("仅传表单和明确选择的交付结果。若已有同向摘要引用，将升级为触发连线，历史任务不会补跑。")
-    parts.append("触发模式：\(triggerMode == "auto" ? "自动触发" : "手动接收")")
-    parts.append("自动提交：\(autoSubmit ? "开启" : "关闭")")
+    parts.append("新增连线默认处理未来提交，补投过去结果需单独发起。外发仍须 L3 审批。")
+    parts.append("上游自动提交（auto_submit）：\(autoSubmit ? "开启（完成后自动创建待投递表单）" : "关闭")")
     if let bot = targetBotItem {
       let armed = bot.count("armed") == 1
-      parts.append("目标 Bot（\(bot["name"].or(bot.id))）ARM 实际状态：\(armed ? "已开启" : "已关闭")")
+      parts.append("目标接收（mode + ARM）：\(triggerMode == "auto" ? "自动触发" : "手动接收") · 目标 Bot（\(bot["name"].or(bot.id))）ARM \(armed ? "已开启" : "已关闭（将进入待接收，不会自动执行）")")
       parts.append("白名单：\(whitelistSummary(for: bot))")
       parts.append("额度：\(quotaSummary(for: bot, fanout: bot.count("fanout")))")
+    } else {
+      parts.append("目标接收模式：\(triggerMode == "auto" ? "自动触发" : "手动接收")")
     }
     return parts.joined(separator: "\n")
   }
@@ -1854,7 +2264,7 @@ struct TaskCollaboration: View {
   private func syncEditingRevision(allowResetIfRemoved: Bool, onlyIfAwaiting: Bool = false) {
     guard !editingEdgeId.isEmpty else { return }
     guard let latest = bots.routes.first(where: { $0.id == editingEdgeId }),
-      latest["mode"] != "reference", latest["status"] != "removed"
+      BotSlice.routeKind(latest) == .trigger
     else {
       if allowResetIfRemoved { resetTriggerEditor() }
       return
@@ -2052,13 +2462,16 @@ struct TaskCollaboration: View {
 private struct CollabTaskPicker: View {
   let model: SineSession
   @ObservedObject var bots: BotSlice
+  var blockRetired: Bool = false
   let choose: (SineItem) -> Void
 
   @SineState private var selectedBotFilter = ""
   @SineState private var query = ""
 
   private var visibleBots: [SineItem] {
-    bots.tracks(solo: "")
+    let base = bots.tracks(solo: "")
+    guard blockRetired else { return base }
+    return base.filter { $0["status"] != "archived" && BotChoice.providers.contains($0["provider"]) }
   }
 
   private var trimmedQuery: String {
@@ -2084,7 +2497,9 @@ private struct CollabTaskPicker: View {
     }
 
     if !trimmedQuery.isEmpty {
+      let allowedBotIds = Set(visibleBots.map(\.id))
       for item in bots.matches {
+        if blockRetired && !allowedBotIds.contains(item["botId"]) { continue }
         if !selectedBotFilter.isEmpty && item["botId"] != selectedBotFilter { continue }
         if seen.insert(item.id).inserted {
           pool.append(item)

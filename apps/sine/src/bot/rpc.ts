@@ -1,3 +1,5 @@
+import { AgentControl } from "./agentControl.ts";
+import { createCard, updateCard } from "./draftCards.ts";
 import { jobFor as attachmentJob } from "./domain.ts";
 import { stageAttachment, verifiedImages } from "./attachments.ts";
 import {
@@ -40,12 +42,23 @@ import {
 import { botFor } from "./domain.ts";
 import { moveTask, trackPage, searchTasks } from "./taskOrder.ts";
 import { TextProvider } from "./provider.ts";
-import { knownIssues, need, safeIssue, stale } from "./guards.ts";
+import { need, safeIssue, stale } from "./guards.ts";
+import {
+  botIssueCode,
+  botRpcAccess,
+  hasBotRpcAccess,
+} from "../../../../divano/macos/native/botShared.mjs";
 
 import { credentials } from "../remote/credentials.ts";
 import { RemoteApproval } from "../remote/listener.ts";
 
-type Service = { remote: RemoteApproval; engine: BotEngine; refresh: Effect.Effect<void> };
+type BotRpcMethod = keyof typeof botRpcAccess;
+type Service = {
+  agents: AgentControl;
+  remote: RemoteApproval;
+  engine: BotEngine;
+  refresh: Effect.Effect<void>;
+};
 export class BotService extends Context.Service<BotService, Service | null>()(
   "@sine/mac-build/bot/rpc/BotService",
 ) {}
@@ -136,7 +149,11 @@ export const layer = Layer.effect(
       ),
       (r) => Effect.sync(() => r.close()),
     );
-    return { engine, refresh, remote };
+    const agents = yield* Effect.acquireRelease(
+      Effect.sync(() => new AgentControl(engine, (signal) => runPromise(refresh, { signal }))),
+      (control) => Effect.sync(() => control.close()),
+    );
+    return { engine, refresh, remote, agents };
   }),
 );
 export function botHandlers(
@@ -145,22 +162,26 @@ export function botHandlers(
   localTransport = false,
 ) {
   const allowed =
-    localTransport &&
+    localTransport === true &&
     session.method === "browser-session-cookie" &&
     session.subject === "one-time-token" &&
+    Array.isArray(session.scopes) &&
     session.scopes.includes(AuthOrchestrationOperateScope) &&
     session.scopes.includes(AuthFilesystemWriteScope);
+  const desktop = allowed && session.scopes.includes(AuthAccessWriteScope);
   const engine = allowed ? service?.engine : undefined;
-  const requireDesktop = () =>
-    need(allowed && session.scopes.includes(AuthAccessWriteScope), stale);
+  const permit = (method: BotRpcMethod) =>
+    (botRpcAccess[method] === "desktop" ? desktop : allowed) &&
+    hasBotRpcAccess(method, session, localTransport);
   const manage = (method: Parameters<RemoteApproval["manage"]>[0]) => (input: unknown) =>
-    service && allowed && localTransport && session.scopes.includes(AuthAccessWriteScope)
+    service && desktop && hasBotRpcAccess(`remote.${method}`, session, localTransport)
       ? Effect.tryPromise({
           try: (signal) => service.remote.manage(method, input, signal),
           catch: safeIssue,
         }).pipe(Effect.orElseSucceed(() => ({ ok: false, issue: "unavailable" })))
       : Effect.succeed({ ok: false, issue: "unavailable" });
   const run = Effect.fn("BotService.run")(function* (
+    method: BotRpcMethod,
     fn: (
       e: BotEngine,
       signal: AbortSignal,
@@ -168,6 +189,7 @@ export function botHandlers(
     check = true,
   ) {
     if (!engine || !service) return { ok: false, issue: "unavailable" };
+    if (!permit(method)) return { ok: false, issue: botIssueCode(stale) };
     if (check) yield* service.refresh;
     return yield* Effect.tryPromise({
       try: async (signal) => fn(engine, signal),
@@ -180,14 +202,16 @@ export function botHandlers(
             : id
               ? { ok: true, id }
               : { ok: true },
-        onFailure: (message) => ({ ok: false, issue: String(knownIssues.indexOf(message)) }),
+        onFailure: (message) => ({ ok: false, issue: botIssueCode(message) }),
       }),
     );
   });
-  const read = <A>(fn: (e: BotEngine) => A) =>
-    Effect.try({ try: () => (engine ? fn(engine) : null), catch: safeIssue }).pipe(
-      Effect.orElseSucceed(() => null),
-    );
+  const read = <A>(method: BotRpcMethod, fn: (e: BotEngine) => A) =>
+    engine && permit(method)
+      ? Effect.try({ try: () => fn(engine), catch: safeIssue }).pipe(
+          Effect.orElseSucceed(() => null),
+        )
+      : Effect.succeed(null);
   return SineBotRpcGroup.toLayer(
     SineBotRpcGroup.of({
       "remote.getStatus": manage("getStatus"),
@@ -195,36 +219,20 @@ export function botHandlers(
       "remote.listDevices": manage("listDevices"),
       "remote.revokeDevice": manage("revokeDevice"),
       "workbench.startProject": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return e.coordinator.request(p, signal);
-        }),
-      "workbench.getProject": (p) =>
-        read((e) => {
-          requireDesktop();
-          return projectDetail(e, p.root);
-        }),
+        run("workbench.startProject", (e, signal) => e.coordinator.request(p, signal)),
+      "workbench.getProject": (p) => read("workbench.getProject", (e) => projectDetail(e, p.root)),
       "workbench.confirmPlan": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return e.coordinator.decide("plan", p, signal);
-        }),
+        run("workbench.confirmPlan", (e, signal) => e.coordinator.decide("plan", p, signal)),
       "workbench.resolveProject": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return e.coordinator.decide("resolve", p, signal);
-        }),
+        run("workbench.resolveProject", (e, signal) => e.coordinator.decide("resolve", p, signal)),
       "workbench.setProjectState": (p) =>
         run(
-          (e, signal) => {
-            requireDesktop();
-            return e.coordinator.decide("state", p, signal);
-          },
+          "workbench.setProjectState",
+          (e, signal) => e.coordinator.decide("state", p, signal),
           !!p && Object.getOwnPropertyDescriptor(p, "choice")?.value === "resume",
         ),
       "workbench.previewImage": (p) =>
-        read((e) => {
-          requireDesktop();
+        read("workbench.previewImage", (e) => {
           const ticket = pending(e.s, e.clock()).find(
             (t) => t.id === p.ticketId && t.kind === "provider.send",
           );
@@ -238,85 +246,70 @@ export function botHandlers(
           };
         }),
       "workbench.stageAttachment": (p) =>
-        read((e) => {
-          requireDesktop();
-          return stageAttachment(e.s, p, e.clock());
-        }),
+        read("workbench.stageAttachment", (e) => stageAttachment(e.s, p, e.clock())),
       "workbench.proposePatch": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return proposeWorkerPatch(e, p, signal);
-        }),
+        run("workbench.proposePatch", (e, signal) => proposeWorkerPatch(e, p, signal)),
       "workbench.configureTrigger": (p) =>
-        run((e) => {
-          requireDesktop();
-          return configureTrigger(e, p);
-        }),
+        run("workbench.configureTrigger", (e) => configureTrigger(e, p)),
       "workbench.submitForm": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return submitLive(e, p, signal);
-        }),
+        run("workbench.submitForm", (e, signal) => submitLive(e, p, signal)),
       "workbench.resolveForm": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return resolveLive(e, p, signal);
-        }),
+        run("workbench.resolveForm", (e, signal) => resolveLive(e, p, signal)),
       "workbench.retryForm": (p) =>
-        run((e, signal) => {
-          requireDesktop();
-          return resolveLive(e, p, signal);
-        }),
+        run("workbench.retryForm", (e, signal) => resolveLive(e, p, signal)),
       "workbench.listRounds": (p) =>
-        read((e) => {
-          requireDesktop();
-          return listRounds(e.s, p.cardId, p.offset);
-        }),
-      "workbench.create": (p) =>
-        run((e) => {
-          need(localTransport, stale);
-          return createBot(e, p);
-        }),
-      "workbench.rename": (p) => run((e) => renameBot(e, p), false),
-      "workbench.track": (p) => read((e) => trackPage(e, p)),
+        read("workbench.listRounds", (e) => listRounds(e.s, p.cardId, p.offset)),
+      "workbench.manage": (p) =>
+        run(
+          "workbench.manage",
+          async (_, signal) => JSON.stringify(await service!.agents.manage(p.op, p.data, signal)),
+          false,
+        ),
+      "workbench.createCard": (p) => run("workbench.createCard", (e) => createCard(e, p), false),
+      "workbench.updateCard": (p) => run("workbench.updateCard", (e) => updateCard(e, p), false),
+      "workbench.create": (p) => run("workbench.create", (e) => createBot(e, p)),
+      "workbench.rename": (p) => run("workbench.rename", (e) => renameBot(e, p), false),
+      "workbench.track": (p) => read("workbench.track", (e) => trackPage(e, p)),
       "workbench.move": (p) =>
-        run((e) => {
-          moveTask(e, p);
-        }, false),
-      "workbench.search": (p) => read((e) => searchTasks(e, p.query)),
+        run(
+          "workbench.move",
+          (e) => {
+            moveTask(e, p);
+          },
+          false,
+        ),
+      "workbench.search": (p) => read("workbench.search", (e) => searchTasks(e, p.query)),
       "workbench.reconnect": (p) =>
-        run((e) => {
-          need(session.scopes.includes(AuthAccessWriteScope), stale);
-          return e.reconnectBot(p.botId, p.generation);
-        }),
+        run("workbench.reconnect", (e) => e.reconnectBot(p.botId, p.generation)),
       "workbench.reorder": (p) =>
-        run((e) => {
-          need(localTransport, stale);
-          reorder(e, p.ids, p.expected_order);
-        }, false),
+        run(
+          "workbench.reorder",
+          (e) => {
+            reorder(e, p.ids, p.expected_order);
+          },
+          false,
+        ),
       "workbench.link": (p) =>
-        run((e) => {
-          need(localTransport, stale);
-          editLink(e, p.upstream, p.downstream, p.remove);
-        }, false),
-      "workbench.send": (p) =>
-        run((e) => {
-          need(localTransport, stale);
-          return sendTurn(e, p);
-        }),
+        run(
+          "workbench.link",
+          (e) => {
+            editLink(e, p.upstream, p.downstream, p.remove);
+          },
+          false,
+        ),
+      "workbench.send": (p) => run("workbench.send", (e) => sendTurn(e, p)),
       "workbench.history": (p) =>
-        read((e) => {
-          need(localTransport, stale);
-          return historyOf(e, p.jobId, p.beforeId);
-        }),
+        read("workbench.history", (e) => historyOf(e, p.jobId, p.beforeId)),
       "workbench.preferences": (p) =>
-        run((e) => {
-          need(localTransport && session.scopes.includes(AuthAccessWriteScope), stale);
-          setPreferences(e, p);
-        }, false),
+        run(
+          "workbench.preferences",
+          (e) => {
+            setPreferences(e, p);
+          },
+          false,
+        ),
       "workbench.info": (p) =>
-        read((e) => {
-          need(localTransport && session.scopes.includes(AuthAccessWriteScope), stale);
+        read("workbench.info", (e) => {
           const pref = e.s.settings();
           return {
             root: pref.bots_root,
@@ -324,62 +317,85 @@ export function botHandlers(
             folder: p.botId ? e.s.vault(botFor(e.s, p.botId)) : "",
           };
         }),
-      "bots.list": () => read((e) => botViews(e.s)),
-      "bots.get": ({ botId }) => read((e) => botViews(e.s, botId)[0] ?? null),
+      "bots.list": () => read("bots.list", (e) => botViews(e.s)),
+      "bots.get": ({ botId }) => read("bots.get", (e) => botViews(e.s, botId)[0] ?? null),
       "bots.syncMarkdownFiles": (p) =>
-        run((e) => e.syncMarkdownFiles(p.botId, p.generation), false),
-      "jobs.list": (p) => read((e) => listJobs(e.s, p)),
-      "jobs.get": ({ jobId }) => read((e) => jobDetail(e.s, jobId)),
+        run("bots.syncMarkdownFiles", (e) => e.syncMarkdownFiles(p.botId, p.generation), false),
+      "jobs.list": (p) => read("jobs.list", (e) => listJobs(e.s, p)),
+      "jobs.get": ({ jobId }) => read("jobs.get", (e) => jobDetail(e.s, jobId)),
       "approvals.listPending": () =>
-        read((e) => e.s.tx(() => ({ ...e.s.cursor(), data: pending(e.s, e.clock()) }))),
-      "approvals.revokeByJob": (p) => run((e) => e.revokeByJob(p.jobId, p.ticketId), false),
-      "bots.create": (input) => run((e) => e.configure(input)),
-      "bots.update": (input) => run((e) => e.configure(input, input.id, input.generation)),
-      "bots.updateUiSynth": (input) => run((e) => e.updateUiSynth(input), false),
-      "bots.setEvoEnabled": (p) => run((e) => setEvoEnabled(e, p), false),
+        read("approvals.listPending", (e) =>
+          e.s.tx(() => ({ ...e.s.cursor(), data: pending(e.s, e.clock()) })),
+        ),
+      "approvals.revokeByJob": (p) =>
+        run("approvals.revokeByJob", (e) => e.revokeByJob(p.jobId, p.ticketId), false),
+      "bots.create": (input) => run("bots.create", (e) => e.configure(input)),
+      "bots.update": (input) =>
+        run("bots.update", (e) => e.configure(input, input.id, input.generation)),
+      "bots.updateUiSynth": (input) =>
+        run("bots.updateUiSynth", (e) => e.updateUiSynth(input), false),
+      "bots.setEvoEnabled": (p) => run("bots.setEvoEnabled", (e) => setEvoEnabled(e, p), false),
       // Only model enrollment defers the live refresh to the L3 approval.
       // Offline trials retain their existing cold-start binding check.
       "harness.startTrial": (p) =>
         run(
+          "harness.startTrial",
           (e) => startTrial(e, p),
           !p || Object.getOwnPropertyDescriptor(p, "engine")?.value !== "model",
         ),
-      "harness.cancelTrial": ({ trialId }) => run((e) => cancelTrial(e, trialId), false),
-      "harness.listTrials": (p) => read((e) => listTrials(e.s, p)),
-      "harness.getTrial": ({ trialId }) => read((e) => getTrial(e.s, trialId)),
-      "bots.setStatus": (input) => run((e) => e.setStatus(input), false),
-      "jobs.dispatchCode": (input) => run((e) => dispatchCode(e, input)),
-      "jobs.handoff": (input) => run((e) => delegate(e, input)),
-      "jobs.grantCli": (input) => run((e) => e.grantCli(input.jobId)),
-      "jobs.dispatch": (input) => run((e) => e.dispatch(input)),
-      "jobs.cancel": (input) => run((e) => e.cancel(input.jobId), false),
+      "harness.cancelTrial": ({ trialId }) =>
+        run("harness.cancelTrial", (e) => cancelTrial(e, trialId), false),
+      "harness.listTrials": (p) => read("harness.listTrials", (e) => listTrials(e.s, p)),
+      "harness.getTrial": ({ trialId }) => read("harness.getTrial", (e) => getTrial(e.s, trialId)),
+      "bots.setStatus": (input) => run("bots.setStatus", (e) => e.setStatus(input), false),
+      "jobs.dispatchCode": (input) => run("jobs.dispatchCode", (e) => dispatchCode(e, input)),
+      "jobs.handoff": (input) => run("jobs.handoff", (e) => delegate(e, input)),
+      "jobs.grantCli": (input) => run("jobs.grantCli", (e) => e.grantCli(input.jobId)),
+      "jobs.dispatch": (input) => run("jobs.dispatch", (e) => e.dispatch(input)),
+      "jobs.cancel": (input) =>
+        run(
+          "jobs.cancel",
+          (e) => e.cancel(input.jobId, input.includeIndependent, input.expected),
+          false,
+        ),
       "approvals.decide": (input) =>
-        run((e) => {
-          const result = e.decide(input);
-          need(result.outcome !== "revoked", stale);
-          return result.jobId;
-        }, input.decision === "approve"),
+        run(
+          "approvals.decide",
+          (e) => {
+            const result = e.decide(input);
+            need(result.outcome !== "revoked", stale);
+            return result.jobId;
+          },
+          input.decision === "approve",
+        ),
       "jobs.verifyUnknownAction": (input) =>
         run(
+          "jobs.verifyUnknownAction",
           (e, signal) =>
             e.verifyJob(input.jobId, input.actionId, input.attempt, input.choice, signal),
           input.choice !== "abort",
         ),
-      "bots.setAutoTrigger": (input) => run((e) => e.routines.arm(input), false),
-      "routines.upsert": (input) => run((e) => e.routines.upsert(input), false),
-      "routines.list": () => read((e) => e.routines.list()),
+      "bots.setAutoTrigger": (input) =>
+        run("bots.setAutoTrigger", (e) => e.routines.arm(input), false),
+      "routines.upsert": (input) => run("routines.upsert", (e) => e.routines.upsert(input), false),
+      "routines.list": () => read("routines.list", (e) => e.routines.list()),
       "routines.setEnabled": (input) =>
-        run((e) => e.routines.setEnabled(input.id, input.enabled), false),
-      "routines.triggerNow": (input) => run((e) => e.routines.triggerNow(input.id, input.key)),
-      "memory.propose": (input) => run((e) => e.proposeMemory(input.jobId, input.addition)),
+        run("routines.setEnabled", (e) => e.routines.setEnabled(input.id, input.enabled), false),
+      "routines.triggerNow": (input) =>
+        run("routines.triggerNow", (e) => e.routines.triggerNow(input.id, input.key)),
+      "memory.propose": (input) =>
+        run("memory.propose", (e) => e.proposeMemory(input.jobId, input.addition)),
       "skills.list": () =>
-        read((e) => skills(e.s).map(({ id, botId, title }) => ({ id, botId, title }))),
-      "skills.extractFromJob": (input) => read((e) => extract(e.s, input.jobId)),
-      "skills.save": (input) => run((e) => saveSkill(e.s, input, e.clock())),
-      "jobs.getTrackSnapshot": () => read((e) => e.trackSnapshot()),
-      "jobs.listEventsSince": (input) => read((e) => e.s.events(input)),
+        read("skills.list", (e) =>
+          skills(e.s).map(({ id, botId, title }) => ({ id, botId, title })),
+        ),
+      "skills.extractFromJob": (input) =>
+        read("skills.extractFromJob", (e) => extract(e.s, input.jobId)),
+      "skills.save": (input) => run("skills.save", (e) => saveSkill(e.s, input, e.clock())),
+      "jobs.getTrackSnapshot": () => read("jobs.getTrackSnapshot", (e) => e.trackSnapshot()),
+      "jobs.listEventsSince": (input) => read("jobs.listEventsSince", (e) => e.s.events(input)),
       "workbench.previews": () =>
-        engine
+        engine && permit("workbench.previews")
           ? Stream.callback<{ jobId: string; partial: string; attempt: number }>(
               (queue) =>
                 Effect.acquireRelease(
@@ -403,7 +419,7 @@ export function botHandlers(
             )
           : Stream.empty,
       "jobs.subscribeDelta": (input) =>
-        engine
+        engine && permit("jobs.subscribeDelta")
           ? Stream.callback<ReturnType<typeof engine.s.events>>(
               (queue) =>
                 Effect.acquireRelease(

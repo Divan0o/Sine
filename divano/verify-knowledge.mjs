@@ -24,9 +24,14 @@ const content =
   "# 复核\n" + "记录\n".repeat(215) + "查找测试 αβ  \n" + "🙂".repeat(9000) + "\n完成\n";
 const client = new Client({ name: "desk-knowledge-test", version: "1.0.0" }, { capabilities: {} });
 const env = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" };
+// Never give a production helper an alternate account root. Exercise the
+// packaged MCP with a fake OS identity in a separate, disposable test process.
+// Neither this entrypoint nor SINE_CHECKS is shipped.
+const fixtureHelper = NodePath.join(home, "DeskNotes");
+const fixtureNode = NodePath.join(home, "node");
 const query = (request) =>
   JSON.parse(
-    NodeChildProcess.execFileSync(deskctl, ["kb"], {
+    NodeChildProcess.execFileSync(fixtureHelper, [], {
       input: JSON.stringify(request),
       encoding: "utf8",
       env,
@@ -63,6 +68,20 @@ async function call(name, args, blocked = false) {
   return data;
 }
 try {
+  NodeFS.copyFileSync(
+    NodePath.join(app, "Contents/MacOS/node"),
+    fixtureNode,
+    NodeFS.constants.COPYFILE_FICLONE,
+  );
+  NodeChildProcess.execFileSync("/usr/bin/swiftc", [
+    "-D",
+    "SINE_CHECKS",
+    "-parse-as-library",
+    "divano/macos/KnowledgeStore.swift",
+    "divano/macos/Packaging/NoteQuery.swift",
+    "-o",
+    fixtureHelper,
+  ]);
   NodeAssert.throws(() => query({ op: "status" }));
   console.log("PASS no configured folder fails closed");
   const blocked = [
@@ -115,9 +134,29 @@ try {
     "PASS private configuration required, CLI rejects writes, foreign roots, invalid pages and stale selection",
   );
   NodeAssert.equal(query({ op: "search", query: "查找测试" }).results[0].path, note);
+  NodeAssert.throws(() =>
+    NodeChildProcess.execFileSync(deskctl, ["kb"], { env, input: '{"op":"status"}' }),
+  );
+  const sealed = new Client({ name: "spoofed-home", version: "1.0" }, { capabilities: {} });
+  try {
+    await sealed.connect(
+      new StdioClientTransport({ command: deskctl, args: ["kb", "mcp"], env, stderr: "ignore" }),
+    );
+    NodeAssert.equal(
+      (await sealed.callTool({ name: "desk_kb_search", arguments: { query: "" } })).isError,
+      true,
+    );
+  } finally {
+    await sealed.close();
+  }
+  console.log("PASS signed knowledge CLI and MCP reject a substituted HOME");
   const transport = new StdioClientTransport({
-    command: deskctl,
-    args: ["kb", "mcp"],
+    command: fixtureNode,
+    args: [
+      "-e",
+      'require("node:os").userInfo=()=>({homedir:process.env.HOME});require(process.argv[1]).serveKnowledge("test")',
+      NodePath.join(app, "Contents/Resources/divano/macos/agent.cjs"),
+    ],
     env,
     stderr: "ignore",
   });

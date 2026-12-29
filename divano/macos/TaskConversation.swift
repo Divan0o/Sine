@@ -73,14 +73,28 @@ struct TaskConversation: View {
     return !raw["botId"].isEmpty && raw["botId"] != bot.id
   }
 
-  private var isWaitingReceiver: Bool {
+  private var isProjectWaitingCard: Bool {
     guard !isExplicitNew, let job else { return false }
-    return job["status"] == "waiting"
+    return job.isProjectCard && job["status"] == "waiting"
+  }
+
+  private var isBlankManualCard: Bool {
+    guard !isExplicitNew, let job else { return false }
+    return job.isBlankManualCard
+  }
+
+  private var isBlankReceiverCard: Bool {
+    guard !isExplicitNew, let job else { return false }
+    return job.isBlankReceiverCard
+  }
+
+  private var isWaitingReceiver: Bool {
+    isBlankReceiverCard
   }
 
   private var isEmptyCard: Bool {
     guard !isExplicitNew, let job else { return false }
-    return job["status"] == "waiting" || actualJobId == nil
+    return job.isBlankCard && !job.isBlankManualCard
   }
 
   private var canContinue: Bool {
@@ -145,7 +159,9 @@ struct TaskConversation: View {
     VStack(spacing: 0) {
       header
       Divider()
-      if let job, !job["projectId"].isEmpty, job.id == job["projectId"] {
+      if let job, isProjectWaitingCard {
+        projectWaitingPanel(job)
+      } else if let job, !job["projectId"].isEmpty, job.id == job["projectId"] {
         ProjectReader(model: model, bots: bots, root: job.id).id(job.id)
       } else {
         contentArea
@@ -154,10 +170,13 @@ struct TaskConversation: View {
         Button("查看项目与交付") { bots.openProject(model, root: job["projectId"]) }
           .buttonStyle(QuietButton()).padding(8)
       } else if readOnly {
+        let disabledProvider = !BotChoice.providers.contains(bot["provider"])
         readOnlyFooter(
           icon: bot["status"] == "archived" ? "archivebox" : "exclamationmark.triangle",
           title: bot["status"] == "archived" ? "已归档 · 仅查看" : "来源已停用 · 仅查看",
-          detail: nil
+          detail: disabledProvider ? "可查看历史记录或进行清理，不可新建或直接发送。" : nil,
+          actionTitle: disabledProvider ? "历史与清理" : nil,
+          action: disabledProvider ? { bots.settingsPage = "历史记录" } : nil
         )
       } else if isWorker {
         if let job, let execId = actualJobId, job["status"] == "completed", job["reply"].contains("diff --git ") {
@@ -165,20 +184,30 @@ struct TaskConversation: View {
         } else if let job, job["status"] == "completed", actualJobId != nil {
           Text("仅建议 · 未检测到可核对的 Git 补丁").font(.caption).foregroundStyle(Ink.sub)
         } else if job != nil, actualJobId == nil {
-          Text("空任务卡 · 暂无执行记录").font(.caption).foregroundStyle(Ink.sub)
+          Text("空收件卡 · 暂无执行记录").font(.caption).foregroundStyle(Ink.sub)
         }
+        let receiverJobId = isBlankReceiverCard ? job?.id : nil
         readOnlyFooter(
           icon: "person.badge.shield.checkmark",
           title: "Worker · 接收委派与已授权表单",
-          detail: "Worker Bot 不支持直派新任务或续聊。"
+          detail: "Worker Bot 不支持直派新任务或续聊。",
+          actionTitle: receiverJobId != nil ? "连接上游" : nil,
+          action: receiverJobId.map { id in
+            { bots.connect(model, sourceId: "", targetId: id, targetBot: bot.id) }
+          }
         )
       } else if isWaitingReceiver || isEmptyCard {
+        let receiverJobId = isWaitingReceiver ? job?.id : nil
         readOnlyFooter(
           icon: isWaitingReceiver ? "tray.and.arrow.down" : "doc",
           title: isWaitingReceiver ? "等待接收中 · 仅查看" : "空任务卡 · 暂无执行记录",
           detail: isWaitingReceiver
-            ? "当前空接收卡处于等待状态，暂不支持直派或续聊。"
-            : "此任务卡尚无实际执行记录，相关操作已禁用。"
+            ? "当前收件卡处于等待状态，暂不支持直派或续聊。"
+            : "此任务卡尚无实际执行记录，相关操作已禁用。",
+          actionTitle: receiverJobId != nil ? "连接上游" : nil,
+          action: receiverJobId.map { id in
+            { bots.connect(model, sourceId: "", targetId: id, targetBot: bot.id) }
+          }
         )
       } else {
         TaskComposer(
@@ -187,7 +216,7 @@ struct TaskConversation: View {
           composer: bots.composer,
           bot: bot,
           draftKey: draftKey,
-          previous: previous,
+          previous: isBlankManualCard ? "" : previous,
           isExplicitNew: isExplicitNew,
           targetLoaded: job != nil,
           targetMismatch: targetMismatch,
@@ -200,7 +229,10 @@ struct TaskConversation: View {
           busy: bots.draftBusy(draftKey),
           matchedModel: matchedModel,
           effortLevels: effortLevels,
-          bodyOnly: bodyOnlyBinding
+          bodyOnly: bodyOnlyBinding,
+          cardId: isBlankManualCard ? job?.id : nil,
+          cardVersion: isBlankManualCard ? job?.cardVersionInt : nil,
+          isBlankManualCard: isBlankManualCard
         )
       }
     }
@@ -223,8 +255,14 @@ struct TaskConversation: View {
     }
   }
 
-  private func readOnlyFooter(icon: String, title: String, detail: String?) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
+  private func readOnlyFooter(
+    icon: String,
+    title: String,
+    detail: String?,
+    actionTitle: String? = nil,
+    action: (() -> Void)? = nil
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
         Image(systemName: icon)
           .font(.system(size: 12, weight: .medium))
@@ -233,6 +271,12 @@ struct TaskConversation: View {
           .font(.system(size: 12, weight: .semibold))
           .foregroundStyle(Ink.sub)
           .lineLimit(1)
+        Spacer(minLength: 0)
+        if let actionTitle, let action {
+          Button(actionTitle, action: action)
+            .buttonStyle(QuietButton(pad: 6))
+            .font(.system(size: 11, weight: .medium))
+        }
       }
       if let detail, !detail.isEmpty {
         Text(verbatim: detail)
@@ -251,6 +295,109 @@ struct TaskConversation: View {
     )
     .padding(.horizontal, 8)
     .padding(.vertical, 8)
+  }
+
+  private func projectWaitingPanel(_ job: SineItem) -> some View {
+    VStack(spacing: 12) {
+      Image(systemName: "square.stack.3d.up")
+        .font(.system(size: 24))
+        .foregroundStyle(bot.trackColor)
+      Text(verbatim: job.cardTitle.or("项目保留卡"))
+        .font(.system(size: 15, weight: .semibold))
+      if !job.cardGoal.isEmpty {
+        Text(verbatim: job.cardGoal)
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.sub)
+          .multilineTextAlignment(.center)
+      }
+      Button("跳至项目") { bots.openProject(model, root: job["projectId"]) }
+        .buttonStyle(QuietButton(prominent: true, pad: 10))
+    }
+    .padding(16)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private func blankCardPanel(_ job: SineItem, isManual: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 6) {
+        Text(isManual ? "手动草稿卡" : "收件卡")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(isManual ? bot.trackColor : Ink.sub)
+          .padding(.horizontal, 7)
+          .frame(height: 20)
+          .background((isManual ? bot.trackColor : Ink.sub).opacity(0.14), in: Capsule())
+        if let version = job.cardVersionInt {
+          Text(verbatim: "v\(version)")
+            .font(StudioInk.label)
+            .foregroundStyle(Ink.sub)
+        }
+        Spacer(minLength: 4)
+        if !readOnly && job.cardVersionInt != nil {
+          Button {
+            bots.beginEditCard(job)
+          } label: {
+            Label("编辑", systemImage: "pencil")
+              .font(.system(size: 11, weight: .medium))
+          }
+          .buttonStyle(QuietButton(pad: 6))
+          .disabled(bots.cardBusy(job.id) || !model.online)
+          .accessibilityIdentifier("edit-card-inline")
+        }
+      }
+      Text(verbatim: job.cardTitle.or(isManual ? "未命名草稿卡" : "未命名收件卡"))
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(Ink.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+      if !job.cardGoal.isEmpty {
+        Text(verbatim: job.cardGoal)
+          .font(.system(size: 12.5))
+          .foregroundStyle(Ink.sub)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text(isManual ? "尚未填写任务目标，可点击「编辑」补充目标与标题。" : "尚未填写收件说明。")
+          .font(.system(size: 12))
+          .foregroundStyle(Ink.sub)
+      }
+      Divider().opacity(0.6)
+      Text(
+        isManual
+          ? "首次发送前可编辑标题与目标、选择思考强度、添加附件或配置上下游。建卡和改名不会调用模型。"
+          : "等待上游委派或已授权表单投递。可先连接上游或查看收件轮次。"
+      )
+      .font(.system(size: 11))
+      .foregroundStyle(Ink.sub)
+      .fixedSize(horizontal: false, vertical: true)
+      HStack(spacing: 8) {
+        if isManual {
+          Button {
+            bots.connect(model, sourceId: job.id, targetId: "", targetBot: bot.id)
+          } label: {
+            Label("配置上下游", systemImage: "point.3.connected.trianglepath.dotted")
+              .font(.system(size: 11.5))
+          }
+          .buttonStyle(QuietButton(pad: 7))
+          .disabled(!model.online)
+        } else {
+          Button {
+            bots.connect(model, sourceId: "", targetId: job.id, targetBot: bot.id)
+          } label: {
+            Label("连接上游 / 轮次", systemImage: "tray.and.arrow.down")
+              .font(.system(size: 11.5))
+          }
+          .buttonStyle(QuietButton(pad: 7))
+          .disabled(!model.online)
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Ink.chip.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .stroke(Ink.border, lineWidth: 1)
+    )
   }
 
   private var header: some View {
@@ -281,12 +428,19 @@ struct TaskConversation: View {
           } label: {
             Label("重命名…", systemImage: "pencil")
           }
-          if !isWorker {
+          if let job, job.isIndependentCard, job.cardVersionInt != nil {
             Button {
-              bots.newTask(bot.id)
+              bots.beginEditCard(job)
             } label: {
-              Label("新任务", systemImage: "square.and.pencil")
+              Label("编辑标题与目标…", systemImage: "square.and.pencil")
             }
+          }
+          Button {
+            bots.beginCreateCard(model, botId: bot.id)
+          } label: {
+            Label(isWorker ? "新建收件卡…" : "新建任务卡…", systemImage: "plus.square")
+          }
+          if !isWorker {
             let saved = bots.composer.savedDrafts(for: bot.id)
             if !saved.isEmpty {
               Menu("未发送的草稿") {
@@ -360,7 +514,9 @@ struct TaskConversation: View {
             .foregroundStyle(bot.trackColor)
             .help("复制任务 ID")
           }
-          Text(verbatim: BotPanel.statusLabel(job))
+          Text(verbatim: (job.isIndependentCard && !job.cardTitle.isEmpty)
+            ? job.cardTitle + " · " + BotPanel.statusLabel(job)
+            : BotPanel.statusLabel(job))
             .font(.system(size: 11))
             .foregroundStyle(Ink.sub)
             .lineLimit(1)
@@ -382,8 +538,8 @@ struct TaskConversation: View {
             .lineLimit(1)
         }
         Spacer(minLength: 4)
-        if !isExplicitNew && !readOnly && !isWorker {
-          Button("新任务") { bots.newTask(bot.id) }
+        if !readOnly {
+          Button(isWorker ? "新建收件卡" : "新任务") { bots.beginCreateCard(model, botId: bot.id) }
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(bot.trackColor)
@@ -478,23 +634,31 @@ struct TaskConversation: View {
             .disabled(bots.busy || !model.online || actualJobId == nil || bots.history.isEmpty)
           }
           if let job {
-            TaskLinks(
-              model: model,
-              bots: bots,
-              job: job,
-              canContinue: canContinue,
-              drafts: bots.composer, draftKey: draftKey,
-              validUpstreamCount: validUpstreamCount
-            ).disabled(readOnly)
+            if isBlankManualCard {
+              blankCardPanel(job, isManual: true)
+            } else if isBlankReceiverCard {
+              blankCardPanel(job, isManual: false)
+            } else {
+              TaskLinks(
+                model: model,
+                bots: bots,
+                job: job,
+                canContinue: canContinue,
+                drafts: bots.composer, draftKey: draftKey,
+                validUpstreamCount: validUpstreamCount
+              ).disabled(readOnly)
+            }
           } else {
             missingTargetNotice
           }
-          ForEach(turns) { turn in
-            turnView(turn)
-              .id(turn.id)
-          }
-          if let job {
-            jobFooter(job)
+          if !isBlankManualCard && !isBlankReceiverCard {
+            ForEach(turns) { turn in
+              turnView(turn)
+                .id(turn.id)
+            }
+            if let job {
+              jobFooter(job)
+            }
           }
           }
           Color.clear.frame(height:1).id("conversation-bottom")
@@ -606,7 +770,7 @@ struct TaskConversation: View {
   }
 
   private var newTaskButton: some View {
-    Button("新任务") { bots.newTask(bot.id) }
+    Button("新任务") { bots.beginCreateCard(model, botId: bot.id) }
       .buttonStyle(QuietButton(pad: 6))
   }
 
@@ -707,14 +871,11 @@ struct TaskConversation: View {
       Button("查看并确认") { model.showBotReader("botInbox") }
         .buttonStyle(QuietButton(hot: true, pad: 6))
     }
-    if ["running", "queued", "needs_approval", "blocked"].contains(job["status"]) && job["trialId"].isEmpty {
-      let execId = actualJobId
-      Button("取消任务") {
-        guard let execId else { return }
-        bots.send(model, "jobs.cancel", ["jobId": execId])
-      }
-      .buttonStyle(QuietButton(pad: 6))
-      .disabled(execId == nil || bots.jobBusy(execId ?? "") || !model.online)
+    if ["running", "queued", "needs_approval", "blocked","completed"].contains(job["status"]),
+      job["trialId"].isEmpty, job["projectId"].isEmpty, let id = actualJobId {
+      StopBranch(model: model, bots: bots, management: bots.management, jobId: id,
+                 finished: job["status"] == "completed")
+        .disabled(bots.jobBusy(id) || !model.online)
     }
   }
 
@@ -792,6 +953,9 @@ private struct TaskComposer: View {
   let matchedModel: SineItem?
   let effortLevels: [SineItem]
   @Binding var bodyOnly: Bool
+  var cardId: String? = nil
+  var cardVersion: Int? = nil
+  var isBlankManualCard: Bool = false
 
   @SineState private var isDropTargeted = false
   @SineState private var isTextDropHovered = false
@@ -828,7 +992,7 @@ private struct TaskComposer: View {
   private var inactive: Bool { bot["status"] != "active" }
   private var modelOffline: Bool { !online || matchedModel == nil }
   private var isEmptyTargetCard: Bool {
-    guard !isExplicitNew, let targetJob else { return false }
+    guard !isExplicitNew, !isBlankManualCard, let targetJob else { return false }
     return targetJob["status"] == "waiting" || (targetExecId?.isEmpty != false)
   }
   private var canContinueTarget: Bool {
@@ -837,7 +1001,9 @@ private struct TaskComposer: View {
       && targetJob["trialId"].isEmpty
       && (bots.history.last?.id == targetJob.id || bots.history.last?.id == targetExecId)
   }
-  private var canSendTarget: Bool { isExplicitNew || canContinueTarget }
+  private var canSendTarget: Bool {
+    isExplicitNew || (isBlankManualCard && cardId != nil && cardVersion != nil) || canContinueTarget
+  }
   private var canLinkExistingTask: Bool {
     guard let targetJob else { return false }
     return targetJob["trialId"].isEmpty && online && !busy
@@ -878,12 +1044,14 @@ private struct TaskComposer: View {
     bots.sendTurn(
       model,
       bot: bot,
-      previous: previous,
+      previous: isBlankManualCard ? "" : previous,
       text: currentText,
       draftKey: draftKey,
       thinking: effectiveEffort,
-      bodyOnly: bodyOnly,
-      attachmentIds: committedAttachments.map(\.id)
+      bodyOnly: isBlankManualCard ? false : bodyOnly,
+      attachmentIds: committedAttachments.map(\.id),
+      cardId: isBlankManualCard ? cardId : nil,
+      cardVersion: isBlankManualCard ? cardVersion : nil
     )
   }
 
@@ -1038,6 +1206,7 @@ private struct TaskComposer: View {
   private var placeholder: String {
     if !supportedProvider { return "当前来源暂不支持" }
     if inactive { return "Bot 已暂停，可先起草" }
+    if isBlankManualCard { return "输入首发任务内容…" }
     if isExplicitNew { return "输入新任务…" }
     if targetMismatch { return "当前任务不属于此 Bot" }
     if !targetLoaded { return "载入中，可先起草…" }
@@ -1057,14 +1226,21 @@ private struct TaskComposer: View {
     if matchedModel == nil { return "当前模型离线，可先编辑草稿" }
     if targetMismatch { return "任务不属于此 Bot，无法发送" }
     if !isExplicitNew && !targetLoaded { return "任务详情尚未载入，暂不可发送" }
-    if let targetJob, !targetJob["trialId"].isEmpty { return "对照任务不可继续，请点新任务" }
-    if let targetJob, targetJob["status"] != "completed" {
+    if isBlankManualCard && cardVersion == nil { return "卡片版本未知，请刷新轨道后核对。" }
+    if !isBlankManualCard, let targetJob, !targetJob["trialId"].isEmpty { return "对照任务不可继续，请点新任务" }
+    if !isBlankManualCard, let targetJob, targetJob["status"] != "completed" {
       return "任务\(BotPanel.statusLabel(targetJob))，暂不可继续"
     }
     if isStagingAttachments { return "正在净化并暂存附件…" }
     if currentText.utf16.count > 4096 { return "已超出 4096 字符上限" }
     if !committedAttachments.isEmpty && currentText.trimmed.isEmpty {
       return "已附加 \(committedAttachments.count) 项 · 请补充说明文字"
+    }
+    if isBlankManualCard {
+      if !committedAttachments.isEmpty {
+        return "首次发送 · 含 \(committedAttachments.count) 项附件 · 外发必审"
+      }
+      return "首次发送 · 外发必审"
     }
     if isExplicitNew {
       if !committedAttachments.isEmpty {
@@ -1100,6 +1276,7 @@ private struct TaskComposer: View {
       || inactive
       || modelOffline
       || targetMismatch
+      || (isBlankManualCard && cardVersion == nil)
   }
 
   private var fullModelHelp: String {
@@ -1378,7 +1555,7 @@ private struct TaskComposer: View {
             Label("仅发正文", systemImage: "text.alignleft")
           }
         }
-        .disabled(isExplicitNew || (!bodyOnly && hasActiveAttachments))
+        .disabled(isExplicitNew || isBlankManualCard || (!bodyOnly && hasActiveAttachments))
       } label: {
         Image(systemName: "plus")
           .font(.system(size: 12, weight: .semibold))

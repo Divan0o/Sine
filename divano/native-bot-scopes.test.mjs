@@ -1,0 +1,338 @@
+import * as NodeAssert from "node:assert/strict";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+import * as NodeURL from "node:url";
+import {
+  botIssueCode,
+  botIssues,
+  botRpcAccess,
+  hasBotRpcAccess,
+} from "./macos/native/botShared.mjs";
+import { handleBot, openBots } from "./macos/native/bots.mjs";
+
+const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+const desktopSession = (scopes) => ({
+  method: "browser-session-cookie",
+  subject: "one-time-token",
+  scopes,
+});
+const baseScopes = ["orchestration:operate", "filesystem:write"];
+const fullDesktopScopes = [...baseScopes, "access:write"];
+
+NodeTest.test("botIssues and botIssueCode map known errors stably without -1 or leaks", () => {
+  NodeAssert.equal(botIssues[10], "本机任务授权无效，请重新授权。");
+  NodeAssert.equal(botIssues[11], "任务层级超出限制。");
+  botIssues.forEach((message, index) => {
+    NodeAssert.equal(botIssueCode(message), String(index));
+  });
+  NodeAssert.equal(botIssueCode("无法连接任务库，请核对本机服务。"), "unavailable");
+  for (const unknown of [
+    "",
+    "unmapped error /Users/secret token=abc",
+    "toString",
+    "__proto__",
+    undefined,
+    null,
+    -1,
+    10,
+    { toString: () => botIssues[0] },
+  ]) {
+    const code = botIssueCode(unknown);
+    NodeAssert.equal(code, "unknown");
+    NodeAssert.notEqual(code, "-1");
+  }
+});
+
+NodeTest.test(
+  "RPC access matrix restricts high-impact and sensitive endpoints while preserving safe low-scope reads",
+  () => {
+    const methods = Object.keys(botRpcAccess);
+    NodeAssert.equal(methods.length, 68);
+    const lowScopeReads = methods.filter((m) => botRpcAccess[m] === "read").sort();
+    NodeAssert.deepEqual(lowScopeReads, [
+      "bots.get",
+      "bots.list",
+      "harness.listTrials",
+      "skills.list",
+    ]);
+
+    const mustRequireDesktop = [
+      "remote.getStatus",
+      "remote.createPairSession",
+      "remote.listDevices",
+      "remote.revokeDevice",
+      "workbench.startProject",
+      "workbench.getProject",
+      "workbench.confirmPlan",
+      "workbench.resolveProject",
+      "workbench.setProjectState",
+      "workbench.previewImage",
+      "workbench.stageAttachment",
+      "workbench.proposePatch",
+      "workbench.configureTrigger",
+      "workbench.submitForm",
+      "workbench.resolveForm",
+      "workbench.retryForm",
+      "workbench.listRounds",
+      "workbench.createCard",
+      "workbench.updateCard",
+      "workbench.manage",
+      "workbench.create",
+      "workbench.rename",
+      "workbench.reconnect",
+      "workbench.track",
+      "workbench.move",
+      "workbench.search",
+      "workbench.previews",
+      "workbench.reorder",
+      "workbench.link",
+      "workbench.send",
+      "workbench.history",
+      "workbench.preferences",
+      "workbench.info",
+      "bots.syncMarkdownFiles",
+      "bots.create",
+      "bots.update",
+      "bots.updateUiSynth",
+      "bots.setEvoEnabled",
+      "bots.setStatus",
+      "bots.setAutoTrigger",
+      "jobs.list",
+      "jobs.get",
+      "jobs.dispatchCode",
+      "jobs.handoff",
+      "jobs.grantCli",
+      "jobs.dispatch",
+      "jobs.cancel",
+      "jobs.verifyUnknownAction",
+      "jobs.getTrackSnapshot",
+      "jobs.listEventsSince",
+      "jobs.subscribeDelta",
+      "approvals.listPending",
+      "approvals.revokeByJob",
+      "approvals.decide",
+      "harness.startTrial",
+      "harness.cancelTrial",
+      "harness.getTrial",
+      "routines.list",
+      "routines.upsert",
+      "routines.setEnabled",
+      "routines.triggerNow",
+      "memory.propose",
+      "skills.extractFromJob",
+      "skills.save",
+    ];
+    for (const method of mustRequireDesktop) {
+      NodeAssert.equal(botRpcAccess[method], "desktop", method);
+    }
+
+    const full = desktopSession(fullDesktopScopes);
+    const noAccessWrite = desktopSession(baseScopes);
+    for (const method of methods) {
+      NodeAssert.equal(hasBotRpcAccess(method, full, true), true, method);
+      NodeAssert.equal(hasBotRpcAccess(method, full, false), false, method);
+      NodeAssert.equal(hasBotRpcAccess(method, full, 1), false, method);
+      NodeAssert.equal(
+        hasBotRpcAccess(method, noAccessWrite, true),
+        lowScopeReads.includes(method),
+        method,
+      );
+      for (const incomplete of [
+        null,
+        undefined,
+        desktopSession(["orchestration:read"]),
+        desktopSession(["orchestration:operate"]),
+        desktopSession(["filesystem:write"]),
+        desktopSession(["access:write"]),
+        desktopSession(["orchestration:operate", "access:write"]),
+        desktopSession(["filesystem:write", "access:write"]),
+        { ...full, method: "bearer-access-token" },
+        { ...full, method: "dpop-access-token" },
+        { ...full, subject: "desktop-bootstrap" },
+        { ...full, subject: "pairing-link" },
+        { ...full, scopes: "access:write" },
+      ]) {
+        NodeAssert.equal(hasBotRpcAccess(method, incomplete, true), false, method);
+      }
+    }
+
+    for (const invalidMethod of [
+      "server.getSettings",
+      "toString",
+      "constructor",
+      "__proto__",
+      "",
+      null,
+      123,
+    ]) {
+      NodeAssert.equal(hasBotRpcAccess(invalidMethod, full, true), false);
+    }
+  },
+);
+
+NodeTest.test(
+  "bridge maps cli denied, depth limit, stale approval and rejects missing or malicious issue codes",
+  async () => {
+    const events = [];
+    const calls = [];
+    const daemon_epoch = NodeCrypto.randomUUID();
+    const jobId = NodeCrypto.randomUUID();
+    const botId = NodeCrypto.randomUUID();
+    const ticketId = NodeCrypto.randomUUID();
+    const token = NodeCrypto.randomUUID();
+    let reply = { ok: false, issue: "10" };
+    const c = {
+      extra: new Set(),
+      emit: (event, value) => events.push({ event, value }),
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        async request(method) {
+          if (method === "jobs.getTrackSnapshot")
+            return {
+              daemon_epoch,
+              cursor_seq: 1,
+              data: { tickets: [{ id: ticketId, jobId, token }] },
+            };
+          calls.push(method);
+          return reply;
+        },
+      },
+    };
+    await openBots(c);
+    const [ticket] = events.find((e) => e.event === "botInbox").value.tickets;
+    const call = async (method, fields, nextReply) => {
+      reply = nextReply;
+      const requestId = NodeCrypto.randomUUID();
+      await handleBot(c, { method, requestId, ...fields });
+      return events.find((e) => e.event === "botResult" && e.value.requestId === requestId).value;
+    };
+
+    NodeAssert.equal(
+      (await call("jobs.grantCli", { jobId }, { ok: false, issue: "10" })).issue,
+      botIssues[10],
+    );
+    NodeAssert.equal(
+      (
+        await call(
+          "jobs.dispatch",
+          { botId, prompt: "hello", key: NodeCrypto.randomUUID() },
+          { ok: false, issue: "11" },
+        )
+      ).issue,
+      botIssues[11],
+    );
+    NodeAssert.equal(
+      (
+        await call(
+          "approvals.decide",
+          { ticketId, ref: ticket.ref, decision: "approve" },
+          { ok: false, issue: "1" },
+        )
+      ).issue,
+      botIssues[1],
+    );
+    NodeAssert.ok(calls.includes("approvals.decide"));
+    NodeAssert.equal(
+      (await call("jobs.cancel", { jobId }, { ok: false, issue: 9 })).issue,
+      botIssues[9],
+    );
+    NodeAssert.equal(
+      (await call("jobs.cancel", { jobId }, { ok: false, issue: "unavailable" })).issue,
+      "无法连接任务库，请核对本机服务。",
+    );
+
+    for (const badIssue of [
+      "-1",
+      "unknown",
+      "toString",
+      "constructor",
+      "__proto__",
+      undefined,
+      null,
+      { toString: () => "0" },
+      "raw /Users/private token=secret",
+    ]) {
+      const res = await call("jobs.cancel", { jobId }, { ok: false, issue: badIssue });
+      NodeAssert.equal(res.issue, "操作未确认，请刷新核对。没有自动重发。");
+    }
+
+    const remoteErr = await call(
+      "remote.getStatus",
+      {},
+      { ok: false, issue: { toString: () => "policy" } },
+    );
+    NodeAssert.equal(remoteErr.issue, "操作未确认，请刷新核对。没有自动重发。");
+    const remoteOff = await call(
+      "remote.getStatus",
+      {},
+      { ok: true, enabled: false, problem: { toString: () => "network" } },
+    );
+    NodeAssert.equal(remoteOff.remote.notice, "");
+    NodeAssert.ok(!JSON.stringify(events).includes(token));
+    NodeAssert.doesNotMatch(JSON.stringify(events), /Users|private|secret/);
+    for (const close of c.extra) close();
+  },
+);
+
+NodeTest.test(
+  "bridge fails closed when denied sensitive reads or snapshot return null",
+  async () => {
+    const events = [];
+    const id = NodeCrypto.randomUUID();
+    const c = {
+      extra: new Set(),
+      emit: (event, value) => events.push({ event, value }),
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        request: async () => null,
+      },
+    };
+    await NodeAssert.rejects(openBots(c));
+    NodeAssert.equal(events[0].event, "botInbox");
+    NodeAssert.equal(events[0].value.issue, "无法连接任务库，请核对本机服务。");
+    for (const [method, fields] of [
+      ["jobs.get", { jobId: id }],
+      ["jobs.list", { botId: id }],
+      ["workbench.track", { botId: id }],
+      ["workbench.history", { jobId: id }],
+      ["workbench.search", { query: "#T-1" }],
+      ["workbench.getProject", { root: id }],
+      ["workbench.listRounds", { cardId: id, offset: 0 }],
+      ["workbench.info", { botId: id }],
+      ["harness.getTrial", { trialId: id }],
+      ["skills.extractFromJob", { jobId: id }],
+    ]) {
+      const requestId = NodeCrypto.randomUUID();
+      await handleBot(c, { method, requestId, ...fields });
+      const result = events.find((e) => e.event === "botResult" && e.value.requestId === requestId);
+      NodeAssert.ok(result?.value.issue, method);
+    }
+    for (const close of c.extra) close();
+  },
+);
+
+NodeTest.test(
+  "rpc.ts binds every matrix endpoint, checks permit before refresh, and avoids -1 mapping",
+  () => {
+    const rpcPath = NodePath.join(here, "../apps/sine/src/bot/rpc.ts");
+    const source = NodeFS.readFileSync(rpcPath, "utf8");
+    for (const method of Object.keys(botRpcAccess)) {
+      if (method.startsWith("remote.")) {
+        NodeAssert.ok(source.includes(`"${method}": manage(`), method);
+      } else {
+        NodeAssert.ok(source.includes(`"${method}":`), method);
+      }
+    }
+    NodeAssert.ok(source.includes("botIssueCode(message)"));
+    NodeAssert.ok(!source.includes("knownIssues.indexOf("));
+    NodeAssert.ok(source.includes('permit("workbench.previews")'));
+    NodeAssert.ok(source.includes('permit("jobs.subscribeDelta")'));
+    const permitIndex = source.indexOf("if (!permit(method))");
+    const refreshIndex = source.indexOf("if (check) yield* service.refresh;");
+    NodeAssert.ok(permitIndex > 0 && refreshIndex > permitIndex);
+  },
+);

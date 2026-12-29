@@ -67,7 +67,7 @@ NodeTest.test(
     for (let i = 0; i < 2; i++) {
       await f.restart();
       const store = f.engine().s;
-      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 7);
+      NodeAssert.equal(store.get("PRAGMA user_version").user_version, 8);
       NodeAssert.equal(store.get("PRAGMA foreign_keys").foreign_keys, 1);
       NodeAssert.deepEqual(store.all("PRAGMA foreign_key_check"), []);
       NodeAssert.deepEqual(
@@ -851,8 +851,10 @@ NodeTest.test(
         await Promise.all(exits);
         // The leaders' close events can precede reaping of orphaned descendants.
         // All six PIDs must disappear inside this same two-second subtest.
-        while (pids.some(running) && !cancelTest.signal.aborted)
-          await new Promise((resolve) => setTimeout(resolve, 5));
+        await cancelTest.waitFor(() => NodeAssert.ok(!pids.some(running)), {
+          interval: 5,
+          timeout: 2000,
+        });
         NodeAssert.ok(pids.every((pid) => !running(pid)));
       },
     );

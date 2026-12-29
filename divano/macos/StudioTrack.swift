@@ -78,7 +78,6 @@ struct StudioTrack: View, Equatable {
   let reorder: TrackReorderController?
   let wires: TaskWireController?
 
-  @SineState private var editing = false
   @SineState private var rowVisible = false
 
   init(
@@ -120,23 +119,8 @@ struct StudioTrack: View, Equatable {
     self.wires = wires
   }
 
-  private var paused: Bool { bot["status"] == "paused" }
   private var tint: Color { bot.trackColor }
   private var laneAnimate: Bool { animate && rowVisible }
-
-  private var providerLabel: String {
-    switch bot["provider"] {
-    case "gemini": return "来源已停用 · 仅查看"
-    case "codex": return "Codex"
-    case "antigravity": return "Antigravity"
-    default: return "来源已停用 · 仅查看"
-    }
-  }
-
-  private func configure() {
-    bots.editor = bot
-    model.show("bots")
-  }
 
   var body: some View {
     let groups = BotStudio.clipGroups(jobs)
@@ -146,7 +130,23 @@ struct StudioTrack: View, Equatable {
     } ?? false
 
     HStack(spacing: 0) {
-      botHead
+      TrackHead(
+        model: model,
+        bots: bots,
+        bot: bot,
+        solo: $solo,
+        laneAnimate: laneAnimate,
+        canReorderBots: canReorderBots,
+        botOrderIds: botOrderIds,
+        trackHeight: trackHeight,
+        reorder: reorder
+      )
+      .equatable()
+      .accessibilityElement(children: .contain)
+      .accessibilityLabel(bot["name"])
+      .accessibilityIdentifier("bot-\(bot.id)")
+      .accessibilityValue(chosen ? "已选中" : "")
+      .accessibilityAddTraits(chosen ? .isSelected : [])
       Rectangle()
         .fill(chosen ? tint.opacity(0.45) : Ink.hairline)
         .frame(width: 1, height: trackHeight)
@@ -203,13 +203,80 @@ struct StudioTrack: View, Equatable {
       rowVisible = false
     }
   }
+}
+
+// Selection changes only the row outline and AX state. Keep the menus, drag
+// handle and waveform alive when switching tracks or picking another task.
+private struct TrackHead: View, Equatable {
+  private let trackVersion: UInt64
+  private let soloID: String
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.bots === rhs.bots && lhs.model === rhs.model && lhs.trackVersion == rhs.trackVersion
+      && lhs.bot.id == rhs.bot.id
+      && lhs.laneAnimate == rhs.laneAnimate && lhs.soloID == rhs.soloID
+      && lhs.canReorderBots == rhs.canReorderBots && lhs.botOrderIds == rhs.botOrderIds
+      && lhs.trackHeight == rhs.trackHeight && lhs.reorder === rhs.reorder
+  }
+  let model: SineSession
+  let bots: BotSlice
+  let bot: SineItem
+  @Binding var solo: String
+  let laneAnimate: Bool
+  let canReorderBots: Bool
+  let botOrderIds: [String]
+  let trackHeight: CGFloat
+  let reorder: TrackReorderController?
+
+  @SineState private var editing = false
+  @SineState private var confirmingRemoval = false
+
+  init(
+    model: SineSession,
+    bots: BotSlice,
+    bot: SineItem,
+    solo: Binding<String>,
+    laneAnimate: Bool,
+    canReorderBots: Bool,
+    botOrderIds: [String],
+    trackHeight: CGFloat,
+    reorder: TrackReorderController?
+  ) {
+    self.model = model
+    self.bots = bots
+    self.bot = bot
+    _solo = solo
+    self.laneAnimate = laneAnimate
+    self.trackVersion = bots.trackVersion
+    self.soloID = solo.wrappedValue
+    self.canReorderBots = canReorderBots
+    self.botOrderIds = botOrderIds
+    self.trackHeight = trackHeight
+    self.reorder = reorder
+  }
+
+  private var paused: Bool { bot["status"] == "paused" }
+  private var tint: Color { bot.trackColor }
+
+  private var providerLabel: String {
+    switch bot["provider"] {
+    case "gemini": return "来源已停用 · 仅查看"
+    case "codex": return "Codex"
+    case "antigravity": return "Antigravity"
+    default: return "来源已停用 · 仅查看"
+    }
+  }
+
+  private func configure() {
+    bots.editor = bot
+    model.show("bots")
+  }
 
   private func pressTitle(_ count: Int) {
     if count == 2 && BotChoice.providers.contains(bot["provider"]) { configure() }
     else { bots.selectTrack(model, bot.id) }
   }
 
-  private var botHead: some View {
+  var body: some View {
     let canMoveUp = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: -1) != nil
     let canMoveDown = canReorderBots && BotDrop.movedStep(botOrderIds, id: bot.id, delta: 1) != nil
 
@@ -269,11 +336,37 @@ struct StudioTrack: View, Equatable {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
       .overlay {
-        TrackTitleClick(botId: bot.id, select: pressTitle)
+        WorkbenchClick(key: bot.id, select: pressTitle)
           .accessibilityHidden(true)
       }
 
+      Button {
+        bots.beginCreateCard(model, botId: bot.id)
+      } label: {
+        Image(systemName: "plus")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(BotChoice.providers.contains(bot["provider"]) ? Ink.text : Ink.sub)
+          .frame(width: 20, height: 22)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(bot["status"] == "archived")
+      .help(
+        BotChoice.providers.contains(bot["provider"])
+          ? (bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…")
+          : "来源已停用，仅查看历史与清理"
+      )
+      .accessibilityLabel(bot["role"] == "worker" ? "新建收件卡" : "新建任务卡")
+      .accessibilityIdentifier("create-card-\(bot.id)")
+
       Menu {
+        Button {
+          bots.beginCreateCard(model, botId: bot.id)
+        } label: {
+          Label(bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…", systemImage: "plus.square")
+        }
+        .disabled(bot["status"] == "archived")
+        Divider()
         Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
           solo = solo == bot.id ? "" : bot.id
         }
@@ -300,6 +393,19 @@ struct StudioTrack: View, Equatable {
             bots.setTrack(model, bot, paused ? "active" : "paused")
           }
           Button("Bot 设置…") { configure() }
+        } else {
+          Divider()
+          Button {
+            bots.settingsPage = "历史记录"
+          } label: {
+            Label("历史与清理…", systemImage: "clock.arrow.circlepath")
+          }
+        }
+        if !bot.isRemoved {
+          Divider()
+          Button("从工作台删除，保留历史和文件…", role: .destructive) {
+            confirmingRemoval = true
+          }
         }
       } label: {
         Image(systemName: "ellipsis")
@@ -311,7 +417,7 @@ struct StudioTrack: View, Equatable {
     }
     .padding(.leading, 4)
     .padding(.trailing, 6)
-    .frame(width: 184, height: trackHeight)
+    .frame(width: 204, height: trackHeight)
     .contentShape(Rectangle())
     .onTapGesture {
       if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type) {
@@ -320,39 +426,37 @@ struct StudioTrack: View, Equatable {
         pressTitle(1)
       }
     }
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel(bot["name"])
-    .accessibilityIdentifier("bot-\(bot.id)")
-    .accessibilityValue(chosen ? "已选中" : "")
-    .accessibilityAddTraits(chosen ? .isSelected : [])
+    .sheet(isPresented: $confirmingRemoval) {
+      BotRemovalSheet(model: model, bots: bots, bot: bot)
+    }
   }
 }
 
-// SwiftUI's tap recognizer ignores a click delivered while the window is inactive.
-// Accept activation clicks only over the non-destructive track title.
-private struct TrackTitleClick: NSViewRepresentable {
-  let botId: String
+// Use the same press/release bounds for non-destructive navigation even
+// when the first mouse event arrives before SwiftUI activates the window.
+struct WorkbenchClick: NSViewRepresentable {
+  let key: String
   let select: (Int) -> Void
 
   func makeNSView(context: Context) -> HitArea { HitArea() }
   func updateNSView(_ view: HitArea, context: Context) {
-    view.botId = botId
+    view.key = key
     view.select = select
   }
   final class HitArea: NSView {
-    var botId = ""
+    var key = ""
     var select: ((Int) -> Void)?
     private var pressed: String?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
-      pressed = event.buttonNumber == 0 ? botId : nil
+      pressed = event.buttonNumber == 0 ? key : nil
     }
     override func mouseDragged(with event: NSEvent) {
       if !bounds.contains(convert(event.locationInWindow, from:nil)) { pressed = nil }
     }
     override func mouseUp(with event: NSEvent) {
       defer { pressed = nil }
-      guard pressed == botId, bounds.contains(convert(event.locationInWindow, from:nil)) else { return }
+      guard pressed == key, bounds.contains(convert(event.locationInWindow, from:nil)) else { return }
       select?(event.clickCount)
     }
   }
