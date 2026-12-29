@@ -359,7 +359,13 @@ function urgentControl(a) {
   );
 }
 
+const projectDecisions = new Set([
+  "workbench.confirmPlan",
+  "workbench.resolveProject",
+  "workbench.setProjectState",
+]);
 const formMethods = new Set([
+  ...projectDecisions,
   "workbench.startProject",
   "workbench.configureTrigger",
   "workbench.submitForm",
@@ -618,12 +624,15 @@ class Inbox {
       this.pending.delete(target);
     }
   }
-  async act(a) {
+  async act(a, signal) {
+    // Only the shared historical queue supplies cancellation. A tab switch never
+    // interrupts another reader's request, the projection stream or a write.
+    const read = (fields) => this.c.rpc.request(a.method, fields, { signal });
     let payload;
     switch (a.method) {
       case "workbench.previewImage": {
         need(this.tickets.has(a.ticketId), messages[0]);
-        const row = await this.c.rpc.request(a.method, pick(a, ["ticketId", "index"]));
+        const row = await read(pick(a, ["ticketId", "index"]));
         need(row?.base64 && this.tickets.has(a.ticketId), messages[0]);
         return {
           imagePreview: {
@@ -639,7 +648,7 @@ class Inbox {
         return { ...pick(file, ["id", "name", "mime", "size", "digest"]), key: a.key };
       }
       case "workbench.getProject": {
-        const row = await this.c.rpc.request(a.method, { root: a.root });
+        const row = await read({ root: a.root });
         need(
           row?.id === a.root &&
             Array.isArray(row.rows) &&
@@ -650,9 +659,27 @@ class Inbox {
         );
         return {
           project: {
-            ...pick(row, [...projectFields, "action", "issue", "received", "total", "plan"]),
+            ...pick(row, [
+              ...projectFields,
+              "goal",
+              "action",
+              "issue",
+              "received",
+              "total",
+              "plan",
+            ]),
             rows: row.rows.map((r) =>
-              pick(r, ["id", "role", "round", "status", "delivery", "job", "retained"]),
+              pick(r, [
+                "id",
+                "role",
+                "round",
+                "attempt",
+                "botId",
+                "status",
+                "delivery",
+                "job",
+                "retained",
+              ]),
             ),
             notes: row.notes.map((n) => pick(n, ["round", "issue", "severity", "finding"])),
           },
@@ -725,7 +752,7 @@ class Inbox {
         payload = pick(a, ["jobId", "key"]);
         break;
       case "workbench.listRounds": {
-        const page = await this.c.rpc.request(a.method, pick(a, ["cardId", "offset"]));
+        const page = await read(pick(a, ["cardId", "offset"]));
         need(Array.isArray(page?.rows), messages[0]);
         return {
           rounds: page.rows.map((r) =>
@@ -790,10 +817,7 @@ class Inbox {
         payload = pick(a, ["botId", "generation"]);
         break;
       case "workbench.track": {
-        const page = await this.c.rpc.request(
-          a.method,
-          pick(a, ["botId", "afterId", "anchorId", "revision", "limit"]),
-        );
+        const page = await read(pick(a, ["botId", "afterId", "anchorId", "revision", "limit"]));
         need(Array.isArray(page?.jobs) && Number.isSafeInteger(page.revision), messages[0]);
         return {
           track: {
@@ -804,7 +828,7 @@ class Inbox {
         };
       }
       case "workbench.search": {
-        const rows = await this.c.rpc.request(a.method, { query: a.query });
+        const rows = await read({ query: a.query });
         need(Array.isArray(rows), messages[0]);
         return {
           matches: rows.map((row) =>
@@ -852,12 +876,12 @@ class Inbox {
         payload = pick(a, ["root"]);
         break;
       case "workbench.info": {
-        const info = await this.c.rpc.request(a.method, { botId: a.botId });
+        const info = await read({ botId: a.botId });
         need(info, messages.unavailable);
         return { info: pick(info, ["root", "folder"]) };
       }
       case "workbench.history": {
-        const rows = await this.c.rpc.request(a.method, pick(a, ["jobId", "beforeId"]));
+        const rows = await read(pick(a, ["jobId", "beforeId"]));
         need(Array.isArray(rows), messages[0]);
         return {
           history: rows.map((row) =>
@@ -907,7 +931,7 @@ class Inbox {
         break;
       case "harness.listTrials": {
         need(isUUID(a.botId) && (a.beforeId === undefined || isUUID(a.beforeId)), messages[0]);
-        const list = await this.c.rpc.request(a.method, {
+        const list = await read({
           botId: a.botId,
           beforeId: a.beforeId,
           limit: 32,
@@ -917,7 +941,7 @@ class Inbox {
       }
       case "harness.getTrial": {
         need(isUUID(a.trialId), messages[0]);
-        const report = await this.c.rpc.request(a.method, { trialId: a.trialId });
+        const report = await read({ trialId: a.trialId });
         need(report?.id === a.trialId && Array.isArray(report.variants), messages[0]);
         return { trial: displayReport(report) };
       }
@@ -959,7 +983,7 @@ class Inbox {
         payload = { jobId: a.jobId, addition: a.addition };
         break;
       case "skills.extractFromJob": {
-        const draft = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        const draft = await read({ jobId: a.jobId });
         need(draft, messages[0]);
         return { draft };
       }
@@ -977,7 +1001,7 @@ class Inbox {
         return;
       case "jobs.get": {
         need(isUUID(a.jobId), messages[0]);
-        const detail = await this.c.rpc.request(a.method, { jobId: a.jobId });
+        const detail = await read({ jobId: a.jobId });
         need(detail?.job?.id === a.jobId && Array.isArray(detail.actions), messages[0]);
         return {
           detail: {
@@ -991,7 +1015,7 @@ class Inbox {
       }
       case "jobs.list": {
         need(a.beforeId === undefined || isUUID(a.beforeId), messages[0]);
-        const page = await this.c.rpc.request(a.method, {
+        const page = await read({
           beforeId: a.beforeId,
           ...(a.botId ? { botId: a.botId } : {}),
           blocked: a.blocked === true,
@@ -1094,6 +1118,11 @@ class Inbox {
         },
       };
     }
+    // An unrelated or malformed success must never release a pending operation.
+    if (projectDecisions.has(a.method))
+      need(isUUID(result.id) && result.id === a.root, messages[0]);
+    if (a.method === "workbench.startProject" && a.previewOnly !== true)
+      need(isUUID(result.id), messages[0]);
     if (a.method === "workbench.startProject" && a.previewOnly === true) {
       if (isUUID(result.id)) return result.id;
       need(/^[a-f0-9]{64}$/u.test(result.preflight?.pin), messages[0]);
@@ -1391,7 +1420,7 @@ export async function handleBot(c, a) {
           .filter((k) => k !== "requestId" && k !== "priority")
           .sort(),
       );
-      id = await inbox.reads.run(key, () => inbox.act(a), { priority });
+      id = await inbox.reads.run(key, (signal) => inbox.act(a, signal), { priority });
     } else id = await inbox.write(a);
     if (form) {
       if (id?.rejected) {
@@ -1399,6 +1428,7 @@ export async function handleBot(c, a) {
         issue = id.rejected;
         id = undefined;
       } else if (isUUID(id)) form.writeState = "committed";
+      else if (id?.preflight) form.writeState = "preview";
     }
   } catch (error) {
     issue = safeIssue(error);

@@ -935,6 +935,13 @@ NodeTest.test(
     const uuid = NodeCrypto.randomUUID,
       epoch = uuid(),
       id = uuid();
+    const methods = [
+      "workbench.configureTrigger",
+      "workbench.startProject",
+      "workbench.confirmPlan",
+      "workbench.resolveProject",
+      "workbench.setProjectState",
+    ];
     const events = [],
       snapshots = [];
     let response = "ok",
@@ -955,7 +962,9 @@ NodeTest.test(
             if (response === "read-error") throw new Error("/private/never-expose");
             return { daemon_epoch: epoch, cursor_seq: ++snaps, data: { tickets: [] } };
           }
-          NodeAssert.ok(["workbench.configureTrigger", "workbench.startProject"].includes(method));
+          NodeAssert.ok(methods.includes(method));
+          if (response === "wrong-root") return { ok: true, id: uuid() };
+          if (response === "preview") return { ok: true, preflight: { pin: "a".repeat(64) } };
           if (response === "unknown") throw new Error("/private/never-expose");
           return response === "deny" ? { ok: false, issue: 1 } : { ok: true, id };
         },
@@ -963,7 +972,7 @@ NodeTest.test(
     };
     await openBots(c);
     try {
-      for (const method of ["workbench.configureTrigger", "workbench.startProject"])
+      for (const method of methods)
         for (const state of ["ok", "read-error", "deny", "unknown"]) {
           response = state;
           const requestId = uuid(),
@@ -972,6 +981,7 @@ NodeTest.test(
             method,
             requestId,
             workers: [],
+            root: id,
             sourceId: uuid(),
             mode: "manual",
             targetId: uuid(),
@@ -992,8 +1002,72 @@ NodeTest.test(
           }
           NodeAssert.doesNotMatch(JSON.stringify(event), /never-expose/);
         }
+      response = "wrong-root";
+      for (const method of methods.slice(2)) {
+        await handleBot(c, { method, root: id, requestId: uuid() });
+        NodeAssert.equal(events.at(-1).writeState, "unknown");
+        NodeAssert.equal(events.at(-1).id, undefined);
+      }
+      response = "preview";
+      await handleBot(c, {
+        method: "workbench.startProject",
+        requestId: uuid(),
+        previewOnly: true,
+        workers: [],
+      });
+      NodeAssert.equal(events.at(-1).writeState, "preview");
+      NodeAssert.equal(events.at(-1).preflight.pin, "a".repeat(64));
     } finally {
       for (const dispose of c.extra) dispose();
     }
+  },
+);
+
+NodeTest.test(
+  "only shared historical reads abort on disconnect, not a concurrent decision",
+  async () => {
+    const root = NodeCrypto.randomUUID(),
+      epoch = NodeCrypto.randomUUID();
+    const signals = [],
+      events = [];
+    const write = Promise.withResolvers();
+    const c = {
+      extra: new Set(),
+      emit: (event, data) => {
+        if (event === "botResult") events.push(data);
+      },
+      rpc: {
+        supportsBots: true,
+        subscribe: () => () => {},
+        async request(method, _payload, options) {
+          if (method === "workbench.getProject") {
+            const signal = options?.signal;
+            signals.push(signal);
+            return new Promise((_resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(new Error("/private/never-expose")), {
+                once: true,
+              });
+            });
+          }
+          NodeAssert.equal(options, undefined);
+          if (method === "workbench.setProjectState") return write.promise;
+          NodeAssert.equal(method, "jobs.getTrackSnapshot");
+          return { daemon_epoch: epoch, cursor_seq: 1, data: { tickets: [] } };
+        },
+      },
+    };
+    await openBots(c);
+    const invoke = (method) => handleBot(c, { method, root, requestId: NodeCrypto.randomUUID() });
+    const reads = [invoke("workbench.getProject"), invoke("workbench.getProject")];
+    const decision = invoke("workbench.setProjectState");
+    NodeAssert.equal(signals.length, 1);
+    NodeAssert.equal(signals[0]?.aborted, false);
+    for (const dispose of c.extra) dispose();
+    NodeAssert.equal(signals[0].aborted, true);
+    write.resolve({ ok: true, id: root });
+    await Promise.all([...reads, decision]);
+    NodeAssert.equal(events.filter((e) => e.issue).length, 2);
+    NodeAssert.ok(events.some((e) => e.writeState === "committed" && e.id === root));
+    NodeAssert.doesNotMatch(JSON.stringify(events), /never-expose/);
   },
 );

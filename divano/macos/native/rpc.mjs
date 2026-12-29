@@ -53,7 +53,8 @@ export async function connect(link, port, lost) {
     "&wsTicket=" +
     encodeURIComponent(ticket.ticket);
   const scope = await Effect.runPromise(Scope.make());
-  const run = (task) => Effect.runPromise(Effect.provideService(task, Scope.Scope, scope));
+  const run = (task, options) =>
+    Effect.runPromise(Effect.provideService(task, Scope.Scope, scope), options);
   let closed = false;
   const close = () => {
     if (closed) return;
@@ -86,7 +87,7 @@ export async function connect(link, port, lost) {
     const rpc = await run(
       RpcClient.make(WsRpcGroup.merge(SineBotRpcGroup)).pipe(Effect.provideContext(context)),
     );
-    const request = (method, data = {}) => {
+    const request = (method, data = {}, { signal } = {}) => {
       if (closed) throw new Error("本机连接已结束。");
       return run(
         rpc[method](data).pipe(
@@ -94,6 +95,7 @@ export async function connect(link, port, lost) {
             method === "orchestration.getThreadProjection" ? "4 seconds" : "40 seconds",
           ),
         ),
+        signal ? { signal } : undefined,
       );
     };
     const subscribe = (method, input, next, fail) => {
