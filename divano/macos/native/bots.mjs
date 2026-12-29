@@ -677,11 +677,15 @@ class Inbox {
                 "botId",
                 "status",
                 "delivery",
+                "edgeId",
+                "cardId",
                 "job",
                 "retained",
               ]),
             ),
-            notes: row.notes.map((n) => pick(n, ["round", "issue", "severity", "finding"])),
+            notes: row.notes.map((n) =>
+              pick(n, ["round", "issue", "owner", "severity", "finding"]),
+            ),
           },
         };
       }
@@ -1119,8 +1123,11 @@ class Inbox {
       };
     }
     // An unrelated or malformed success must never release a pending operation.
-    if (projectDecisions.has(a.method))
-      need(isUUID(result.id) && result.id === a.root, messages[0]);
+    if (projectDecisions.has(a.method) || a.method === "workbench.resolveForm")
+      need(
+        isUUID(result.id) && result.id === (a.method === "workbench.resolveForm" ? a.id : a.root),
+        messages[0],
+      );
     if (a.method === "workbench.startProject" && a.previewOnly !== true)
       need(isUUID(result.id), messages[0]);
     if (a.method === "workbench.startProject" && a.previewOnly === true) {
@@ -1435,6 +1442,8 @@ export async function handleBot(c, a) {
   }
   if (
     !historical.has(a.method) &&
+    // previewOnly may have recovered a committed key. Skip only a proven dry run.
+    form?.writeState !== "preview" &&
     a.method !== "workbench.stageAttachment" &&
     (a.method !== "workbench.manage" ||
       ["resolve", "remove", "confirmCleanup"].includes(a.managementOp)) &&

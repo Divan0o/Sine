@@ -828,8 +828,8 @@ NodeTest.test(
               ...row,
               action: "confirm",
               plan: "核对计划",
-              rows: [{ id: root, role: "R", token: secret }],
-              notes: [],
+              rows: [{ id: root, role: "R", edgeId: "edge", cardId: "card", token: secret }],
+              notes: [{ round: 1, issue: "F-A", owner: "A", token: secret }],
             };
           return { ok: true, id: root };
         },
@@ -844,6 +844,10 @@ NodeTest.test(
       events.findLast((e) => e.event === "botResult").value.project.action,
       "confirm",
     );
+    const detail = events.at(-1).value.project;
+    NodeAssert.equal(detail.rows[0].edgeId, "edge");
+    NodeAssert.equal(detail.rows[0].cardId, "card");
+    NodeAssert.equal(detail.notes[0].owner, "A");
     const input = { root, choice: "confirm", revision: 2, key: NodeCrypto.randomUUID() };
     await send("workbench.confirmPlan", { ...input, token: secret, auto: true, repo: privatePath });
     NodeAssert.deepEqual(calls, [
@@ -941,6 +945,7 @@ NodeTest.test(
       "workbench.confirmPlan",
       "workbench.resolveProject",
       "workbench.setProjectState",
+      "workbench.resolveForm",
     ];
     const events = [],
       snapshots = [];
@@ -981,6 +986,7 @@ NodeTest.test(
             method,
             requestId,
             workers: [],
+            id,
             root: id,
             sourceId: uuid(),
             mode: "manual",
@@ -1004,11 +1010,12 @@ NodeTest.test(
         }
       response = "wrong-root";
       for (const method of methods.slice(2)) {
-        await handleBot(c, { method, root: id, requestId: uuid() });
+        await handleBot(c, { method, root: id, id, requestId: uuid() });
         NodeAssert.equal(events.at(-1).writeState, "unknown");
         NodeAssert.equal(events.at(-1).id, undefined);
       }
       response = "preview";
+      const count = snapshots.length;
       await handleBot(c, {
         method: "workbench.startProject",
         requestId: uuid(),
@@ -1017,6 +1024,20 @@ NodeTest.test(
       });
       NodeAssert.equal(events.at(-1).writeState, "preview");
       NodeAssert.equal(events.at(-1).preflight.pin, "a".repeat(64));
+      NodeAssert.equal(snapshots.length, count);
+      NodeAssert.equal(events.at(-1).projectionSeq, undefined);
+      // The same request can find a previously committed key.
+      response = "ok";
+      await handleBot(c, {
+        method: "workbench.startProject",
+        requestId: uuid(),
+        previewOnly: true,
+        workers: [],
+      });
+      NodeAssert.equal(events.at(-1).writeState, "committed");
+      NodeAssert.equal(events.at(-1).id, id);
+      NodeAssert.equal(snapshots.length, count + 1);
+      NodeAssert.equal(events.at(-1).projectionSeq, snapshots.at(-1).projectionSeq);
     } finally {
       for (const dispose of c.extra) dispose();
     }

@@ -439,7 +439,12 @@ NodeTest.test(
         }),
       );
     NodeAssert.equal(h.e.snapshot().projects[0].waiting, 2);
-    NodeAssert.equal(projectDetail(h.e, h.root).rows.filter((x) => x.delivery).length, 2);
+    const waiting = projectDetail(h.e, h.root).rows.filter((x) => x.delivery);
+    NodeAssert.equal(waiting.length, 2);
+    const step = waiting.find((row) => row.edgeId === h.step("A").edge);
+    NodeAssert.equal(step.cardId, dest);
+    NodeAssert.equal(step.role, "A");
+    NodeAssert.equal(step.job, null);
     NodeAssert.deepEqual(mobile().jobs, []);
   },
 );
