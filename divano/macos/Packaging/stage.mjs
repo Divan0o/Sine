@@ -131,6 +131,7 @@ copy(process.execPath, NodePath.join(contents, "MacOS/node"));
 for (const [source, binary] of [
   ["sine.c", "sine"],
   ["AtomicRename.c", "SineRename"],
+  ["SineAgent.c", "SineAgent"],
   ["Tailnet.c", "SineTailnet"],
 ]) {
   NodeChildProcess.execFileSync(
@@ -140,6 +141,7 @@ for (const [source, binary] of [
       "-Wall",
       "-Wextra",
       "-Werror",
+      ...(binary === "SineAgent" ? ["-framework","Security","-framework","CoreFoundation"] : []),
       NodePath.join(root, "divano/macos/Packaging", source),
       "-o",
       NodePath.join(contents, "MacOS", binary),

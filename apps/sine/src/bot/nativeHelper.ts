@@ -1,7 +1,7 @@
 import { localError, need } from "./guards.ts";
 import { NodeChildProcess, NodeFS, NodePath } from "./platform.ts";
 
-const identifiers = { SineRename: "rename", SineTailnet: "tailnet" } as const;
+const identifiers = { SineRename: "rename", SineTailnet: "tailnet", SineAgent: "agent" } as const;
 
 // Resolve only next to this app's runtime. Explicit binaries are used by
 // isolated test fixtures, never derived from a message, PATH or environment.

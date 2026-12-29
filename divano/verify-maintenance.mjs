@@ -74,3 +74,39 @@ try {
 } finally {
   await client.close();
 }
+
+// Exercise the signed workbench entry point up to the relay boundary. None
+// of these calls can open a socket against the user's account.
+const workbench = new Client({ name: "sine-workbench-probe", version: "1.0.0" });
+try {
+  await workbench.connect(
+    new StdioClientTransport({ command, args: ["workbench", "mcp"], stderr: "ignore" }),
+    { timeout: 12000 },
+  );
+  NodeAssert.equal(workbench.getServerVersion().version, expectedVersion);
+  const { tools } = await workbench.listTools();
+  const { agentTools } = await import("./macos/native/agentTools.mjs");
+  NodeAssert.deepEqual(
+    tools.map((t) => t.name),
+    agentTools.map((t) => t.name),
+  );
+  NodeAssert.ok(tools.every((t) => t.inputSchema.additionalProperties === false));
+  for (const name of [
+    "desk_inspect",
+    "kb_search",
+    "workbench.manage",
+    "sine.decide",
+    "sine.status",
+  ]) {
+    const denied = await workbench.callTool({ name, arguments: { path: "forbidden" } });
+    NodeAssert.equal(denied.isError, true);
+    NodeAssert.equal(denied.structuredContent, undefined);
+  }
+  console.log(
+    "PASS signed deskctl workbench mcp ·",
+    tools.length,
+    "scoped tools, invalid arguments and admin calls rejected",
+  );
+} finally {
+  await workbench.close();
+}
