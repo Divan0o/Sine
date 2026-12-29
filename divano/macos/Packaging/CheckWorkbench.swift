@@ -82,7 +82,11 @@ private final class CheckWorkbench: NSObject {
   var bots: BotSlice { model.botSlice }
   let args = CommandLine.arguments
   let jobs = Int(CommandLine.arguments.dropFirst().first ?? "") ?? 24
-  var count: Int { jobs == 5000 ? 20 : jobs == 500 ? 6 : 2 }
+  var count: Int {
+    if args.contains("--mixed") { return 11 }
+    if args.contains("--links1000") { return 12 }
+    return jobs == 5000 ? 20 : jobs == 500 ? 6 : 2
+  }
   var records = [DeskObject]()
   var tracks = [DeskObject]()
   var root: Element { Element(node: window.contentView!, window: window) }
@@ -177,6 +181,11 @@ private final class CheckWorkbench: NSObject {
     model.online = true
     refresh()
     bots.choose("B0")
+    if args.contains("--mixed") {
+      for i in 0..<count {
+        bots.layout.setTrackHeight(CGFloat([60, 90, 120, 180][i % 4]), for: "B\(i)")
+      }
+    }
   }
   // Default stress case passes every record into the native slice. --recent reproduces
   // the recent-32 projection for these terminal jobs and serves older rows by track.
@@ -184,8 +193,9 @@ private final class CheckWorkbench: NSObject {
   func refresh() {
     let projected = recent ? Array(records.prefix(32)) : records
     var routes = [DeskObject]()
-    if args.contains("--wires") {
-      for i in 0..<(min(records.count,500) - 1) {
+    if args.contains("--wires") || args.contains("--links1000") {
+      let limit = args.contains("--links1000") ? 1001 : 500
+      for i in 0..<(min(records.count,limit) - 1) {
         routes.append(["id":"wire-\(i)", "sourceId":"J\(i)", "targetId":"J\(i+1)",
           "sourceBot":"B\(i % count)", "targetBot":"B\((i+1) % count)",
           "status":records[i]["status"] as? String ?? "idle", "mode":i % 2 == 0 ? "auto" : "manual",
@@ -307,7 +317,7 @@ private final class CheckWorkbench: NSObject {
     heartbeat()
     var result: DeskObject = [
       "scenario": scenario, "jobs": jobs, "bots": count,
-      "inboxJobs": recent ? min(32, jobs) : jobs, "trackPageReads": trackPageReads,
+      "inboxJobs": recent ? min(32, jobs) : jobs, "trackPageReads": trackPageReads, "routes": bots.routes.count,
       "misses": misses, "mainGapMs": maxGap, "mainOver100": over100, "samples": samples,
     ]
     var summary = [String: DeskObject]()
@@ -845,6 +855,196 @@ private final class CheckWorkbench: NSObject {
       && bots.tracks(solo: "").map(\.id) == original, "moveUp")
   }
 
+  func checkWires() {
+    defer { report("wires") }
+    func verify(_ condition: Bool, _ name: String) {
+      if !condition { misses += 1; print("FAIL", name) }
+      add(name, condition ? 1 : 0)
+    }
+    let savedPost = model.post
+    let savedTracks = tracks
+    defer {
+      model.post = savedPost
+      tracks = savedTracks
+      bots.collaborationOpen = false
+      bots.projectsOpen = false
+      refresh()
+    }
+
+    // Add a retired gemini track to verify retired source blocking.
+    let retiredTrack: DeskObject = [
+      "id": "B_RET", "name": "Retired", "status": "active", "model": "legacy",
+      "provider": "gemini", "generation": 1, "ui_synth_json": ["waveform": "sine", "color": "#58D6AB"],
+    ]
+    tracks.append(retiredTrack)
+
+    let triggerRoute = SineItem([
+      "id": "edge-trig-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "autoSubmit": true, "status": "active", "revision": 3, "pending": 1,
+    ])
+    let retiredTrigger = SineItem([
+      "id": "edge-trig-ret", "sourceId": "J_RET", "targetId": "J1",
+      "sourceBot": "B_RET", "targetBot": "B1", "sourceShort": "S-R", "targetShort": "S-1",
+      "mode": "manual", "autoSubmit": false, "status": "active", "revision": 1, "pending": 0,
+    ])
+    let projectRoute = SineItem([
+      "id": "edge-proj-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "projectId": "PROJ-1", "status": "active", "revision": 2,
+    ])
+    let refRouteA = SineItem([
+      "id": "edge-ref-a", "sourceId": "J0", "targetId": "J_REF_A",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-RA",
+      "mode": "reference", "status": "completed", "revision": 1,
+    ])
+    let refRouteB = SineItem([
+      "id": "edge-ref-b", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "reference", "status": "completed", "revision": 1,
+    ])
+    let removedRoute = SineItem([
+      "id": "edge-rem-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "status": "removed", "revision": 4,
+    ])
+    let revokedRoute = SineItem([
+      "id": "edge-rev-1", "sourceId": "J0", "targetId": "J1",
+      "sourceBot": "B0", "targetBot": "B1", "sourceShort": "S-0", "targetShort": "S-1",
+      "mode": "auto", "status": "revoked", "revision": 5,
+    ])
+
+    // 1. Typed classification
+    verify(BotSlice.routeKind(triggerRoute) == .trigger, "kindTrigger")
+    verify(BotSlice.routeKind(refRouteA) == .reference, "kindReference")
+    verify(BotSlice.routeKind(projectRoute) == .project, "kindProject")
+    verify(BotSlice.routeKind(removedRoute) == .revoked, "kindRemoved")
+    verify(BotSlice.routeKind(revokedRoute) == .revoked, "kindRevoked")
+
+    // Inject routes into live projection.
+    bots.receive("botInbox", SineItem([
+      "jobs": records, "bots": tracks,
+      "routes": [triggerRoute.raw, retiredTrigger.raw, projectRoute.raw, refRouteA.raw, refRouteB.raw, removedRoute.raw],
+    ]), model: model)
+
+    // 2. Retired source blocking
+    verify(bots.isBotRetired("B_RET"), "retiredDetected")
+    verify(!bots.isBotRetired("B0"), "activeNotRetired")
+    verify(!bots.canEditTriggerRoute(retiredTrigger), "retiredTriggerEditBlocked")
+    verify(bots.canEditTriggerRoute(triggerRoute), "activeTriggerEditAllowed")
+
+    let controller = TaskWireController()
+    controller.configure(
+      model: model, bots: bots, routes: bots.routes, selectedJobId: "J0",
+      botOrderIds: tracks.compactMap { $0["id"] as? String },
+      windowActive: true, reduceMotion: false, tint: .controlAccentColor, isFiltering: false
+    )
+    verify(!controller.isActiveSourceBot("B_RET"), "dragBlocksRetiredSource")
+    verify(controller.isActiveSourceBot("B0"), "dragAllowsActiveSource")
+
+    // 3. Trigger inspection preserves exact edge ID & revision
+    bots.inspectRoute(model, route: triggerRoute, action: .inspect)
+    verify(
+      bots.collaborationOpen && !bots.projectsOpen
+        && bots.inspectedRoute?.kind == .trigger
+        && bots.inspectedRoute?.edgeId == "edge-trig-1"
+        && bots.inspectedRoute?.revision == 3
+        && bots.formEdgeId == "edge-trig-1"
+        && bots.formEdgeRevision == 3
+        && bots.formSource == "J0"
+        && bots.formTarget == "J1",
+      "triggerInspectExact"
+    )
+
+    // 4. Project edge routes read-only to ProjectPanel; never opens trigger editor
+    for action: BotSlice.WireInspectAction in [.inspect, .edit, .remove] {
+      bots.inspectRoute(model, route: projectRoute, action: action)
+      verify(
+        bots.projectsOpen && bots.projectRoot == "PROJ-1" && !bots.collaborationOpen,
+        "projectRouteReadOnly_\(action.rawValue)"
+      )
+    }
+
+    // 5. Reference openClip + rapid click A->B drops late response for A
+    var heldRefRequestId = ""
+    model.post = { payload in
+      let req = SineItem(payload)
+      if req["method"] == "jobs.get" && req["jobId"] == "J_REF_A" {
+        heldRefRequestId = req["requestId"]
+        return true
+      }
+      return savedPost?(payload) ?? false
+    }
+    bots.projectsOpen = false
+    bots.choose("B0")
+    bots.target = "J0"
+    bots.inspectRoute(model, route: refRouteA, action: .inspect)
+    verify(!bots.collaborationOpen && bots.target == "J_REF_A" && !heldRefRequestId.isEmpty, "refAOpenedRawId")
+    // Rapidly click reference B before A resolves.
+    bots.inspectRoute(model, route: refRouteB, action: .inspect)
+    let targetAfterB = bots.target
+    // Deliver stale late response for A.
+    bots.receive("botResult", SineItem([
+      "requestId": heldRefRequestId,
+      "detail": ["job": ["id": "J_REF_A", "botId": "B1", "status": "completed", "shortId": "S-RA"]],
+    ]), model: model)
+    verify(
+      bots.target == targetAfterB && bots.inspectedRoute?.edgeId == "edge-ref-b",
+      "refStaleResponseDropped"
+    )
+
+    // 6. Revoked edge inspection stays revoked
+    bots.inspectRoute(model, route: removedRoute, action: .edit)
+    verify(bots.inspectedRoute?.kind == .revoked && bots.formRouteAction == .inspect, "revokedReadOnly")
+
+    // 7. Context menus respect typed permissions
+    let projMenu = controller.makeContextMenu(for: projectRoute)
+    let projTitles = projMenu.items.map(\.title)
+    verify(
+      projTitles.contains("打开项目与步骤")
+        && !projTitles.contains(where: { $0.contains("编辑") || $0.contains("断开") || $0.contains("移除") || $0.contains("提交") }),
+      "projectMenuReadOnly"
+    )
+    let refMenu = controller.makeContextMenu(for: refRouteB)
+    let refTitles = refMenu.items.map(\.title)
+    verify(
+      refTitles.contains("查看目标历史") && refTitles.contains("解除引用…")
+        && !refTitles.contains(where: { $0.contains("编辑") }),
+      "referenceMenuTyped"
+    )
+    let retMenu = controller.makeContextMenu(for: retiredTrigger)
+    let retEdit = retMenu.items.first(where: { $0.title == "编辑连线…" })
+    let retDisconnect = retMenu.items.first(where: { $0.title == "断开连线…" })
+    verify(retEdit?.isEnabled == false && retDisconnect?.isEnabled == true, "retiredMenuEditDisabledDisconnectEnabled")
+    let trigMenu = controller.makeContextMenu(for: triggerRoute)
+    let trigEdit = trigMenu.items.first(where: { $0.title == "编辑连线…" })
+    let trigTitles = trigMenu.items.map(\.title).joined(separator: " ")
+    verify(
+      trigEdit?.isEnabled == true && trigTitles.contains("自动提交") && (trigTitles.contains("自动接收") || trigTitles.contains("ARM")),
+      "triggerMenuSeparated"
+    )
+
+    // 8. Cross-track backward routing avoids bottom 8pt resize strips across heights
+    for (hA, hB) in [(CGFloat(60), CGFloat(60)), (100, 60), (140, 60), (180, 120)] {
+      let topLane = NSRect(x: 0, y: 0, width: 800, height: hA)
+      let botLane = NSRect(x: 0, y: hA + 8, width: 800, height: hB)
+      let strips = [
+        NSRect(x: 0, y: topLane.maxY - 8, width: 800, height: 8),
+        NSRect(x: 0, y: botLane.maxY - 8, width: 800, height: 8),
+      ]
+      let down = TaskWireController.safeBackwardMidY(srcLane: topLane, dstLane: botLane, resizeStrips: strips)
+      let up = TaskWireController.safeBackwardMidY(srcLane: botLane, dstLane: topLane, resizeStrips: strips)
+      let downClear = down.avoidedAll && strips.allSatisfy { down.y < $0.minY || down.y > $0.maxY }
+      let upClear = up.avoidedAll && strips.allSatisfy { up.y < $0.minY || up.y > $0.maxY }
+      verify(downClear && upClear, "avoidStrip_\(Int(hA))x\(Int(hB))")
+    }
+
+    // 9. Reference/idle routes do not animate
+    TaskWireController.frames = 0
+    pump(until: Date().addingTimeInterval(0.2))
+    verify(TaskWireController.frames == 0, "idleWireNoFrames")
+  }
+
   func gesture(_ name: String) {
     if name == "order" && args.contains("--inactive-order") { startInactive() }
     for step in 0..<n {
@@ -1122,14 +1322,15 @@ private final class CheckWorkbench: NSObject {
     var ran = false
     for scenario in [
       "firstTask", "task", "bot", "slow", "stream", "settings", "scroll", "zoom", "drag", "preview",
-      "paint", "rapid", "collapsed", "dense", "height", "order", "boundaries",
+      "paint", "rapid", "collapsed", "dense", "height", "order", "boundaries", "wires",
     ] {
       // These tests need an untouched viewport. Run in a fresh process with --only.
-      if ["rapid", "collapsed", "dense","height","order","boundaries"].contains(scenario) && !args.contains("--only") { continue }
+      if ["rapid", "collapsed", "dense", "height", "order", "boundaries", "wires"].contains(scenario) && !args.contains("--only") { continue }
       if baseline && ["zoom", "drag", "paint"].contains(scenario) { continue }
       if args.contains("--only") && !args.contains(scenario) { continue }
       ran = true
       switch scenario {
+      case "wires": checkWires()
       case "dense":
         if !denseTracks() { misses += 1 }
         report(scenario)

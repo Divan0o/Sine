@@ -24,6 +24,10 @@ const messages = {
   unavailable: "无法连接任务库，请核对本机服务。",
 };
 const failed = "操作未确认，请刷新核对。没有自动重发。";
+const knownMessage = (table, key) => {
+  const index = typeof key === "string" ? key : Number.isSafeInteger(key) ? String(key) : "";
+  return index && Object.hasOwn(table, index) ? table[index] : failed;
+};
 const connections = new WeakMap();
 function roomThreads(room) {
   return [
@@ -52,6 +56,8 @@ const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]));
 const projectFields = ["id", "stage", "state", "revision", "round", "paused", "used", "budget"];
 const jobKeys = [
+  "cardKind",
+  "cardVersion",
   "projectId",
   "cardId",
   "cardShort",
@@ -694,6 +700,32 @@ class Inbox {
           cardId: a.cardId,
         };
       }
+      case "workbench.manage":
+        need(
+          [
+            "status",
+            "enable",
+            "allow",
+            "revoke",
+            "resolve",
+            "previewCancel",
+            "previewRemoval",
+            "remove",
+            "planCleanup",
+            "confirmCleanup",
+          ].includes(a.managementOp) &&
+            typeof a.data === "string" &&
+            a.data.length <= 8192,
+          messages[0],
+        );
+        payload = { op: a.managementOp, data: a.data };
+        break;
+      case "workbench.createCard":
+        payload = pick(a, ["botId", "generation", "key", "kind", "label", "instruction"]);
+        break;
+      case "workbench.updateCard":
+        payload = pick(a, ["botId", "generation", "cardId", "cardVersion", "label", "instruction"]);
+        break;
       case "workbench.create":
         payload = pick(a, ["key", "name", "provider", "model", "waveform", "color", "role"]);
         break;
@@ -754,6 +786,8 @@ class Inbox {
           "prompt",
           "key",
           "previous",
+          "cardVersion",
+          "cardId",
           "generation",
           "thinking_level",
           "bodyOnly",
@@ -932,7 +966,7 @@ class Inbox {
         payload = { botId: a.botId, prompt: a.prompt, key: a.key, depth: 0 };
         break;
       case "jobs.cancel":
-        payload = { jobId: a.jobId };
+        payload = pick(a, ["jobId", "includeIndependent", "expected"]);
         break;
       case "jobs.verifyUnknownAction":
         payload = { jobId: a.jobId, actionId: a.actionId, attempt: a.attempt, choice: a.choice };
@@ -947,10 +981,54 @@ class Inbox {
         throw localError(messages[0]);
     }
     const result = await this.c.rpc.request(a.method, payload);
-    need(
-      result?.ok === true,
-      Object.hasOwn(messages, result?.issue) ? messages[result.issue] : failed,
-    );
+    need(result?.ok === true, knownMessage(messages, result?.issue));
+    if (a.method === "workbench.manage") {
+      const data = JSON.parse(result.id);
+      if (a.managementOp === "previewCancel")
+        return {
+          management: pick(data, [
+            "jobId",
+            "ordinary",
+            "independent",
+            "otherBots",
+            "totalOthers",
+            "digest",
+          ]),
+        };
+      if (a.managementOp === "previewRemoval")
+        return {
+          management: pick(data, [
+            "digest",
+            "jobs",
+            "edges",
+            "routines",
+            "projects",
+            "pending",
+            "unknown",
+          ]),
+        };
+      if (a.managementOp === "planCleanup")
+        return {
+          management: {
+            digest: data.digest,
+            challenge: data.challenge,
+            action: data.action,
+            items: data.items.map((i) => pick(i, ["id", "label", "blocked"])),
+          },
+        };
+      if (a.managementOp === "confirmCleanup")
+        return { management: pick(data, ["processed", "retained", "blocked", "unresolved"]) };
+      if (a.managementOp === "remove") return { management: {} };
+      return {
+        management: {
+          enabled: data.enabled === true,
+          sessions: data.sessions.map((s) =>
+            pick(s, ["id", "code", "active", "expiresAt", "scopes"]),
+          ),
+          requests: data.requests.map((r) => pick(r, ["id", "title", "detail"])),
+        },
+      };
+    }
     if (a.method === "workbench.startProject" && a.previewOnly === true) {
       if (isUUID(result.id)) return result.id;
       need(/^[a-f0-9]{64}$/u.test(result.preflight?.pin), messages[0]);
@@ -1009,31 +1087,182 @@ const remoteIssues = {
   pair: "配对已失效或设备已满，请刷新设备列表。",
   unavailable: messages.unavailable,
 };
+const preflightStageIds = ["client", "connection", "certificate", "activation"];
+const preflightStageStatuses = new Set(["passed", "blocked", "pending", "unchecked"]);
+const preflightCodes = new Set([
+  "ready_to_enable",
+  "client_verified",
+  "connection_verified",
+  "cert_pending_enable",
+  "activation_pending_enable",
+  "stage_unchecked",
+  "policy_denied",
+  "unsupported_platform",
+  "client_missing",
+  "client_invalid",
+  "client_signature_failed",
+  "client_signature_timeout",
+  "client_changed",
+  "status_timeout",
+  "status_failed",
+  "status_invalid",
+  "needs_login",
+  "client_stopped",
+  "node_offline",
+  "node_expired",
+  "no_ipv4",
+  "address_conflict",
+  "interface_missing",
+  "interface_conflict",
+  "interface_invalid",
+  "dns_missing",
+  "cert_domain_missing",
+]);
+const preflightStageLabels = {
+  client: "客户端与签名",
+  connection: "连接与私网接口",
+  certificate: "域名与证书条件",
+  activation: "开启后核验",
+};
+const preflightStatusLabels = {
+  passed: "已通过",
+  blocked: "阻断",
+  pending: "待开启验证",
+  unchecked: "未检查",
+};
+const preflightMessages = {
+  ready_to_enable: "客户端、连接与域名条件已通过只读检查。证书签发和接口绑定将在明确开启后验证。",
+  client_verified: "已核实官方 Tailscale 客户端位置、真实文件身份与签名。",
+  connection_verified: "已核实客户端运行在线、唯一私网 IPv4 地址和匹配 utun 接口。",
+  cert_pending_enable:
+    "域名与 CertDomains 条件已可核实；证书签发待开启验证（签发时完整域名会进入公开证书透明度日志）。",
+  activation_pending_enable: "待明确开启后申请证书、核验辅助程序、绑定精确 utun 接口并生成配对码。",
+  stage_unchecked: "因前序阶段未通过，本阶段未检查。",
+  policy_denied: "本机管理策略不允许远程审批，未执行环境检查。",
+  unsupported_platform: "当前系统不是 macOS，无法执行本机 Tailscale 环境检查。",
+  client_missing:
+    "未在 /Applications/Tailscale.app 找到受支持的官方客户端（不会从 PATH 查找替代程序）。",
+  client_invalid: "Tailscale 客户端路径不是安全的真实普通文件，或存在符号链接及不安全写权限。",
+  client_signature_failed: "Tailscale 客户端未通过官方开发者签名校验。",
+  client_signature_timeout: "校验 Tailscale 客户端签名超时，请复查。",
+  client_changed: "检查期间客户端文件发生变化，已中止本次检查。",
+  status_timeout: "读取 Tailscale 状态超时，请确认客户端响应正常后复查。",
+  status_failed: "无法读取 Tailscale 运行状态，请检查客户端是否正常运行。",
+  status_invalid: "Tailscale 返回的状态信息无法核实。",
+  needs_login: "Tailscale 尚未登录，请先在官方客户端完成登录。",
+  client_stopped: "Tailscale 客户端当前未运行或已断开连接。",
+  node_offline: "当前节点处于离线或失联状态，请检查网络连接。",
+  node_expired: "当前节点授权已过期，请在官方客户端重新登录。",
+  no_ipv4: "未获取到有效的 Tailscale 私网 IPv4 地址（100.64.0.0/10）。",
+  address_conflict: "检测到多个 Tailscale 私网 IPv4 地址，存在地址冲突。",
+  interface_missing: "未找到承载该私网 IPv4 地址的 utun 接口。",
+  interface_conflict: "该私网 IPv4 地址匹配多个网络接口，存在接口冲突。",
+  interface_invalid: "该私网 IPv4 地址未绑定在受支持的外部 utun 接口上。",
+  dns_missing: "未检测到有效的 MagicDNS 设备域名（*.ts.net）。",
+  cert_domain_missing: "当前域名未出现在 CertDomains 中，请检查 MagicDNS 与 HTTPS 设置。",
+};
+function displayPreflight(raw) {
+  need(
+    raw &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      (raw.status === "blocked" || raw.status === "pending") &&
+      preflightCodes.has(raw.code) &&
+      Number.isSafeInteger(raw.checkedAt) &&
+      raw.checkedAt >= 0 &&
+      Array.isArray(raw.stages) &&
+      raw.stages.length === preflightStageIds.length,
+    failed,
+  );
+  if (raw.blockedStage !== undefined) {
+    need(preflightStageIds.includes(raw.blockedStage) && raw.status === "blocked", failed);
+  }
+  const stages = raw.stages.map((stage, i) => {
+    const id = preflightStageIds[i];
+    need(
+      stage &&
+        typeof stage === "object" &&
+        !Array.isArray(stage) &&
+        stage.id === id &&
+        preflightStageStatuses.has(stage.status) &&
+        preflightCodes.has(stage.code),
+      failed,
+    );
+    return {
+      id,
+      label: preflightStageLabels[id],
+      status: stage.status,
+      statusLabel: preflightStatusLabels[stage.status],
+      code: stage.code,
+      detail: preflightMessages[stage.code],
+    };
+  });
+  if (raw.status === "pending") {
+    need(raw.code === "ready_to_enable" && raw.blockedStage === undefined, failed);
+    need(
+      stages[0].status === "passed" &&
+        stages[1].status === "passed" &&
+        stages[2].status === "pending" &&
+        stages[3].status === "pending",
+      failed,
+    );
+  } else if (raw.blockedStage !== undefined) {
+    const idx = preflightStageIds.indexOf(raw.blockedStage);
+    need(stages[idx].status === "blocked" && stages[idx].code === raw.code, failed);
+    for (let i = 0; i < idx; i++) need(stages[i].status === "passed", failed);
+    for (let i = idx + 1; i < stages.length; i++) need(stages[i].status === "unchecked", failed);
+  } else {
+    need(
+      raw.code === "policy_denied" && stages.every((stage) => stage.status === "unchecked"),
+      failed,
+    );
+  }
+  const result = {
+    status: raw.status,
+    code: raw.code,
+    detail: preflightMessages[raw.code],
+    checkedAt: raw.checkedAt,
+    stages,
+  };
+  if (raw.blockedStage !== undefined) {
+    result.blockedStage = raw.blockedStage;
+    result.blockedLabel = preflightStageLabels[raw.blockedStage];
+  }
+  return result;
+}
 async function manageRemote(c, a) {
   const { op: _op, method, requestId: _id, ...payload } = a;
   const keys = Object.keys(payload);
+  const inspecting = method === "remote.getStatus" && keys.length === 1 && payload.inspect === true;
   need(
     method === "remote.revokeDevice"
       ? keys.length === 1 && (payload.all === true || isUUID(payload.deviceId))
       : keys.length === 0 ||
+          inspecting ||
           (method === "remote.createPairSession" && keys.length === 1 && payload.enable === true),
     messages[0],
   );
   const result = await c.rpc.request(method, payload);
   need(
     result?.ok === true && typeof result.enabled === "boolean",
-    Object.hasOwn(remoteIssues, result?.issue) ? remoteIssues[result.issue] : failed,
+    knownMessage(remoteIssues, result?.issue),
   );
-  const { enabled, origin, pairExpiresAt, devices, pair, problem } = result;
+  const { enabled, origin, pairExpiresAt, devices, pair, problem, preflight } = result;
+  const validatedPreflight = inspecting ? displayPreflight(preflight) : undefined;
   if (!enabled)
     return {
       enabled,
       devices: [],
-      notice: Object.hasOwn(remoteIssues, problem) ? remoteIssues[problem] : "",
+      notice:
+        typeof problem === "string" && Object.hasOwn(remoteIssues, problem)
+          ? remoteIssues[problem]
+          : "",
+      ...(validatedPreflight ? { preflight: validatedPreflight } : {}),
     };
   need(privateOrigin(origin), failed);
   const now = Date.now();
   const display = { enabled, origin };
+  if (validatedPreflight) display.preflight = validatedPreflight;
   if (pairExpiresAt !== undefined) {
     need(Number.isSafeInteger(pairExpiresAt) && pairExpiresAt <= now + pairLifetime, failed);
     display.pairExpiresAt = pairExpiresAt;
@@ -1103,6 +1332,8 @@ export async function handleBot(c, a) {
   if (
     !historical.has(a.method) &&
     a.method !== "workbench.stageAttachment" &&
+    (a.method !== "workbench.manage" ||
+      ["resolve", "remove", "confirmCleanup"].includes(a.managementOp)) &&
     a.method !== "refresh" &&
     inbox &&
     !c.waitingForHello
@@ -1117,7 +1348,8 @@ export async function handleBot(c, a) {
   if (c.closed) return;
   c.emit("botResult", {
     requestId: a.requestId,
-    ...(id?.preflight ||
+    ...(id?.management ||
+    id?.preflight ||
     id?.project ||
     id?.imagePreview ||
     id?.digest ||

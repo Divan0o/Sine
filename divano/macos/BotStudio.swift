@@ -80,6 +80,22 @@ struct BotStudio: View {
       .sheet(isPresented: $bots.creating) {
         BotCreation(model: model, bots: bots)
       }
+      .sheet(isPresented: $bots.cardCreatorOpen) {
+        TaskCardCreatorSheet(model: model, bots: bots)
+      }
+      .sheet(item: $bots.editingCard) { card in
+        if let owner = bots.visibleBots.first(where: { $0.id == card["botId"] }) {
+          TaskCardEditorSheet(model: model, bots: bots, bot: owner, card: card)
+        } else {
+          VStack(spacing: 12) {
+            Text("未找到该卡片所属的 Bot。")
+              .foregroundStyle(Ink.sub)
+            Button("关闭") { bots.editingCard = nil }
+              .buttonStyle(QuietButton())
+          }
+          .padding(24)
+        }
+      }
       .onAppear { visibility() }
       .onChange(of: bots.loaded,initial:true) { _,loaded in
         if loaded && bots.selectedBot.isEmpty, let first = bots.tracks(solo:"").first { bots.selectedBot = first.id }
@@ -139,7 +155,7 @@ private struct StudioWorkspace: View {
       bot["name"].localizedCaseInsensitiveContains(query)
         || matchBotIDs.contains(bot.id)
         || bots.lane(bot.id).contains {
-          ($0["shortId"] + " " + $0["prompt"] + " " + $0["message"])
+          ($0["shortId"] + " " + $0["cardName"] + " " + $0["instruction"] + " " + $0["prompt"] + " " + $0["message"])
             .localizedCaseInsensitiveContains(query)
         }
     }
@@ -163,7 +179,7 @@ private struct StudioWorkspace: View {
     }
     if bot["name"].localizedCaseInsensitiveContains(query) { return bots.lane(bot.id) }
     return bots.lane(bot.id).filter {
-      ($0["shortId"] + " " + $0["prompt"] + " " + $0["message"])
+      ($0["shortId"] + " " + $0["cardName"] + " " + $0["instruction"] + " " + $0["prompt"] + " " + $0["message"])
         .localizedCaseInsensitiveContains(query)
     }
   }

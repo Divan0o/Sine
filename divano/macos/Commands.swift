@@ -22,7 +22,8 @@ import AppKit
       let command = PanelCommand.match(
         event.charactersIgnoringModifiers, flags: event.modifierFlags),
       (firstResponder as? NSTextView)?.hasMarkedText() != true,
-      (attachedSheet == nil && !desk.session.botSlice.projectsOpen) || command == .pause
+      (attachedSheet == nil && !desk.session.botSlice.projectsOpen &&
+        !desk.session.botSlice.cardCreatorOpen && desk.session.botSlice.editingCard == nil) || command == .pause
     else { return super.performKeyEquivalent(with: event) }
     if event.isARepeat { return true }
     switch command {
@@ -150,6 +151,7 @@ extension Workbench {
   @objc func resetScale() { scale(1) }
   private var canNavigate: Bool {
     window?.attachedSheet == nil && session.panel == nil && !session.botSlice.projectsOpen &&
+      !session.botSlice.cardCreatorOpen && session.botSlice.editingCard == nil &&
       (window?.firstResponder as? NSTextView)?.hasMarkedText() != true
   }
   @objc func startTask() {
@@ -157,12 +159,7 @@ extension Workbench {
     reveal()
     let bots = session.botSlice
     bots.settingsPage = nil
-    guard let bot = bots.bots.first(where: { $0.id == bots.selectedBot }) ?? bots.tracks(solo:"").first,
-      bot["status"] == "active", ["codex","antigravity"].contains(bot["provider"]) else {
-      session.note("请先选择可用的 Bot。", temporary:true)
-      return
-    }
-    bots.newTask(bot.id)
+    bots.beginCreateCard(session, botId: "")
   }
   @objc func searchTasks() {
     guard canNavigate else { return }

@@ -15,11 +15,22 @@ struct BotEditor: View {
         HStack {
           Circle().fill(bot.trackColor).frame(width:8,height:8)
           Text(verbatim:bot["name"])
+          if bot.isRemoved {
+            Text("已从工作台删除").font(.caption).foregroundStyle(Ink.sub)
+          } else if bot.isArchived {
+            Text("已归档").font(.caption).foregroundStyle(Ink.sub)
+          }
           Spacer()
-          if bot["status"] == "archived" {
-            Button("恢复为暂停状态") { bots.setTrack(model,bot,"paused") }
+          if bot.isRemoved {
+            BotCleanupButton(model: model, bots: bots, bot: bot)
+          } else if bot["status"] == "archived" {
+            if BotChoice.providers.contains(bot["provider"]) {
+              Button("恢复为暂停状态") { bots.setTrack(model,bot,"paused") }
+            }
+            BotRemovalButton(model: model, bots: bots, bot: bot, compact: true)
           } else {
             Button("设置") { bots.editor = bot }
+            BotRemovalButton(model: model, bots: bots, bot: bot, compact: true)
           }
         }
       }
@@ -131,11 +142,17 @@ private struct BotSettings: View {
       HStack {
         let paused = current["status"] == "paused"
         Button(paused ? "恢复 Bot" : "暂停 Bot") { bots.setTrack(model,current,paused ? "active" : "paused") }
+          .disabled(current.isRemoved)
         Spacer()
-        Button("归档 Bot…") { archive = true }
-          .confirmationDialog("归档会停止在途任务、撤销审批并关闭自动触发。",isPresented:$archive,titleVisibility:.visible) {
-            Button("确认归档",role:.destructive) { bots.setTrack(model,current,"archived") }
-          }
+        if current.isRemoved {
+          BotCleanupButton(model: model, bots: bots, bot: current)
+        } else {
+          Button("归档 Bot…") { archive = true }
+            .confirmationDialog("归档会停止在途任务、撤销审批并关闭自动触发。",isPresented:$archive,titleVisibility:.visible) {
+              Button("确认归档",role:.destructive) { bots.setTrack(model,current,"archived") }
+            }
+          BotRemovalButton(model: model, bots: bots, bot: current, compact: true)
+        }
       }
     }.onAppear {
       name = current["name"]

@@ -92,6 +92,17 @@ extension BotSlice {
     let job = cachedJob(id) ?? execId.flatMap { cachedJob($0) }
     if let job {
       choose(job["botId"])
+      if job.isProjectCard && job["status"] == "waiting" {
+        target = id
+        openProject(model, root: job["projectId"])
+        return
+      }
+      if job.isBlankManualCard {
+        clearReader()
+        if layout.collapsed { layout.collapsed = false }
+        target = id
+        return
+      }
       if execId == nil || job["status"] == "waiting" || (!job["roundNo"].isEmpty && job["roundNo"] != "0") {
         target = id
         connect(model, sourceId: "", targetId: id, targetBot: job["botId"])
@@ -99,6 +110,17 @@ extension BotSlice {
       }
     } else if let match = browser.matches.first(where: { $0.id == id }) {
       choose(match["botId"])
+      if match.isProjectCard && match["status"] == "waiting" {
+        target = id
+        openProject(model, root: match["projectId"])
+        return
+      }
+      if match.isBlankManualCard {
+        clearReader()
+        if layout.collapsed { layout.collapsed = false }
+        target = id
+        return
+      }
       if execId == nil || match["status"] == "waiting" || (!match["roundNo"].isEmpty && match["roundNo"] != "0") {
         target = id
         connect(model, sourceId: "", targetId: id, targetBot: match["botId"])

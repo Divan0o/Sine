@@ -79,6 +79,7 @@ struct StudioTrack: View, Equatable {
   let wires: TaskWireController?
 
   @SineState private var editing = false
+  @SineState private var confirmingRemoval = false
   @SineState private var rowVisible = false
 
   init(
@@ -273,7 +274,33 @@ struct StudioTrack: View, Equatable {
           .accessibilityHidden(true)
       }
 
+      Button {
+        bots.beginCreateCard(model, botId: bot.id)
+      } label: {
+        Image(systemName: "plus")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(BotChoice.providers.contains(bot["provider"]) ? Ink.text : Ink.sub)
+          .frame(width: 20, height: 22)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(bot["status"] == "archived")
+      .help(
+        BotChoice.providers.contains(bot["provider"])
+          ? (bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…")
+          : "来源已停用，仅查看历史与清理"
+      )
+      .accessibilityLabel(bot["role"] == "worker" ? "新建收件卡" : "新建任务卡")
+      .accessibilityIdentifier("create-card-\(bot.id)")
+
       Menu {
+        Button {
+          bots.beginCreateCard(model, botId: bot.id)
+        } label: {
+          Label(bot["role"] == "worker" ? "新建收件卡…" : "新建任务卡…", systemImage: "plus.square")
+        }
+        .disabled(bot["status"] == "archived")
+        Divider()
         Button(solo == bot.id ? "显示全部 Bot" : "仅看此 Bot") {
           solo = solo == bot.id ? "" : bot.id
         }
@@ -300,6 +327,19 @@ struct StudioTrack: View, Equatable {
             bots.setTrack(model, bot, paused ? "active" : "paused")
           }
           Button("Bot 设置…") { configure() }
+        } else {
+          Divider()
+          Button {
+            bots.settingsPage = "历史记录"
+          } label: {
+            Label("历史与清理…", systemImage: "clock.arrow.circlepath")
+          }
+        }
+        if !bot.isRemoved {
+          Divider()
+          Button("从工作台删除，保留历史和文件…", role: .destructive) {
+            confirmingRemoval = true
+          }
         }
       } label: {
         Image(systemName: "ellipsis")
@@ -311,7 +351,7 @@ struct StudioTrack: View, Equatable {
     }
     .padding(.leading, 4)
     .padding(.trailing, 6)
-    .frame(width: 184, height: trackHeight)
+    .frame(width: 204, height: trackHeight)
     .contentShape(Rectangle())
     .onTapGesture {
       if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type) {
@@ -325,6 +365,9 @@ struct StudioTrack: View, Equatable {
     .accessibilityIdentifier("bot-\(bot.id)")
     .accessibilityValue(chosen ? "已选中" : "")
     .accessibilityAddTraits(chosen ? .isSelected : [])
+    .sheet(isPresented: $confirmingRemoval) {
+      BotRemovalSheet(model: model, bots: bots, bot: bot)
+    }
   }
 }
 
