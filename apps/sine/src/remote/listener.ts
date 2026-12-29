@@ -2,21 +2,32 @@ import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import { privatePort } from "../../../../divano/macos/native/remotePolicy.mjs";
 import { NodeHttps, NodeNet } from "../bot/platform.ts";
-import { exact, localError, need, recordId, safeIssue, invalid } from "../bot/guards.ts";
+import {
+  exact,
+  localError,
+  need,
+  recordId,
+  safeIssue,
+  strictObject,
+  invalid,
+} from "../bot/guards.ts";
 import { headers, remoteRequest, refuse, type Runtime } from "./http.ts";
 import { RemoteSessions, denied, type Credentials } from "./sessions.ts";
 import {
   MacTailnet,
   bindFailed,
+  buildPreflight,
   disconnected,
   identical,
   isTailAddress,
   noCertificate,
   type Endpoint,
+  type PreflightResult,
 } from "./tailnet.ts";
 
 export { privatePort };
-type Network = Pick<MacTailnet, "inspect" | "certificate" | "connected" | "bind">;
+type Network = Pick<MacTailnet, "inspect" | "certificate" | "connected" | "bind"> &
+  Partial<Pick<MacTailnet, "preflight">>;
 type Operation = "getStatus" | "createPairSession" | "listDevices" | "revokeDevice";
 const policy = "本机管理策略不允许远程审批。";
 const issues = new Map([
@@ -28,6 +39,15 @@ const issues = new Map([
   [invalid, "request"],
 ]);
 const origin = (endpoint: Endpoint) => `https://${endpoint.dns}:${privatePort}`;
+const getStatusKeys = new Set(["inspect"]);
+
+function parseGetStatus(input: unknown): boolean {
+  const record = strictObject(input, getStatusKeys);
+  const keys = Object.keys(record);
+  if (keys.length === 0) return false;
+  need(keys.length === 1 && record.inspect === true, invalid);
+  return true;
+}
 
 export function loopback(request: {
   socket: {
@@ -234,6 +254,14 @@ class Listener {
 export class RemoteApproval {
   private live: Listener | undefined;
   private problem: string | undefined;
+  private preflightJob:
+    | {
+        controller: AbortController;
+        promise: Promise<PreflightResult>;
+        waiters: number;
+        done: boolean;
+      }
+    | undefined;
   private readonly runtime: Runtime;
   private readonly auth: Credentials;
   private readonly network: Network;
@@ -248,8 +276,11 @@ export class RemoteApproval {
   }
   close() {
     const previous = this.live;
+    const job = this.preflightJob;
     this.live = undefined;
     this.problem = undefined;
+    this.preflightJob = undefined;
+    job?.controller.abort();
     previous?.close();
   }
   private status(list = false) {
@@ -264,6 +295,113 @@ export class RemoteApproval {
       };
     return { ok: true, enabled: false, problem: this.problem, ...(list ? { devices: [] } : {}) };
   }
+  private inspectPreflight(signal: AbortSignal): Promise<PreflightResult> {
+    if (!this.auth.allowed) {
+      return Promise.resolve(
+        buildPreflight(
+          { ok: false, stage: "policy", code: "policy_denied" },
+          this.runtime.engine.clock(),
+        ),
+      );
+    }
+    let job = this.preflightJob;
+    if (!job || job.controller.signal.aborted) {
+      const controller = new AbortController();
+      const timeout = AbortSignal.timeout(7000);
+      const combined = AbortSignal.any([controller.signal, timeout]);
+      const run = async (): Promise<PreflightResult> => {
+        try {
+          if (this.network.preflight) {
+            const result = await this.network.preflight(combined);
+            need(!controller.signal.aborted, invalid);
+            if (timeout.aborted) {
+              return buildPreflight(
+                { ok: false, stage: "connection", code: "status_timeout" },
+                this.runtime.engine.clock(),
+              );
+            }
+            return result;
+          }
+          await this.network.inspect(combined);
+          need(!controller.signal.aborted, invalid);
+          if (timeout.aborted) {
+            return buildPreflight(
+              { ok: false, stage: "connection", code: "status_timeout" },
+              this.runtime.engine.clock(),
+            );
+          }
+          return buildPreflight({ ok: true }, this.runtime.engine.clock());
+        } catch (error) {
+          if (controller.signal.aborted) throw localError(invalid);
+          if (timeout.aborted) {
+            return buildPreflight(
+              { ok: false, stage: "connection", code: "status_timeout" },
+              this.runtime.engine.clock(),
+            );
+          }
+          const issue = safeIssue(error);
+          if (issue === noCertificate) {
+            return buildPreflight(
+              { ok: false, stage: "certificate", code: "cert_domain_missing" },
+              this.runtime.engine.clock(),
+            );
+          }
+          return buildPreflight(
+            { ok: false, stage: "connection", code: "status_failed" },
+            this.runtime.engine.clock(),
+          );
+        }
+      };
+      const entry = {
+        controller,
+        waiters: 0,
+        done: false,
+        promise: run().finally(() => {
+          entry.done = true;
+          if (this.preflightJob === entry) this.preflightJob = undefined;
+        }),
+      };
+      this.preflightJob = entry;
+      job = entry;
+    }
+    const active = job;
+    active.waiters += 1;
+    return new Promise<PreflightResult>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+        active.waiters -= 1;
+        if (!active.done && active.waiters === 0 && !active.controller.signal.aborted) {
+          active.controller.abort();
+        }
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(localError(invalid));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      active.promise.then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(result);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+      );
+    });
+  }
   async manage(method: Operation, input: unknown, signal: AbortSignal) {
     let starting: Listener | undefined;
     const interrupt = () => {
@@ -271,9 +409,16 @@ export class RemoteApproval {
     };
     try {
       need(!signal.aborted, invalid);
-      if (method === "getStatus" || method === "listDevices") {
+      if (method === "getStatus") {
+        const inspect = parseGetStatus(input);
+        if (!inspect) return this.status(false);
+        const preflight = await this.inspectPreflight(signal);
+        need(!signal.aborted, invalid);
+        return { ...this.status(false), preflight };
+      }
+      if (method === "listDevices") {
         exact(input);
-        return this.status(method === "listDevices");
+        return this.status(true);
       }
       if (method === "revokeDevice") {
         if (input && typeof input === "object" && "all" in input) {
