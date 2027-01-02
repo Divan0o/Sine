@@ -1,6 +1,6 @@
 {
   "name": "@sine/mac-build",
-  "version": "0.15.9",
+  "version": "0.16.0",
   "private": true,
   "type": "module",
   "dependencies": {
@@ -71,5 +71,7 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:"
-  }
+  },
+  "sineBuild": 36,
+  "sinePrevious": "0.15.10"
 }

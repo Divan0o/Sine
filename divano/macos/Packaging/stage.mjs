@@ -158,7 +158,16 @@ const plist = (key) =>
     { encoding: "utf8" },
   ).trim();
 const bundleVersion = plist("CFBundleShortVersionString");
-const serviceVersion = manifest(sine).version;
+const { version: serviceVersion, sineBuild, sinePrevious } = manifest(sine);
+if (
+  !Number.isSafeInteger(sineBuild) ||
+  sineBuild <= 0 ||
+  String(sineBuild) !== plist("CFBundleVersion") ||
+  !isReleaseVersion(sinePrevious) ||
+  sinePrevious !== plist("DivanoPreviousVersion")
+) {
+  throw new Error("Sine build number or rollback version mismatch");
+}
 if (!isReleaseVersion(serviceVersion)) {
   throw new Error("Invalid Sine service version: " + String(serviceVersion));
 }
@@ -175,7 +184,7 @@ const identity = buildIdentity(resources, serviceVersion);
 const release = {
   version: bundleVersion,
   build: identity.index.slice(0, 10),
-  previous: plist("DivanoPreviousVersion"),
+  previous: sinePrevious,
   identity,
   recovery: {
     helper: digest(NodeFS.readFileSync(NodePath.join(root, "divano/macos/Packaging/activate.mjs"))),
