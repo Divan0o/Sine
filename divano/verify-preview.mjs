@@ -116,7 +116,7 @@ async function run(mode, args = []) {
     env,
     windowsHide: true,
     timeout: mode === "check" ? 15000 : 85000,
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "inherit"],
   });
   const exit = NodeEvents.once(child, "close");
   const snapshots = [];
@@ -155,7 +155,9 @@ async function run(mode, args = []) {
     const steadyMiB = sum(last, "primary") / 1048576;
     const limit = cases[mode][2];
     const pass = cpuPercent >= 0 && cpuPercent < 1 && (limit === undefined || steadyMiB <= limit);
-    report({ mode, seconds, cpuPercent, steadyMiB, limit, pass });
+    const rssMiB = sum(last, "rss") / 1048576;
+    const commitMiB = win ? sum(last, "commit") / 1048576 : undefined;
+    report({ mode, seconds, cpuPercent, steadyMiB, rssMiB, commitMiB, limit, pass });
     NodeAssert.ok(pass);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();

@@ -171,7 +171,7 @@ async function run() {
     await NodeTimersPromises.setTimeout(60000);
     snapshot();
     // Let the external sampler finish reading the same live process tree.
-    await NodeTimersPromises.setTimeout(1200);
+    await NodeTimersPromises.setTimeout(NodeProcess.platform === "win32" ? 8500 : 1200);
   }
   stage = "cleanup";
   win.destroy();

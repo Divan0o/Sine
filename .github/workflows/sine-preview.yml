@@ -1,0 +1,61 @@
+name: Sine preview acceptance
+
+on:
+  push:
+    branches: [feat/sine-0.16.0-preview]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sine-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sample:
+    if: github.repository == 'Divan0o/Sine'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 26.14.0
+          package-manager-cache: false
+      - name: Prepare locked dependencies
+        run: |
+          npm install -g pnpm@12.26.0 --ignore-scripts --no-audit --no-fund
+          pnpm install --frozen-lockfile --ignore-scripts
+          node apps/desktop/scripts/ensure-electron-runtime.mjs
+      - name: Check policy and build the standalone sample
+        run: |
+          node --test divano/native-preview.test.mjs
+          node scripts/build-sine-preview.ts
+      - name: Verify sandbox and measure five workloads
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a node divano/verify-preview.mjs | tee preview.jsonl
+          else
+            node divano/verify-preview.mjs | tee preview.jsonl
+          fi
+      - name: Keep measurements only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sine-${{ matrix.os }}-${{ github.sha }}
+          path: preview.jsonl
+          if-no-files-found: warn
+          retention-days: 7

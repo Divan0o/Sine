@@ -2,7 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 import { entry, permit, scenario } from "../apps/desktop/src/sine/policy.ts";
 import { makeSample } from "../apps/web/src/sine/sample.ts";
-import { parseSmaps } from "./preview-metrics.mjs";
+import { parseSmaps, processTree } from "./preview-metrics.mjs";
 
 NodeTest.test("sample shell only admits the fixed document and typed subresources", () => {
   NodeAssert.ok(permit(entry, "GET", "mainFrame"));
@@ -60,3 +60,24 @@ NodeTest.test("PSS cannot silently fall back to RSS or a partial reading", () =>
   ])
     NodeAssert.throws(() => parseSmaps("Rss: 128 kB\n" + input));
 });
+
+NodeTest.test(
+  "include unreported descendants but never accept unrelated or duplicate browser metrics",
+  () => {
+    const rows = [
+      { pid: 3, parent: 2 },
+      { pid: 2, parent: 1 },
+      { pid: 1, parent: 0 },
+      { pid: 4, parent: 0 },
+    ];
+    const browser = { pid: 1, type: "Browser" };
+    const tab = { pid: 3, type: "Tab" };
+    NodeAssert.deepEqual(processTree(1, [browser, tab], rows), [
+      browser,
+      { pid: 2, type: "Other" },
+      tab,
+    ]);
+    NodeAssert.throws(() => processTree(1, [browser, { pid: 4 }], rows));
+    NodeAssert.throws(() => processTree(1, [browser, tab, tab], rows));
+  },
+);
