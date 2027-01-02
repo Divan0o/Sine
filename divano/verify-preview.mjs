@@ -121,7 +121,12 @@ async function run(mode, args = []) {
   const exit = NodeEvents.once(child, "close");
   const snapshots = [];
   try {
-    for await (const line of NodeReadline.createInterface({ input: child.stdout })) {
+    for await (const line of NodeReadline.createInterface({
+      input: child.stdout,
+      crlfDelay: Infinity,
+    })) {
+      // Packaged Windows launches may prepend a blank line. Still require every receipt.
+      if (!line.trim()) continue;
       const message = JSON.parse(line);
       if (args.length) {
         NodeAssert.equal(message.failure, "startup");
@@ -143,7 +148,7 @@ async function run(mode, args = []) {
     const [status, signal] = await exit;
     NodeAssert.equal(signal, null);
     NodeAssert.equal(status, args.length ? 1 : 0);
-    NodeAssert.equal(snapshots.length, mode === "check" ? 1 : 2);
+    NodeAssert.equal(snapshots.length, mode === "check" ? 1 : 2, "Incomplete sample for " + mode);
     if (mode === "check") return;
     const [first, last] = snapshots;
     const seconds = last.elapsed - first.elapsed;

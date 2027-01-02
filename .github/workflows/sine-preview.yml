@@ -59,3 +59,42 @@ jobs:
           path: preview.jsonl
           if-no-files-found: warn
           retention-days: 7
+
+  approvals:
+    if: github.repository == 'Divan0o/Sine'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 26.14.0
+          package-manager-cache: false
+      - name: Prepare locked dependencies
+        run: |
+          npm install -g pnpm@12.26.0 --ignore-scripts --no-audit --no-fund
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify desktop approvals and capture the same synthetic task at 1440 × 900
+        run: |
+          mkdir -p "$RUNNER_TEMP/approvals"/{before,after}
+          SINE_TEST_DESKTOP=1 SINE_TEST_SCREENSHOTS="$RUNNER_TEMP/approvals/after" node --test divano/verify-remote.mjs
+          # Use the pre-wide client and its own assertions with just the first viewport changed.
+          git fetch --no-tags --depth=1 origin 8e0966c8e0723a92635f9cb1f559ef71f6e3b2ff
+          git restore --source=FETCH_HEAD -- apps/sine/src/remote/pwa divano/verify-remote.mjs
+          sed -i '' -e '1,50s/isMobile: true/isMobile: false/' -e '1,50s/hasTouch: true/hasTouch: false/' \
+            -e '1,50s/width: 390, height: 844/width: 1440, height: 900/' -e '1,50s/deviceScaleFactor: 2/deviceScaleFactor: 1/' divano/verify-remote.mjs
+          SINE_TEST_SCREENSHOTS="$RUNNER_TEMP/approvals/before" node --test divano/verify-remote.mjs
+          mv "$RUNNER_TEMP/approvals/before/Mobile.png" "$RUNNER_TEMP/approvals/before/Desktop.png"
+      - name: Keep the synthetic comparison only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sine-approvals-${{ github.sha }}
+          path: ${{ runner.temp }}/approvals/*/Desktop.png
+          if-no-files-found: error
+          retention-days: 7
