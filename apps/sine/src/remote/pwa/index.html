@@ -6,7 +6,7 @@
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f6f6" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101010" />
     <meta name="referrer" content="no-referrer" />
-    <title>Sine · 移动审批</title>
+    <title>Sine · 私网审批</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/sine.svg" />
     <link rel="stylesheet" href="/app.css" />
@@ -67,17 +67,41 @@
             minlength="12"
             maxlength="16"
           />
-          <button type="submit" class="primary">配对这台手机</button>
+          <button type="submit" class="primary">配对这台设备</button>
         </form>
         <p class="footnote">授权仅在当前页面有效，最长 15 分钟。请勿分享配对码。</p>
       </section>
       <div id="workspace" hidden>
+        <nav aria-label="工作台">
+          <button data-page="inbox" aria-current="page">
+            <svg viewBox="0 0 24 24">
+              <path d="M3 14 6 4h12l3 10v6H3zM3 14h5l2 3h4l2-3h5M9 9l2 2 4-4" /></svg
+            >待处理
+          </button>
+          <button data-page="dispatch">
+            <svg viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="5" />
+              <path d="M12 8v8M8 12h8" /></svg
+            >派单
+          </button>
+          <button data-page="activity">
+            <svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5" /></svg>动态
+          </button>
+        </nav>
         <section id="inbox" aria-label="待处理">
           <div class="heading">
             <h1>需要你确认</h1>
             <span id="count"></span>
           </div>
-          <div id="tickets" class="stack"></div>
+          <div class="split">
+            <div
+              class="picker"
+              role="group"
+              aria-label="待处理请求，使用上下方向键切换"
+              hidden
+            ></div>
+            <div id="tickets" class="stack"></div>
+          </div>
         </section>
         <section id="dispatch" aria-label="派单" hidden>
           <div class="heading"><h1>派发任务</h1></div>
@@ -98,25 +122,12 @@
         </section>
         <section id="activity" aria-label="动态" hidden>
           <div class="heading"><h1>任务动态</h1></div>
-          <div id="jobs" class="stack"></div>
+          <div class="split">
+            <div class="picker" role="group" aria-label="任务动态，使用上下方向键切换" hidden></div>
+            <div id="jobs" class="stack"></div>
+          </div>
         </section>
         <p class="footnote" id="session"></p>
-        <nav aria-label="工作台">
-          <button data-page="inbox" aria-current="page">
-            <svg viewBox="0 0 24 24">
-              <path d="M3 14 6 4h12l3 10v6H3zM3 14h5l2 3h4l2-3h5M9 9l2 2 4-4" /></svg
-            >待处理
-          </button>
-          <button data-page="dispatch">
-            <svg viewBox="0 0 24 24">
-              <rect x="3" y="3" width="18" height="18" rx="5" />
-              <path d="M12 8v8M8 12h8" /></svg
-            >派单
-          </button>
-          <button data-page="activity">
-            <svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5" /></svg>动态
-          </button>
-        </nav>
       </div>
     </main>
     <template id="review">
@@ -135,8 +146,8 @@
         </div>
       </article>
     </template>
-    <dialog id="confirm">
-      <h2></h2>
+    <dialog id="confirm" aria-labelledby="decision-title">
+      <h2 id="decision-title"></h2>
       <p></p>
       <div class="actions">
         <button id="back">返回</button><button id="commit" class="primary">确认</button>

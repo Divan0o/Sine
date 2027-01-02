@@ -52,6 +52,7 @@ function page(name) {
     else tab.removeAttribute("aria-current");
   }
   window.scrollTo(0, 0);
+  $("#" + name + " .picker [aria-current]")?.scrollIntoView({ block: "nearest" });
 }
 for (const tab of document.querySelectorAll("nav button"))
   tab.addEventListener("click", () => page(tab.dataset.page));
@@ -68,8 +69,9 @@ function invalidate(label) {
   clearTimeout(ticketExpiry);
   pending = undefined;
   dialog.close();
-  $("#tickets").replaceChildren(node("p", "连接恢复后会重新核对待办。", "empty"));
-  $("#jobs").replaceChildren();
+  inbox.update([], "连接恢复后会重新核对待办。");
+  activity.update([], "连接恢复后会重新核对任务。");
+  $("#confirm h2").textContent = $("#confirm p").textContent = "";
   $("#count").textContent = "";
   buttons();
 }
@@ -84,6 +86,9 @@ function forget() {
   clearTimeout(expiry);
   grant = lastJob = undefined;
   retryAt = 0;
+  inbox.reset();
+  activity.reset();
+  $("#session").textContent = "";
   workspace.hidden = true;
   pairing.hidden = false;
   prompt.value = code.value = "";
@@ -185,8 +190,104 @@ function review(ticket) {
   } else card.querySelector(".decision").remove();
   return card;
 }
+const wide = matchMedia("(min-width: 54rem)");
+function collection(selector) {
+  const detail = $(selector);
+  const list = detail.previousElementSibling;
+  let rows = [],
+    selected,
+    empty;
+  const card = (row) => (row.jobId ? review(row) : jobSummary(row));
+  function select(button, interactive = false) {
+    const old = list.querySelector("[aria-current]");
+    if (old === button) return;
+    if (old) {
+      old.tabIndex = -1;
+      old.removeAttribute("aria-current");
+    }
+    button.tabIndex = 0;
+    button.setAttribute("aria-current", "true");
+    const row = rows[Number(button.value)];
+    selected = row.id;
+    detail.replaceChildren(card(row));
+    if (interactive && detail.getBoundingClientRect().top < 0)
+      detail.scrollIntoView({ block: "start" });
+  }
+  list.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button) select(button, true);
+  });
+  list.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+      return;
+    const button = event.target;
+    const next = {
+      ArrowDown: button.nextElementSibling ?? list.firstElementChild,
+      ArrowUp: button.previousElementSibling ?? list.lastElementChild,
+      Home: list.firstElementChild,
+      End: list.lastElementChild,
+    };
+    if (!Object.hasOwn(next, event.key)) return;
+    event.preventDefault();
+    select(next[event.key], true);
+    next[event.key].focus();
+  });
+  function render() {
+    list.hidden = !wide.matches || !rows.length;
+    list.replaceChildren();
+    if (!rows.length) {
+      detail.replaceChildren(node("p", empty, "empty"));
+    } else if (list.hidden) {
+      detail.replaceChildren(...rows.map(card));
+    } else {
+      const buttons = rows.map((row, index) => {
+        const button = node("button", "");
+        button.tabIndex = -1;
+        button.value = String(index);
+        button.append(
+          node("strong", row.bot),
+          node("span", row.title ?? states[row.status]),
+          node(
+            "small",
+            "任务 " +
+              (row.jobId ?? row.id).slice(0, 8) +
+              " · " +
+              (row.jobId ? time(row.expiresAt) + " 前有效" : time(row.updatedAt) + " 更新"),
+          ),
+        );
+        return button;
+      });
+      list.replaceChildren(...buttons);
+      const current = buttons[rows.findIndex((row) => row.id === selected)] ?? buttons[0];
+      select(current);
+      current.scrollIntoView({ block: "nearest" });
+    }
+  }
+  wide.addEventListener("change", () => {
+    if (!rows.length) return;
+    // Changing layout replaces the reviewed card. Require a fresh confirmation.
+    if (dialog.open) {
+      pending = undefined;
+      dialog.close();
+    }
+    render();
+  });
+  return {
+    update(items, message) {
+      rows = items;
+      empty = message;
+      render();
+    },
+    reset() {
+      selected = undefined;
+    },
+  };
+}
+const inbox = collection("#tickets");
+const activity = collection("#jobs");
+
 function paint(snapshot) {
-  const tasks = snapshot.jobs.filter((job) => job.status === "needs_verification").map(jobSummary);
+  const tasks = snapshot.jobs.filter((job) => job.status === "needs_verification");
   const tickets = snapshot.tickets.filter((ticket) => ticket.expiresAt > Date.now());
   // A committed approval can later conflict at the file boundary. Supersede
   // its notice only for the same job, even if events arrived before the POST.
@@ -199,12 +300,10 @@ function paint(snapshot) {
       ))
   )
     notice();
-  const cards = [...tasks, ...tickets.map(review)];
+  const cards = [...tasks, ...tickets];
   $("#count").textContent = String(cards.length);
-  $("#tickets").replaceChildren(...(cards.length ? cards : [node("p", "已全部处理", "empty")]));
-  $("#jobs").replaceChildren(
-    ...(snapshot.jobs.length ? snapshot.jobs.map(jobSummary) : [node("p", "还没有任务", "empty")]),
-  );
+  inbox.update(cards, "此设备暂无可见待办。项目请求请在 Mac 上查看。");
+  activity.update(snapshot.jobs, "此设备暂无可见任务。");
   const selection = bot.value;
   bot.replaceChildren(...snapshot.bots.map((b) => new Option(b.name, b.id)));
   if (!snapshot.bots.length) bot.add(new Option("暂无可用的 Bot", ""));

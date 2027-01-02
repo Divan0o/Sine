@@ -14,8 +14,10 @@ import { rig, cert, dns } from "./remote-fixture.mjs";
 const { chromium } = NodeModule.createRequire(new URL("../apps/web/package.json", import.meta.url))(
   "playwright",
 );
+const desktop = process.env.SINE_TEST_DESKTOP === "1";
 NodeTest.test(
-  "mobile PWA • pairing, offline resync, dispatch, refusal, backoff, re-review and revocation",
+  (desktop ? "desktop" : "mobile") +
+    " PWA • pairing, offline resync, dispatch, refusal, backoff, re-review and revocation",
   { timeout: 60000 },
   async (t) => {
     const r = rig(t);
@@ -38,10 +40,10 @@ NodeTest.test(
       ],
       locale: "zh-CN",
       timezoneId: "Asia/Shanghai",
-      isMobile: true,
-      hasTouch: true,
-      viewport: { width: 390, height: 844 },
-      deviceScaleFactor: 2,
+      isMobile: !desktop,
+      hasTouch: !desktop,
+      viewport: desktop ? { width: 1440, height: 900 } : { width: 390, height: 844 },
+      deviceScaleFactor: desktop ? 1 : 2,
     });
     t.after(() => context.close());
     const page = await context.newPage();
@@ -134,15 +136,15 @@ NodeTest.test(
     NodeAssert.equal(await find("dialog").isVisible(), false);
     e.cancel(old);
     await context.setOffline(false);
-    await page.getByText("已全部处理").waitFor();
+    await page.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     NodeAssert.equal(await find(".approve").count(), 0);
     const id = send();
     await find(".approve").waitFor();
-    await capture("Mobile");
+    await capture(desktop ? "Desktop" : "Mobile");
     await find(".approve").click();
     NodeAssert.equal(r.f.sent.length, 0);
     await find("#commit").click();
-    await page.getByText("已全部处理").waitFor();
+    await page.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     NodeAssert.equal(r.f.sent.length, 1);
     NodeAssert.equal(r.f.job(id).status, "completed");
     await page.getByText("已批准一次", { exact: false }).waitFor();
@@ -170,11 +172,18 @@ NodeTest.test(
     await find(".reject").waitFor();
     await find(".reject").click();
     await find("#commit").click();
-    await page.getByText("已全部处理").waitFor();
+    await page.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     NodeAssert.equal(r.f.sent.length, 1);
     await find("[data-page=activity]").click();
+    if (desktop) {
+      const requests = find("#activity .picker button");
+      NodeAssert.equal(await requests.count(), 3);
+      await requests.filter({ hasText: id.slice(0, 8) }).click();
+      NodeAssert.equal(await find("#jobs article").count(), 1);
+    } else {
+      NodeAssert.equal(await find("#jobs article").count(), 3);
+    }
     await find(".tag.completed").waitFor();
-    NodeAssert.equal(await find("#jobs article").count(), 3);
     await capture("Activity");
     await find("[data-page=inbox]").click();
     const stale = send();
@@ -185,7 +194,7 @@ NodeTest.test(
     };
     await find("#commit").click();
     await page.getByText("请求无效或状态已变化", { exact: false }).waitFor();
-    await page.getByText("已全部处理").waitFor();
+    await page.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     NodeAssert.equal(r.f.job(stale).status, "blocked");
     NodeAssert.equal(r.f.sent.length, 1);
     NodeAssert.doesNotMatch(await find("#notice").textContent(), /已批准/u);
@@ -210,7 +219,7 @@ NodeTest.test(
     await page.route("**/v1/inbox", backoff, { times: 1 });
     e.cancel(limited);
     await page.getByText("请求频繁", { exact: false }).first().waitFor();
-    await page.getByText("已全部处理").waitFor();
+    await page.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     NodeAssert.equal(await find("#pairing").isVisible(), false);
     NodeAssert.equal(r.f.sent.length, 1);
     const reviewer = e.configure({
@@ -243,7 +252,7 @@ NodeTest.test(
     await capture("ReReview");
     await find(".reject").click();
     await find("#commit").click();
-    await page.getByText("已全部处理").waitFor();
+    await page.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     NodeAssert.equal(NodeFS.readFileSync(library, "utf8"), local);
     NodeAssert.equal(r.f.sent.length, 1);
     const compact = await context.browser().newPage({
@@ -263,21 +272,93 @@ NodeTest.test(
     await capture("Pairing", compact);
     await compact.locator("#code").fill(second.pair.code.toLowerCase());
     await compact.locator("#pair-form button").click();
-    await compact.getByText("已全部处理").waitFor();
+    await compact.getByText("此设备暂无可见待办", { exact: false }).waitFor();
     await compact.locator("[data-page=activity]").click();
     const completed = compact.locator(".tag.completed");
     await completed.first().waitFor();
     NodeAssert.equal(await completed.count(), 4);
     await capture("Compact", compact);
+    await compact.clock.setFixedTime(r.f.now + 16 * 60 * 1000);
+    await compact.evaluate(() => window.dispatchEvent(new Event("online")));
+    await compact.locator("#pair-form").waitFor();
+    NodeAssert.equal(await compact.locator("#jobs article").count(), 0);
     await compact.close();
+    // Keep the same paired page through both layout boundaries. Selection is
+    // presentation only. The sole decision must still bind to the shown ticket.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await find("[data-page=dispatch]").click();
+    await find("#bot").selectOption(botId);
+    const draft = "周一例会提纲";
+    await find("#prompt").fill(draft);
+    await find("[data-page=inbox]").click();
+    const firstJob = send();
+    const secondJob = e.dispatch({
+      botId: reviewer,
+      key: NodeCrypto.randomUUID(),
+      prompt: "请核对会议安排。",
+    });
+    const picker = find("#inbox .picker");
+    const selected = picker.locator("[aria-current]");
+    await picker.locator("button").nth(1).waitFor();
+    await selected.focus();
+    const before = await selected.textContent();
+    await page.keyboard.press("ArrowDown");
+    NodeAssert.notEqual(await selected.textContent(), before);
+    NodeAssert.equal(await find("#tickets .approve").count(), 1);
+    const chosen = (await selected.textContent()).includes(firstJob.slice(0, 8))
+      ? firstJob
+      : secondJob;
+    const other = chosen === firstJob ? secondJob : firstJob;
+    const current = () => find("#tickets .time").textContent();
+    NodeAssert.ok((await current()).includes(chosen.slice(0, 8)));
+    await capture("Wide");
+    const reads = routes.length;
+    await find(".approve").click();
+    await find("dialog").waitFor();
+    await page.setViewportSize({ width: 863, height: 594 });
+    await picker.waitFor({ state: "hidden" });
+    NodeAssert.equal(await find("dialog").isVisible(), false);
+    NodeAssert.equal(r.f.job(chosen).status, "needs_approval");
+    NodeAssert.equal(await find("#tickets .approve").count(), 2);
+    await page.setViewportSize({ width: 864, height: 594 });
+    await selected.waitFor();
+    NodeAssert.ok((await current()).includes(chosen.slice(0, 8)));
+    await capture("Boundary");
+    await find("[data-page=activity]").click();
+    await find("#activity .picker button").first().waitFor();
+    await capture("ActivityWide");
+    await find("[data-page=dispatch]").click();
+    NodeAssert.equal(await find("#prompt").inputValue(), draft);
+    NodeAssert.equal(await find("#bot").inputValue(), botId);
+    await find("[data-page=inbox]").click();
+    NodeAssert.equal(routes.length, reads);
+    await selected.focus();
+    await page.keyboard.press("Tab");
+    NodeAssert.equal(await page.evaluate(() => document.activeElement.matches(".reject")), true);
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Escape");
+    NodeAssert.equal(r.f.job(chosen).status, "needs_approval");
+    await find(".reject").click();
+    await find("#commit").click();
+    await page.getByText("已拒绝本次请求。").waitFor();
+    await find("#tickets .approve").waitFor();
+    NodeAssert.notEqual(r.f.job(chosen).status, "needs_approval");
+    NodeAssert.equal(r.f.job(other).status, "needs_approval");
+    NodeAssert.ok((await current()).includes(other.slice(0, 8)));
+    await find(".approve").click();
+    await find("dialog").waitFor();
     const device = (await r.manage("listDevices")).devices[0];
     NodeAssert.ok((await find("#session").textContent()).includes(device.id.slice(0, 6)));
     await r.manage("revokeDevice", { deviceId: device.id });
     await find("#pair-form button").waitFor();
     NodeAssert.equal(await find("#code").inputValue(), "");
+    NodeAssert.equal(await find("#prompt").inputValue(), "");
+    NodeAssert.equal(await find(".picker button, .approve, dialog[open]").count(), 0);
+    NodeAssert.ok(!(await page.content()).includes(other.slice(0, 8)));
+    NodeAssert.equal(r.f.sent.length, 1);
     NodeAssert.equal(
       routes.filter(([method, path]) => method === "POST" && path.endsWith("/decide")).length,
-      6,
+      7,
     );
     NodeAssert.equal(routes.filter(([, path]) => path.endsWith("/jobs")).length, 2);
     NodeAssert.deepEqual(errors, []);
