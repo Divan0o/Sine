@@ -1,0 +1,25 @@
+:root {
+  color-scheme: light dark;
+  font:
+    16px/1.5 system-ui,
+    sans-serif;
+  color: CanvasText;
+  background: Canvas;
+}
+body {
+  margin: 2rem;
+}
+h1 {
+  font-size: 1.5rem;
+}
+svg {
+  width: 100%;
+  max-height: 65vh;
+}
+rect {
+  fill: Canvas;
+  stroke: GrayText;
+}
+text {
+  fill: currentColor;
+}

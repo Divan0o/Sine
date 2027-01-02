@@ -1,6 +1,6 @@
 {
   "id": "/",
-  "name": "Sine 移动审批",
+  "name": "Sine 私网审批",
   "short_name": "Sine",
   "description": "连接私网中的 Mac，审批、派单和查看任务动态。",
   "start_url": "/",

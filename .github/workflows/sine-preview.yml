@@ -1,0 +1,110 @@
+name: Sine preview acceptance
+
+on:
+  push:
+    branches: [feat/sine-0.16.0-preview]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sine-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sample:
+    if: github.repository == 'Divan0o/Sine'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 26.14.0
+          package-manager-cache: false
+      - name: Prepare locked dependencies
+        run: |
+          npm install -g pnpm@12.26.0 --ignore-scripts --no-audit --no-fund
+          pnpm install --frozen-lockfile --ignore-scripts
+          node apps/desktop/scripts/ensure-electron-runtime.mjs
+      - name: Check policy and build the standalone sample
+        run: |
+          node --test divano/native-preview.test.mjs
+          node scripts/build-sine-preview.ts
+      - name: Verify sandbox and measure five workloads
+        run: |
+          set -o pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a node divano/verify-preview.mjs
+          else
+            node divano/verify-preview.mjs
+          fi | tee preview.log
+          # Some launchers mix Chromium diagnostics into the output stream.
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { readFileSync, writeFileSync } from "node:fs";
+          const lines = readFileSync("preview.log", "utf8").split(/\r?\n/).filter(line => line.startsWith("{"));
+          const rows = lines.map(line => JSON.parse(line));
+          assert.equal(rows.length, 17);
+          assert.equal(rows.filter(row => row.pass === true).length, 5);
+          writeFileSync("preview.jsonl", lines.join("\n") + "\n");
+          NODE
+      - name: Keep measurements only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sine-${{ matrix.os }}-${{ github.sha }}
+          path: preview.jsonl
+          if-no-files-found: error
+          retention-days: 7
+
+  approvals:
+    if: github.repository == 'Divan0o/Sine'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 26.14.0
+          package-manager-cache: false
+      - name: Prepare locked dependencies
+        run: |
+          npm install -g pnpm@12.26.0 --ignore-scripts --no-audit --no-fund
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify desktop approvals and capture the same synthetic task at 1440 × 900
+        run: |
+          mkdir -p "$RUNNER_TEMP/approvals"/{before,after}
+          SINE_TEST_DESKTOP=1 SINE_TEST_SCREENSHOTS="$RUNNER_TEMP/approvals/after" node --test divano/verify-remote.mjs
+          # Use the pre-wide client and its own assertions with just the first viewport changed.
+          git fetch --no-tags --depth=1 origin 8e0966c8e0723a92635f9cb1f559ef71f6e3b2ff
+          git restore --source=FETCH_HEAD -- apps/sine/src/remote/pwa divano/verify-remote.mjs
+          sed -i '' -e '1,50s/isMobile: true/isMobile: false/' -e '1,50s/hasTouch: true/hasTouch: false/' \
+            -e '1,50s/width: 390, height: 844/width: 1440, height: 900/' -e '1,50s/deviceScaleFactor: 2/deviceScaleFactor: 1/' divano/verify-remote.mjs
+          SINE_TEST_SCREENSHOTS="$RUNNER_TEMP/approvals/before" node --test divano/verify-remote.mjs
+          mv "$RUNNER_TEMP/approvals/before/Mobile.png" "$RUNNER_TEMP/approvals/before/Desktop.png"
+      - name: Keep the synthetic comparison only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sine-approvals-${{ github.sha }}
+          path: ${{ runner.temp }}/approvals/*/Desktop.png
+          if-no-files-found: error
+          retention-days: 7

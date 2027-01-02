@@ -23,7 +23,7 @@ Sine 是原生 macOS 工作台。创建 Bot 时选择 Codex 或 Antigravity、�
 
 ## 本机构建
 
-Sine 使用 SwiftUI 和 AppKit。随应用启动的[本机服务](./apps/sine/src/main.ts)默认只监听回环地址。开启手机审批后，另一个 HTTPS 入口仅绑定已核实的 Tailscale 接口。源码包含[原生客户端](./divano/macos)和[会话逻辑](./packages/client-runtime/src/divano)，不含已签名的应用、模型工具或账号。
+Sine 使用 SwiftUI 和 AppKit。随应用启动的[本机服务](./apps/sine/src/main.ts)默认只监听回环地址。开启私网审批后，另一个 HTTPS 入口仅绑定已核实的 Tailscale 接口。源码包含[原生客户端](./divano/macos)和[会话逻辑](./packages/client-runtime/src/divano)，不含已签名的应用、模型工具或账号。
 
 在 Apple 芯片 Mac 上准备带 macOS 27.3 SDK 的 Xcode 命令行工具、官方 arm64 版 Node.js 26.14.0 和 pnpm 12.26.0。首次打包时 Swift Package Manager 需要联网拉取锁定的 A2UI 依赖。请先按[本机维护说明](./使用说明.md#本机维护)放好 Node.js 发行包。需要沿用本机签名身份时，先阅读[签名说明](./使用说明.md#本机签名)。
 
@@ -40,6 +40,26 @@ node divano/verify-native.mjs "$HOME/Downloads/Sine.app"
 ```
 
 验证通过后，打开「下载」里的 **Sine.app**，到「设置 → 模型连接」选择服务。已有安装的用户请先核对[升级与回退步骤](./使用说明.md#构建与切换)和[记录迁移说明](./使用说明.md#记录与迁移)。
+
+### 私网宽屏与桌面基准
+
+[私网审批](./使用说明.md#手机审批)支持手机单列和电脑分栏。开发验收使用临时证书、回环地址、隔离数据库和模拟助手，无需开启实际私网服务。请在具备完整工作区依赖和 Chrome 的独立副本中运行。
+
+```sh
+node --test divano/verify-remote.mjs
+SINE_TEST_DESKTOP=1 node --test divano/verify-remote.mjs
+```
+
+独立 Electron 基准只加载合成数据。它没有可见窗口、工作区连接或任务执行入口。使用当前平台固定版本的 Electron，在干净工作树运行以下命令。构建目录为 `apps/desktop/build/sine-preview`，已存在时会停止，避免覆盖。
+
+```sh
+node apps/desktop/scripts/ensure-electron-runtime.mjs
+node scripts/build-sine-preview.ts
+node --test divano/native-preview.test.mjs
+node divano/verify-preview.mjs
+```
+
+校验程序先核对 ASAR 内容、安全开关与受限窗口，再分进程采集空壳、单页和三档样本。每档静置 60 秒。输出的 `steadyMiB` 为进程树物理内存负担（macOS）、PSS（Linux）或私有工作集（Windows），RSS 另列。样本保留全部数据，只绘制固定首屏，结果仅用于评估隐藏窗口的基础开销。各平台需分别实测，开发包不可用于安装或接入真实数据。
 
 ## 许可与声明
 
